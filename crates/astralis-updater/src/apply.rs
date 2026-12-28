@@ -210,6 +210,21 @@ pub fn extract_archive(
     }
 }
 
+fn ensure_not_under_seen_symlink(
+    rel_path: &Path,
+    seen_symlinks: &std::collections::HashSet<PathBuf>,
+    raw_path: &str,
+) -> Result<()> {
+    for ancestor in rel_path.ancestors() {
+        if !ancestor.as_os_str().is_empty() && seen_symlinks.contains(ancestor) {
+            return Err(UpdaterError::PathTraversal {
+                path: raw_path.to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
 fn extract_tar_gz(archive_path: &Path, canonical_dest: &Path) -> Result<Vec<PathBuf>> {
     let file = File::open(archive_path)?;
     let decoder = GzDecoder::new(BufReader::new(file));
@@ -220,6 +235,7 @@ fn extract_tar_gz(archive_path: &Path, canonical_dest: &Path) -> Result<Vec<Path
         .map_err(|e| UpdaterError::ArchiveExtraction(e.to_string()))?;
 
     let mut extracted_files = Vec::new();
+    let mut seen_symlinks = std::collections::HashSet::new();
     let mut total_bytes: u64 = 0;
 
     for entry_res in entries {
@@ -236,6 +252,8 @@ fn extract_tar_gz(archive_path: &Path, canonical_dest: &Path) -> Result<Vec<Path
             }
             return Err(UpdaterError::PathTraversal { path: raw_path });
         }
+
+        ensure_not_under_seen_symlink(&rel_path, &seen_symlinks, &raw_path)?;
 
         let dest_path = canonical_dest.join(&rel_path);
         ensure_safe_destination(canonical_dest, &dest_path)?;
@@ -283,6 +301,8 @@ fn extract_tar_gz(archive_path: &Path, canonical_dest: &Path) -> Result<Vec<Path
                 ensure_no_symlink_ancestors(canonical_dest, parent)?;
             }
 
+            seen_symlinks.insert(rel_path);
+
             #[cfg(unix)]
             {
                 std::os::unix::fs::symlink(&raw_link, &dest_path)?;
@@ -329,6 +349,7 @@ fn extract_zip(archive_path: &Path, canonical_dest: &Path) -> Result<Vec<PathBuf
         ZipArchive::new(file).map_err(|e| UpdaterError::ArchiveExtraction(e.to_string()))?;
 
     let mut extracted_files = Vec::new();
+    let mut seen_symlinks = std::collections::HashSet::new();
     let mut total_bytes: u64 = 0;
 
     for i in 0..archive.len() {
@@ -345,6 +366,8 @@ fn extract_zip(archive_path: &Path, canonical_dest: &Path) -> Result<Vec<PathBuf
             }
             return Err(UpdaterError::PathTraversal { path: raw_name });
         }
+
+        ensure_not_under_seen_symlink(&rel_path, &seen_symlinks, &raw_name)?;
 
         let dest_path = canonical_dest.join(&rel_path);
         ensure_safe_destination(canonical_dest, &dest_path)?;
@@ -372,6 +395,8 @@ fn extract_zip(archive_path: &Path, canonical_dest: &Path) -> Result<Vec<PathBuf
                 fs::create_dir_all(parent)?;
                 ensure_no_symlink_ancestors(canonical_dest, parent)?;
             }
+
+            seen_symlinks.insert(rel_path);
 
             #[cfg(unix)]
             {
