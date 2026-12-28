@@ -8,11 +8,11 @@ Astralis delivers a clean, responsive, keyboard-friendly desktop interface rende
 
 ```text
 ┌─────────────────────────────────────────────────────────────────────────────────────┐
-│ [ Tab 1 ] [ 🛡 Private Tab ] [ + ] [ + Private ]                                     │  <- Tab Strip (right-click menu)
+│ [ Tab 1 ]   Tab 2   [+]                                                             │  <- Sleek Tab Strip (🛡 INCOGNITO pill only when private)
 ├─────────────────────────────────────────────────────────────────────────────────────┤
-│ [◀][▶][↻][⌂][🔒🛡3][ https://example.com ][★][100%][⭐][🕘][🔑][🧩][🎨][🛠][⚙]       │  <- Toolbar & Omnibox
+│ ← → ↻  ( 🔒  https://example.com                                   [110%] [🔑1] ☆ ) [🧩1] [⋮] │  <- Pill Omnibox & Chrome-Style ⋮ Menu
 ├─────────────────────────────────────────────────────────────────────────────────────┤
-│ [◈ Rust +] [◈ Servo +] [◈ MDN +]                                  [+ Pin] [★ All]   │  <- Toggleable Bookmarks Bar
+│ [◈ Rust +] [◈ Servo +] [◈ MDN +]                                  [+ Pin] [★ All]   │  <- Toggleable Bookmarks Bar (hidden by default)
 ├─────────────────────────────────────────────────────────────────────────────────────┤
 │ Find: [ search term           ]  3 / 12  [Aa] [▲] [▼] [×]                           │  <- Inline Find-in-Page Bar
 ├──────────────────────────────────────────────────────────┬──────────────────────────┤
@@ -22,35 +22,34 @@ Astralis delivers a clean, responsive, keyboard-friendly desktop interface rende
 │                                                          │  Side-Drawer             │
 ├──────────────────────────────────────────────────────────┤  (Bookmarks, History,    │
 │ [🔍] Elements | Console | Network | Application | Perf   │   Vault, Extensions,     │
-│      (Dockable Bottom/Right Chrome-Style DevTools)       │   Themes, Sec, Updates)  │
+│      (Dockable Bottom/Right Chrome-Style DevTools)       │   Themes, Sec, DRM/Sys)  │
 └──────────────────────────────────────────────────────────┴──────────────────────────┘
 ```
 
 ### Top Tab Strip
-- Displays all open tabs with page title, loading indicator (`◌`), and close button (`×`).
-- **Incognito tabs** are marked with a distinct purple shield accent (`incognito_accent`) so private tabs are never confused with normal tabs.
+- Displays open tabs with rounded chrome styling, subtle borders only on the active tab, loading indicator (`◌`), and close button (`×`).
+- **Incognito indicator**: A compact purple `🛡 INCOGNITO` pill appears only when browsing in a private tab; private tabs also display a `🛡` prefix and purple accent border so normal and private tabs are never confused.
 - **Middle-click** closes a tab; **right-click** opens the tab context menu (**Duplicate Tab**, **Reload Tab**, **View Page Source**, **Bookmark Tab**, **Reopen Closed Tab**, **Close Tab**).
-- **`+` (New Tab)** opens a normal tab at `astralis://newtab`.
-- **`+ Private` (Incognito Tab)** opens an isolated private tab at `astralis://incognito` backed by Servo's `WebViewBuilder::private(true)`.
+- **`+` (New Tab)** opens a new tab at `astralis://newtab`. Launch Incognito tabs from the **`⋮` overflow menu** or **`Ctrl/Cmd+Shift+N`**.
 - **Closed-Tab Stack**: Closing any non-private tab pushes its URL and title onto an in-memory LIFO stack (up to 32 tabs) so `Ctrl/Cmd+Shift+T` instantly reopens recently closed tabs.
 
-### Navigation Toolbar & Omnibox
-- **Navigation controls**: Back (`◀`), Forward (`▶`), Reload / Stop (`↻` / `✕`), and **Home (`⌂`)** (`astralis://newtab`, or `astralis://incognito` in private tabs).
-- **Security & Blocker badge**: Shows the active page's `SecurityBadge` classification alongside the live blocked-tracker count from `ContentBlocker`.
-- **Omnibox**: Unified URL and search bar. Typing a URL or `astralis://` address navigates directly; plain text queries resolve cleanly; pasted `javascript:` payloads are sanitized automatically to prevent Self-XSS.
-- **Omnibox Star Button (`★` / `☆`)**: Displays an accent-colored `★` when the active URL is bookmarked and `☆` otherwise. Clicking or pressing `Ctrl/Cmd+D` bookmarks the page (pinned to `"Bookmarks Bar"` by default) and opens the quick **Edit Bookmark** dialog to customize title, URL, folder, pinned status, or remove the bookmark.
-- **Zoom indicator**: Shows current page zoom percentage whenever zoom differs from `100%` (click or press `Ctrl/Cmd+0` to reset).
-- **Quick-action buttons**:
-  - **Bookmarks (`⭐`)**: Toggles the Bookmarks side drawer.
-  - **History (`🕘`)**: Toggles the History side drawer.
-  - **Vault (`🔑`)**: Displays matching saved credential count for the active origin and toggles the Passwords & Passkeys drawer.
-  - **Extensions (`🧩`)**: Shows active extension count and toggles the Extensions drawer.
-  - **Themes (`🎨`)**: Opens the live Theme switcher drawer.
-  - **DevTools (`🛠`)**: Toggles the built-in Chrome DevTools-style Developer Toolset (`F12` / `Ctrl/Cmd+Shift+I`).
-  - **Settings & System (`⚙`)**: Opens Updates & System controls.
+### Navigation Toolbar, Pill Omnibox & `⋮` Overflow Menu
+- **Left navigation controls**: Frameless circular hover buttons for Back (`←`), Forward (`→`), and Reload / Stop (`↻` / `✕`).
+- **Unified Pill Omnibox**: Single rounded pill containing:
+  - **Left inside pill**: Compact security badge (`🔒`, `✦`, `⚠`, `🔓`, `⛔`, plus a tiny `🛡N` tracker chip only when trackers have been blocked on the tab; clicks open Shields & Security).
+  - **Center inside pill**: Frameless URL & search input. Typing a URL or `astralis://` address navigates directly; plain text queries search via DuckDuckGo; pasted `javascript:` payloads are sanitized automatically.
+  - **Right inside pill**: Contextual **Zoom%** reset pill (only when zoom differs from `100%`), **`🔑N`** password match chip (only when saved vault logins match the current site), and **Star (`★` / `☆`)** bookmark toggle (`Ctrl/Cmd+D`).
+- **Right of Omnibox**:
+  - Conditional **`🧩N`** Extensions button (shown only when at least one extension is enabled or the Extensions drawer is open).
+  - **`⋮` Overflow Menu**: Chrome-style anchored dropdown (`BOTTOM_END`, closes on outside click or `Esc`) organizing all secondary browser controls cleanly:
+    - *(Optional top accent banner when a new Astralis release is available.)*
+    - **Top Quick-Action Pills**: **New tab** (`Ctrl/Cmd+T`), **New window**, and **Incognito** (`Ctrl/Cmd+Shift+N`).
+    - **Your Astralis**: Profile monogram row (`Encrypted` / `Incognito` badge -> `astralis://about`), **Passwords and autofill**, **History** (`Ctrl/Cmd+H`), **Bookmarks and lists** (`Ctrl/Cmd+Shift+O`) with inline **Show bookmarks bar** toggle (`Ctrl/Cmd+Shift+B`), **Extensions**, and **Delete browsing data** (`Ctrl/Cmd+Shift+Delete`, opening a confirmation modal for History, Cache, Cookies, and Incognito tabs).
+    - **Tools and actions**: **Zoom** control card (`−`, clickable `%` reset, `+`, and window **Fullscreen** toggle `F11`) plus **Find in page** (`Ctrl/Cmd+F`), **View page source** (`Ctrl/Cmd+U`), **Developer tools** (`F12`), **Shields & security**, **Themes & appearance**, and **Media, DRM & updates**.
+    - **Footer**: **Exit**, **Settings** (`astralis://settings`), and **About ›** (`astralis://about`).
 
 ### Toggleable Bookmarks Bar (`Ctrl/Cmd+Shift+B`)
-- Slim horizontal bar directly beneath the navigation toolbar, persisted in Astralis's encrypted `settings` store and shown automatically once bookmarks exist (or whenever toggled on).
+- Hidden by default to keep top chrome minimal; toggle anytime with **`Ctrl/Cmd+Shift+B`** or from the **`⋮`** menu (state is persisted in Astralis's encrypted `settings` store).
 - Displays pinned bookmarks with scheme/site glyphs and titles:
   - **Left-click**: Navigate the active tab.
   - **Middle-click** or **`+`** chip button: Open in a new tab.
@@ -98,6 +97,8 @@ On macOS, `Cmd` (`⌘`) maps to `Ctrl` for all primary browser shortcuts:
 | Zoom In | `Ctrl + +` / `Ctrl + =` | `Cmd + +` / `Cmd + =` |
 | Zoom Out | `Ctrl + -` | `Cmd + -` |
 | Reset Zoom (100%) | `Ctrl + 0` | `Cmd + 0` |
+| Toggle Window Fullscreen | `F11` | `F11` |
+| Delete Browsing Data Modal | `Ctrl + Shift + Delete` | `Cmd + Shift + Backspace` |
 | Bookmark / Edit Active Page | `Ctrl + D` | `Cmd + D` |
 | Toggle Bookmarks Bar | `Ctrl + Shift + B` | `Cmd + Shift + B` |
 | Toggle Bookmarks Drawer | `Ctrl + Shift + O` | `Cmd + Shift + O` |
@@ -108,7 +109,7 @@ On macOS, `Cmd` (`⌘`) maps to `Ctrl` for all primary browser shortcuts:
 | Open DevTools Console (Focus REPL) | `Ctrl + Shift + J` | `Cmd + Shift + J` |
 | Toggle Passwords & Passkeys Drawer | `Ctrl + Shift + P` | `Cmd + Shift + P` |
 | Toggle Extensions Drawer | `Ctrl + Shift + E` | `Cmd + Shift + E` |
-| Open Settings / Security Drawer | `Ctrl + ,` | `Cmd + ,` |
+| Open Media, DRM & System Drawer | `Ctrl + ,` | `Cmd + ,` |
 | Switch Tab 1–8 / Last Tab | `Ctrl + 1`..`8` / `Ctrl + 9` | `Cmd + 1`..`8` / `Cmd + 9` |
 | Next / Previous Tab | `Ctrl + PageDown` / `PageUp` | `Ctrl + PageDown` / `PageUp` |
 | Quit Astralis | `Ctrl + Q` | `Cmd + Q` |
@@ -117,7 +118,7 @@ On macOS, `Cmd` (`⌘`) maps to `Ctrl` for all primary browser shortcuts:
 
 ## 4. Collapsible Side-Drawer Panels
 
-Clicking a toolbar action button (or pressing its shortcut) toggles Astralis's collapsible right-hand drawer with 7 dedicated workspaces:
+Opening a workspace from the **`⋮`** overflow menu (or pressing its keyboard shortcut) toggles Astralis's collapsible right-hand drawer with 7 dedicated workspaces:
 
 ### 1. Bookmarks (`⭐`)
 - **Search & Folder Filter**: Filter bookmarks instantly by title, URL, or folder pill (`All`, `Bookmarks Bar`, and any custom folders).
@@ -154,8 +155,9 @@ Clicking a toolbar action button (or pressing its shortcut) toggles Astralis's c
 - **Encrypted Cache Management**: Displays encrypted entry count, encrypted bytes on disk, hit/miss statistics, and a **Clear Cache** button.
 - **Cookie & Incognito Controls**: **Clear Cookies** (clears both Servo's `SiteDataManager` and `EncryptedCookieStore`) and **Purge Incognito Data** (wipes all private-browsing tabs' storage, cookies, and temporary policy overlays).
 
-### 7. Updates & System (`astralis-updater`)
-- Shows the running Astralis version and detected `PlatformTarget`.
+### 7. Media, DRM & System (`astralis-updater` & `drm`)
+- Shows the running Astralis version, profile name, and active keyring backend.
+- **Media & DRM Status**: Displays the compiled media backend (`GStreamer` vs `Dummy`), W3C EME ClearKey (`org.w3.clearkey`) status, MSE status, and honest read-only Widevine CDM (`com.widevine.alpha`) detection with an optional profile-persisted CDM path setting (overridable via `ASTRALIS_WIDEVINE_CDM_PATH`; see [`docs/MEDIA_AND_DRM.md`](MEDIA_AND_DRM.md)).
 - **Check for Updates**: Queries GitHub Releases (`jackie1218/Astralis`) asynchronously and displays available release tags and release notes.
 - **Download & Install Update**: Streams the platform release archive and `SHA256SUMS.txt`, enforces constant-time SHA-256 verification, extracts safely, and atomically replaces the binary ready for restart.
 - **Servo Memory Report**: Triggers `servo.create_memory_report(...)` to inspect live engine memory usage.
@@ -164,7 +166,7 @@ Clicking a toolbar action button (or pressing its shortcut) toggles Astralis's c
 
 ## 5. Built-In Developer Toolset (`F12`)
 
-Astralis includes a native, theme-aware, Chrome DevTools-style **Developer Toolset** rendered directly inside the browser chrome with **Bottom** (default) and **Right** resizable dock modes. Toggle it via `F12`, `Ctrl/Cmd+Shift+I`, `Ctrl/Cmd+Shift+J` (opens Console with REPL focused), or the toolbar **`🛠`** button.
+Astralis includes a native, theme-aware, Chrome DevTools-style **Developer Toolset** rendered directly inside the browser chrome with **Bottom** (default) and **Right** resizable dock modes. Toggle it via `F12`, `Ctrl/Cmd+Shift+I`, `Ctrl/Cmd+Shift+J` (opens Console with REPL focused), or **`⋮` -> Developer tools**.
 
 ### 1. Elements (DOM & Styles Inspector)
 - **Live Collapsible DOM Tree**: Displays element tags, `#id`, `.classes`, key attributes, and text previews with real-time tree filtering and auto-refresh on navigation/open.
@@ -203,16 +205,16 @@ This sets Servo's `devtools_server_enabled = true` and binds Servo's remote DevT
 
 ## 6. Built-In `astralis://` Internal Pages
 
-All `astralis://` routes are served locally by Astralis's custom `ProtocolHandler` with zero external network traffic and automatically inherit the active theme's CSS variables (`--astralis-bg`, `--astralis-panel-bg`, `--astralis-text-primary`, `--astralis-accent`, etc.):
+All `astralis://` routes are served locally by Astralis's custom `ProtocolHandler` (`Cache-Control: no-store`) with zero external network traffic and automatically inherit the active theme's CSS variables (`--astralis-bg`, `--astralis-panel-bg`, `--astralis-text-primary`, `--astralis-accent`, etc.) and `<meta name="color-scheme">`:
 
 | URL | Purpose |
 | --- | --- |
-| `astralis://newtab` | Clean New Tab dashboard with quick bookmark tiles, internal page links, and security summary. |
+| `astralis://newtab` | Minimal Chrome-style New Tab canvas with centered `Astralis` wordmark, accessible IME-safe pill search bar, and a single row of up to 5 most frequently visited webpages with deterministic monogram badges. |
 | `astralis://bookmarks` | Live searchable Bookmarks manager grouped by folder with folder filter pills and Bookmarks Bar badges. |
 | `astralis://history` | Live searchable browsing history grouped by UTC date with visit timestamps. |
 | `astralis://source` | Line-numbered, HTML-escaped View Page Source viewer opened by `Ctrl/Cmd+U`. |
 | `astralis://incognito` | Private browsing landing page explaining active Incognito guarantees (zero disk writes, isolated storage, extensions disabled by default). |
-| `astralis://settings` | Unified overview of browser configuration, bookmarks/history counts, HTTPS mode, storage encryption status, and profile paths. |
+| `astralis://settings` | Unified overview of browser configuration, bookmarks/history counts, HTTPS mode, storage encryption status, and Media & DRM readiness. |
 | `astralis://passwords` | Summary view of the `.avault` v1 password & passkey vault. |
 | `astralis://extensions` | Overview of installed Manifest v2 and Manifest v3 extensions and permission boundaries. |
 | `astralis://themes` | Theme gallery previewing active palette tokens and linking to custom theme creation. |

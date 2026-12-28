@@ -168,6 +168,10 @@ impl ProtocolHandler for AstralisProtocolHandler {
             HeaderValue::from_static("text/html; charset=utf-8"),
         );
         response.headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        );
+        response.headers.insert(
             header::CONTENT_SECURITY_POLICY,
             HeaderValue::from_static(
                 "default-src 'self' astralis: astralis-rpc:; style-src 'unsafe-inline'; script-src 'unsafe-inline'",
@@ -1222,12 +1226,13 @@ pub fn render_internal_page_with_ctx(
         ),
         "settings" => {
             let cache_stats = profile.cache.stats();
+            let drm_status = crate::drm::detect_drm_status(profile.widevine_cdm_path().as_deref());
             (
                 "Settings — Astralis".to_string(),
                 format!(
                     r#"<section class="hero">
   <h1>Astralis Settings</h1>
-  <p>Use the right-hand browser sidebar (<kbd>Ctrl+Shift+O</kbd> Bookmarks, <kbd>Ctrl+H</kbd> History, <kbd>Ctrl+Shift+P</kbd> Passwords, <kbd>Ctrl+Shift+E</kbd> Extensions, <kbd>Ctrl+,</kbd> Settings) or <kbd>F12</kbd> DevTools for live interactive controls.</p>
+  <p>Open the <code>⋮</code> browser menu or use keyboard shortcuts (<kbd>Ctrl+Shift+O</kbd> Bookmarks, <kbd>Ctrl+H</kbd> History, <kbd>Ctrl+Shift+P</kbd> Passwords, <kbd>Ctrl+Shift+E</kbd> Extensions, <kbd>Ctrl+,</kbd> System) or <kbd>F12</kbd> DevTools for live interactive controls.</p>
 </section>
 <section class="grid">
   <div class="card"><h3>Bookmarks &amp; History</h3><p>{} bookmarks · {} history visits.<br><a href="astralis://bookmarks">Bookmarks →</a> · <a href="astralis://history">History →</a></p></div>
@@ -1235,6 +1240,7 @@ pub fn render_internal_page_with_ctx(
   <div class="card"><h3>Passwords &amp; Passkeys</h3><p>{} logins · {} passkeys stored.<br><a href="astralis://passwords">View vault summary →</a></p></div>
   <div class="card"><h3>Extensions (MV2 / MV3)</h3><p>{} installed extensions.<br><a href="astralis://extensions">Inspect extensions →</a></p></div>
   <div class="card"><h3>Security &amp; Storage</h3><p>HTTPS mode: <code>{:?}</code><br>Encrypted cache: {} entries ({} bytes)<br><a href="astralis://security">Security dashboard →</a></p></div>
+  <div class="card"><h3>Media &amp; DRM</h3><p>Media backend: <code>{}</code><br>W3C EME ClearKey (<code>org.w3.clearkey</code>): <strong>{}</strong> · MSE: <strong>{}</strong><br>Widevine CDM (<code>com.widevine.alpha</code>): <strong>{}</strong><br><span class="muted">{}</span></p></div>
 </section>"#,
                     profile.list_bookmarks().len(),
                     profile.list_history().len(),
@@ -1245,6 +1251,19 @@ pub fn render_internal_page_with_ctx(
                     profile.https_policy.mode(),
                     cache_stats.entry_count,
                     cache_stats.total_encrypted_bytes,
+                    escape_html(drm_status.media_backend_label()),
+                    if drm_status.eme_clearkey_enabled {
+                        "Enabled"
+                    } else {
+                        "Disabled"
+                    },
+                    if drm_status.mse_supported {
+                        "Supported"
+                    } else {
+                        "Not yet supported"
+                    },
+                    escape_html(drm_status.widevine_badge()),
+                    escape_html(&drm_status.widevine_status),
                 ),
             )
         }
@@ -1430,47 +1449,143 @@ pub fn render_internal_page_with_ctx(
             )
         }
         _ => {
-            // Default: `astralis://newtab`
-            let bookmarks = profile.list_bookmarks();
-            let mut bm_html = String::new();
-            for bm in bookmarks.iter().take(8) {
-                bm_html.push_str(&format!(
-                    r#"<a class="tile" href="{}"><strong>{}</strong><span class="muted">{}</span></a>"#,
-                    escape_html(&bm.url),
-                    escape_html(&bm.title),
-                    escape_html(&bm.url),
-                ));
-            }
-            if bm_html.is_empty() {
-                bm_html.push_str(
-                    r#"<a class="tile" href="astralis://bookmarks"><strong>Bookmarks</strong><span class="muted">astralis://bookmarks</span></a>
-<a class="tile" href="astralis://history"><strong>History</strong><span class="muted">astralis://history</span></a>
-<a class="tile" href="astralis://passwords"><strong>Passwords &amp; Passkeys</strong><span class="muted">astralis://passwords</span></a>
-<a class="tile" href="astralis://extensions"><strong>Extensions</strong><span class="muted">astralis://extensions</span></a>
-<a class="tile" href="astralis://themes"><strong>Themes</strong><span class="muted">astralis://themes</span></a>
-<a class="tile" href="astralis://security"><strong>Security</strong><span class="muted">astralis://security</span></a>
-<a class="tile" href="astralis://settings"><strong>Settings</strong><span class="muted">astralis://settings</span></a>
-<a class="tile" href="astralis://about"><strong>About Astralis</strong><span class="muted">astralis://about</span></a>"#,
-                );
-            }
+            // Default: clean Chrome-style `astralis://newtab` with centered wordmark,
+            // pill search bar, and up to 5 most frequently visited webpages.
+            let top_sites = profile.top_visited_sites(5);
+            let shortcuts_html = if top_sites.is_empty() {
+                r#"<p class="ntp-empty">Your 5 most visited pages will appear here</p>"#.to_string()
+            } else {
+                let mut tiles = String::new();
+                for site in &top_sites {
+                    let hue = site_monogram_hue(&site.host);
+                    let initial = site_monogram_char(&site.title, &site.host);
+                    let label = short_site_label(site);
+                    let tooltip = format!("{} — {}", site.title, site.url);
+                    tiles.push_str(&format!(
+                        r#"<a class="ntp-shortcut" href="{}" title="{}">
+  <span class="ntp-monogram" style="background:hsl({hue} 42% 38%)" aria-hidden="true">{}</span>
+  <span class="ntp-shortcut-label">{}</span>
+</a>"#,
+                        escape_html(&site.url),
+                        escape_html(&tooltip),
+                        escape_html(&initial.to_string()),
+                        escape_html(&label),
+                    ));
+                }
+                format!(
+                    r#"<nav class="ntp-shortcuts" aria-label="Most visited sites">{tiles}</nav>"#
+                )
+            };
+            let search_template_json = serde_json::to_string(crate::DEFAULT_SEARCH_TEMPLATE)
+                .unwrap_or_else(|_| "\"https://duckduckgo.com/?q=%s\"".to_string());
             (
                 "New Tab — Astralis".to_string(),
                 format!(
-                    r#"<section class="hero">
-  <span class="pill">Astralis v{version} · {}</span>
-  <h1>Astralis</h1>
-  <p>Fast, encrypted, Servo-powered browsing. Type a URL or search query in the address bar (<kbd>Ctrl+L</kbd>) or open DevTools (<kbd>F12</kbd>).</p>
-</section>
-<section class="tiles">{}</section>
-<footer class="footer muted"><a href="astralis://bookmarks">Bookmarks</a> · <a href="astralis://history">History</a> · <a href="astralis://settings">Settings</a> · HTTPS-First: {:?} · Trackers blocked: {} · Theme: {}</footer>"#,
-                    if is_incognito { "Incognito" } else { "Protected" },
-                    bm_html,
-                    profile.https_policy.mode(),
-                    profile.content_blocker.blocked_count(),
-                    escape_html(&active_theme_name),
+                    r#"<div class="ntp-shell">
+  <h1 class="ntp-wordmark">Astralis</h1>
+  <search class="ntp-search-wrap">
+    <form id="ntp-search-form" class="ntp-search-form" role="search">
+      <label class="sr-only" for="ntp-search">Search or enter web address</label>
+      <svg class="ntp-search-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="11" cy="11" r="7"></circle>
+        <line x1="20" y1="20" x2="16.65" y2="16.65"></line>
+      </svg>
+      <input
+        id="ntp-search"
+        class="ntp-search-input"
+        name="q"
+        type="search"
+        placeholder="Search or enter web address"
+        autocomplete="off"
+        autocorrect="off"
+        autocapitalize="none"
+        spellcheck="false"
+        enterkeyhint="search"
+        autofocus
+      >
+      <button class="ntp-search-submit" type="submit" aria-label="Search or navigate">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <line x1="5" y1="12" x2="19" y2="12"></line>
+          <polyline points="12 5 19 12 12 19"></polyline>
+        </svg>
+      </button>
+    </form>
+  </search>
+  {shortcuts_html}
+</div>
+<script>
+(function() {{
+  var SEARCH_TEMPLATE = {search_template_json};
+  var form = document.getElementById('ntp-search-form');
+  var input = document.getElementById('ntp-search');
+  if (!form || !input) return;
+
+  function resolveDestination(raw) {{
+    var trimmed = raw.trim();
+    if (!trimmed) return null;
+    if (/^(https?|astralis|file|chrome-extension|moz-extension|astralis-extension):\/\//i.test(trimmed) || /^about:/i.test(trimmed)) {{
+      return trimmed;
+    }}
+    if (/^(localhost(:\d+)?(\/.*)?|127\.0\.0\.1(:\d+)?(\/.*)?|\[::1\](:\d+)?(\/.*)?)$/i.test(trimmed)) {{
+      return 'http://' + trimmed;
+    }}
+    if (!/\s/.test(trimmed) && /^[a-z0-9-]+(\.[a-z0-9-]+)+(:\d+)?(\/.*)?$/i.test(trimmed)) {{
+      return 'https://' + trimmed;
+    }}
+    return SEARCH_TEMPLATE.replace('%s', encodeURIComponent(trimmed));
+  }}
+
+  input.addEventListener('keydown', function(event) {{
+    if (event.key === 'Enter') {{
+      if (event.isComposing || event.keyCode === 229) {{
+        return;
+      }}
+      event.preventDefault();
+      if (typeof form.requestSubmit === 'function') {{
+        form.requestSubmit();
+      }} else {{
+        var dest = resolveDestination(input.value);
+        if (dest) window.location.assign(dest);
+      }}
+    }}
+  }});
+
+  form.addEventListener('submit', function(event) {{
+    event.preventDefault();
+    var dest = resolveDestination(input.value);
+    if (dest) {{
+      window.location.assign(dest);
+    }}
+  }});
+}})();
+</script>"#
                 ),
             )
         }
+    };
+
+    let is_newtab_page = !matches!(
+        page,
+        "about"
+            | "bookmarks"
+            | "history"
+            | "source"
+            | "incognito"
+            | "settings"
+            | "passwords"
+            | "extensions"
+            | "themes"
+            | "security"
+            | "blocked"
+    );
+    let body_class = if is_newtab_page {
+        r#" class="page-newtab""#
+    } else {
+        ""
+    };
+    let meta_color_scheme = match profile.themes.read().active_theme().variant {
+        astralis_theme::ThemeVariant::Dark => "dark light",
+        astralis_theme::ThemeVariant::Light => "light dark",
     };
 
     format!(
@@ -1479,6 +1594,7 @@ pub fn render_internal_page_with_ctx(
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="{meta_color_scheme}">
 <title>{}</title>
 <style>
 {css_vars}
@@ -1487,11 +1603,163 @@ body {{
   margin: 0;
   padding: 40px 24px;
   font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  background: var(--astralis-window-bg, #11131a);
+  background: var(--astralis-bg, var(--astralis-window-bg, #11131a));
   color: var(--astralis-text-primary, #eef1f8);
   line-height: 1.5;
 }}
+body.page-newtab {{
+  padding: 24px;
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}}
+body.page-newtab main {{
+  width: 100%;
+  max-width: 640px;
+  margin: 0 auto;
+  padding-bottom: 10vh;
+}}
 main {{ max-width: 960px; margin: 0 auto; }}
+.sr-only {{
+  position: absolute;
+  clip-path: inset(50%);
+  overflow: hidden;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  border: 0;
+  white-space: nowrap;
+}}
+.ntp-shell {{
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: 100%;
+}}
+.ntp-wordmark {{
+  margin: 0 0 28px;
+  font-size: clamp(3rem, 7vw, 4.5rem);
+  font-weight: 600;
+  letter-spacing: -0.03em;
+  line-height: 1.05;
+  color: var(--astralis-text-primary, #eef1f8);
+  user-select: none;
+}}
+.ntp-search-wrap {{
+  width: 100%;
+  max-width: 584px;
+}}
+.ntp-search-form {{
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  height: 48px;
+  padding: 0 8px 0 18px;
+  border-radius: 9999px;
+  background: var(--astralis-input-bg, #141824);
+  border: 1px solid var(--astralis-input-border, #2b3245);
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.16);
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}}
+.ntp-search-form:focus-within {{
+  border-color: var(--astralis-input-focus-border, #6366f1);
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.24);
+}}
+.ntp-search-icon {{
+  flex: 0 0 auto;
+  color: var(--astralis-text-muted, #8b95ad);
+}}
+.ntp-search-input {{
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  border: 0;
+  background: transparent;
+  color: var(--astralis-text-primary, #eef1f8);
+  font: inherit;
+  font-size: max(1rem, 1em);
+  outline: none;
+}}
+.ntp-search-input::placeholder {{
+  color: var(--astralis-text-muted, #8b95ad);
+}}
+.ntp-search-submit {{
+  flex: 0 0 auto;
+  width: 34px;
+  height: 34px;
+  border: 0;
+  border-radius: 9999px;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  background: transparent;
+  color: var(--astralis-text-secondary, #b5bfd4);
+}}
+.ntp-search-submit:hover {{
+  background: var(--astralis-panel-bg, #1a1e2a);
+  color: var(--astralis-text-primary, #eef1f8);
+}}
+.ntp-search-submit:focus-visible {{
+  outline: 2px solid var(--astralis-accent, #6366f1);
+  outline-offset: 2px;
+}}
+.ntp-shortcuts {{
+  display: flex;
+  justify-content: center;
+  gap: 16px;
+  flex-wrap: wrap;
+  margin-top: 32px;
+  width: 100%;
+  max-width: 600px;
+}}
+.ntp-shortcut {{
+  width: 96px;
+  padding: 12px 6px;
+  border-radius: 12px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  text-decoration: none;
+  color: inherit;
+  transition: background-color 140ms ease;
+}}
+.ntp-shortcut:hover {{
+  background: var(--astralis-panel-bg, #1a1e2a);
+}}
+.ntp-shortcut:focus-visible {{
+  outline: 2px solid var(--astralis-accent, #6366f1);
+  outline-offset: 2px;
+}}
+.ntp-monogram {{
+  width: 48px;
+  height: 48px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  font-size: 1.25rem;
+  font-weight: 600;
+  color: #ffffff;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.2);
+}}
+.ntp-shortcut-label {{
+  max-width: 84px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: center;
+  font-size: 0.82rem;
+  color: var(--astralis-text-secondary, #b5bfd4);
+}}
+.ntp-empty {{
+  margin: 32px 0 0;
+  font-size: 0.88rem;
+  color: var(--astralis-text-muted, #8b95ad);
+  text-align: center;
+}}
 .hero {{ margin-bottom: 24px; }}
 .hero h1 {{ margin: 10px 0 8px; font-size: 2rem; letter-spacing: -0.02em; }}
 .hero p {{ margin: 0; color: var(--astralis-text-secondary, #b5bfd4); max-width: 68ch; }}
@@ -1588,7 +1856,7 @@ th {{ color: var(--astralis-text-secondary, #b5bfd4); font-weight: 600; }}
 .footer {{ margin-top: 32px; text-align: center; }}
 </style>
 </head>
-<body>
+<body{body_class}>
 <main>
 {body_html}
 </main>
@@ -1596,6 +1864,37 @@ th {{ color: var(--astralis-text-secondary, #b5bfd4); font-weight: 600; }}
 </html>"#,
         escape_html(&title),
     )
+}
+
+fn site_monogram_hue(host: &str) -> u16 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in host.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    (hash % 360) as u16
+}
+
+fn site_monogram_char(title: &str, host: &str) -> char {
+    let clean_host = host.strip_prefix("www.").unwrap_or(host);
+    title
+        .chars()
+        .find(|c| c.is_alphanumeric())
+        .or_else(|| clean_host.chars().find(|c| c.is_alphanumeric()))
+        .unwrap_or('A')
+        .to_ascii_uppercase()
+}
+
+fn short_site_label(site: &crate::profile::TopSite) -> String {
+    let trimmed = site.title.trim();
+    if !trimmed.is_empty() && !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        site.host
+            .strip_prefix("www.")
+            .unwrap_or(&site.host)
+            .to_string()
+    }
 }
 
 fn format_unix_utc_date(ts: i64) -> String {
@@ -1917,5 +2216,59 @@ mod tests {
             extract_internal_page_name(&Url::parse("astralis:settings").unwrap()),
             "settings"
         );
+    }
+
+    #[test]
+    fn renders_clean_newtab_with_search_and_top_five_most_visited() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let profile = BrowserProfile::open_at(
+            tmp.path().join("ntp_prof"),
+            tmp.path().join("ntp_cfg"),
+        )
+        .unwrap();
+
+        // Empty history shows calm hint and accessible search form with color-scheme meta.
+        let empty_html = render_internal_page(&profile, "newtab", None, false);
+        assert!(empty_html.contains(r#"<meta name="color-scheme""#));
+        assert!(empty_html.contains(r#"id="ntp-search""#));
+        assert!(empty_html.contains(r#"for="ntp-search""#));
+        assert!(empty_html.contains("event.isComposing || event.keyCode === 229"));
+        assert!(empty_html.contains("Your 5 most visited pages will appear here"));
+
+        // Populate 6 sites with distinct visit frequencies.
+        let sites = [
+            ("https://servo.org/", "Servo", 6),
+            ("https://rust-lang.org/", "Rust", 5),
+            ("https://thetest.com/tests/browser", "TheTest", 4),
+            ("https://testyourbrowser.com/", "TestYourBrowser", 3),
+            ("https://github.com/", "GitHub", 2),
+            ("https://sixth.example/", "Sixth", 1),
+        ];
+        for (raw, title, count) in sites {
+            let u = Url::parse(raw).unwrap();
+            for _ in 0..count {
+                profile.record_history(&u, title, false);
+            }
+        }
+
+        let html = render_internal_page(&profile, "newtab", None, false);
+        assert!(!html.contains("Your 5 most visited pages will appear here"));
+        assert!(html.contains("https://servo.org/"));
+        assert!(html.contains("https://rust-lang.org/"));
+        assert!(html.contains("https://thetest.com/tests/browser"));
+        assert!(html.contains("https://testyourbrowser.com/"));
+        assert!(html.contains("https://github.com/"));
+        assert!(!html.contains("https://sixth.example/"));
+        // Verify frequency ordering (servo.org appears before github.com).
+        assert!(html.find("https://servo.org/").unwrap() < html.find("https://github.com/").unwrap());
+    }
+
+    #[test]
+    fn renders_settings_with_media_and_drm_card() {
+        let profile = BrowserProfile::new_ephemeral().unwrap();
+        let html = render_internal_page(&profile, "settings", None, false);
+        assert!(html.contains("Media &amp; DRM"));
+        assert!(html.contains("org.w3.clearkey"));
+        assert!(html.contains("Not configured"));
     }
 }

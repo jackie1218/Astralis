@@ -47,6 +47,7 @@ servo = { workspace = true, default-features = false, features = [
     "aws-lc-rs",
     "background_hang_monitor",
     "bluetooth",
+    "gamepad",
     "geolocation",
 ] }
 servo-allocator = { workspace = true }

@@ -1,17 +1,16 @@
 //! Themeable `egui 0.38` browser chrome for Astralis.
 //!
 //! Renders:
-//! - Tab strip (normal & purple-shield incognito tabs, loading indicators, tab context menu, `+` & `+ Private`)
-//! - Navigation toolbar (Back, Forward, Reload/Stop, Home, Security/TLS + tracker badge, Omnibox,
-//!   Star bookmark button, Zoom indicator, Bookmarks, History, Vault/Passwords, Extensions, Themes,
-//!   DevTools, Settings)
-//! - Toggleable Bookmarks Bar (`Ctrl/Cmd+Shift+B`) with pinned bookmarks, middle-click / `+` new tab,
-//!   and right-click context menus
+//! - Clean Chrome-style tab strip (rounded tabs, subtle borders, `+` new tab, `🛡 INCOGNITO` pill only when active)
+//! - Uncluttered navigation toolbar (`←`, `→`, `↻`/`✕`, centered pill Omnibox with inline security/zoom/vault/star controls,
+//!   conditional `🧩N` extension chip, and `⋮` Chrome-style overflow menu)
+//! - Toggleable Bookmarks Bar (`Ctrl/Cmd+Shift+B`, hidden by default until toggled on)
 //! - Inline Find-in-Page bar (`Ctrl/Cmd+F`) with live match counter & highlight stepping
 //! - Collapsible right side-drawer with 7 interactive tabs (Bookmarks, History, Passwords,
-//!   Extensions, Themes, Security, Updates & System)
+//!   Extensions, Themes, Security, Media/DRM & System)
 //! - Dockable & resizable Chrome DevTools-style Developer Toolset (`F12` / `Ctrl/Cmd+Shift+I`)
-//! - Modal dialogs for Bookmark Quick-Edit, web `alert()` / `confirm()` / `prompt()`, and permission prompts
+//! - Modal dialogs for Bookmark Quick-Edit, Delete Browsing Data (`Ctrl/Cmd+Shift+Delete`),
+//!   web `alert()` / `confirm()` / `prompt()`, and permission prompts
 //! - Servo WebView FBO blit callback on `LayerId::background()`
 
 use std::collections::{BTreeSet, HashSet};
@@ -33,20 +32,24 @@ use dpi::PhysicalSize;
 use egui::text::{CCursor, CCursorRange};
 use egui::text_edit::TextEditState;
 use egui::{
-    Align, Button, CornerRadius, Frame, Id, Key, Label, LayerId, Layout, Modal, Order,
-    PaintCallback, Panel, RichText, ScrollArea, Stroke, TextEdit, Ui, Vec2,
+    Align, Button, Color32, CornerRadius, Frame, Id, Key, Label, LayerId, Layout, Modal, Order,
+    PaintCallback, Panel, Popup, PopupCloseBehavior, PopupKind, RectAlign, RichText, ScrollArea,
+    Sense, Shadow, Stroke, StrokeKind, TextEdit, Ui, Vec2,
 };
 use egui_glow::CallbackFn;
 use euclid::{Point2D, Rect, Scale, Size2D};
+use parking_lot::Mutex;
 use servo::{
     DeviceIndependentPixel, DevicePixel, EmbedderControl, LoadStatus, OffscreenRenderingContext,
     SimpleDialog, WebViewId,
 };
 use url::Url;
 
+use crate::drm::DrmStatus;
 use crate::engine::{BrowserEngine, TabMetadata};
 use crate::profile::{
-    BookmarkEntry, BrowserProfile, DEFAULT_BOOKMARK_FOLDER, normalize_bookmark_url,
+    BookmarkEntry, BrowserProfile, ClearBrowsingDataOptions, DEFAULT_BOOKMARK_FOLDER,
+    normalize_bookmark_url,
 };
 use crate::ui::devtools::{
     DevToolsPanel, FindMatchResult, build_find_clear_script, build_find_in_page_script,
@@ -65,6 +68,13 @@ pub enum DrawerTab {
     System,
 }
 
+/// Window-level actions requested by chrome UI interactions to be executed by the `winit` shell.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ChromeWindowActions {
+    pub toggle_fullscreen: bool,
+    pub open_new_window: bool,
+}
+
 /// State for the Bookmark Quick-Edit popover/modal.
 #[derive(Debug, Clone)]
 struct BookmarkEditorState {
@@ -74,6 +84,26 @@ struct BookmarkEditorState {
     folder: String,
     pinned: bool,
     focus_title: bool,
+}
+
+/// State for the Delete Browsing Data confirmation modal (`Ctrl/Cmd+Shift+Delete`).
+#[derive(Debug, Clone, Copy)]
+struct DeleteBrowsingDataModalState {
+    clear_history: bool,
+    clear_cache: bool,
+    clear_cookies: bool,
+    close_incognito_tabs: bool,
+}
+
+impl Default for DeleteBrowsingDataModalState {
+    fn default() -> Self {
+        Self {
+            clear_history: true,
+            clear_cache: true,
+            clear_cookies: true,
+            close_incognito_tabs: false,
+        }
+    }
 }
 
 /// Asynchronous updater background task message.
@@ -293,11 +323,13 @@ pub struct BrowserChrome {
     pub active_drawer: Option<DrawerTab>,
     pub webview_rect: egui::Rect,
     last_painted_webview_id: Option<WebViewId>,
+    last_webview_blit_rect: Arc<Mutex<Option<euclid::default::Rect<i32>>>>,
     cache: ChromeMetadataCache,
 
-    // --- Bookmarks Bar & Quick-Edit Popover State ---
+    // --- Bookmarks Bar, Quick-Edit & Delete Browsing Data Modals ---
     pub bookmarks_bar_visible: bool,
     bookmark_editor: Option<BookmarkEditorState>,
+    delete_data_modal: Option<DeleteBrowsingDataModalState>,
 
     // --- Find-in-Page Bar State ---
     pub find_open: bool,
@@ -347,7 +379,10 @@ pub struct BrowserChrome {
     // --- Themes Drawer State ---
     theme_status_msg: Option<String>,
 
-    // --- Updates & System Drawer State ---
+    // --- Media, DRM & System Drawer State ---
+    cached_drm_status: Option<DrmStatus>,
+    drm_cdm_path_input: String,
+    drm_status_msg: Option<String>,
     update_status: String,
     available_update: Option<UpdateInfo>,
     updater_busy: bool,
@@ -359,9 +394,8 @@ impl BrowserChrome {
         let (find_tx, find_rx) = unbounded();
         let (view_source_tx, view_source_rx) = unbounded();
         let cache = ChromeMetadataCache::new(profile);
-        let bookmarks_bar_visible = profile
-            .bookmarks_bar_visible()
-            .unwrap_or(!cache.cached_bookmarks.is_empty());
+        let bookmarks_bar_visible = profile.bookmarks_bar_visible().unwrap_or(false);
+        let drm_cdm_path_input = profile.widevine_cdm_path().unwrap_or_default();
 
         Self {
             omnibox_text: initial_url.to_string(),
@@ -370,9 +404,11 @@ impl BrowserChrome {
             active_drawer: None,
             webview_rect: egui::Rect::NOTHING,
             last_painted_webview_id: None,
+            last_webview_blit_rect: Arc::new(Mutex::new(None)),
             cache,
             bookmarks_bar_visible,
             bookmark_editor: None,
+            delete_data_modal: None,
             find_open: false,
             find_focus_requested: false,
             find_query: String::new(),
@@ -405,6 +441,9 @@ impl BrowserChrome {
             ext_load_path: String::new(),
             ext_status_msg: None,
             theme_status_msg: None,
+            cached_drm_status: None,
+            drm_cdm_path_input,
+            drm_status_msg: None,
             update_status: format!("Astralis v{} installed.", crate::VERSION),
             available_update: None,
             updater_busy: false,
@@ -427,6 +466,7 @@ impl BrowserChrome {
             DrawerTab::Bookmarks => self.cache.invalidate_bookmarks(),
             DrawerTab::Passwords => self.cache.invalidate_vault(),
             DrawerTab::Extensions => self.cache.invalidate_extensions(),
+            DrawerTab::System => self.cached_drm_status = None,
             _ => {}
         }
     }
@@ -459,9 +499,6 @@ impl BrowserChrome {
             .add_bookmark(meta.title.clone(), url_str)
         {
             self.cache.invalidate_bookmarks();
-            if engine.profile.bookmarks_bar_visible().is_none() {
-                self.bookmarks_bar_visible = true;
-            }
             self.open_bookmark_editor(created);
         }
     }
@@ -475,6 +512,11 @@ impl BrowserChrome {
             pinned: entry.pinned,
             focus_title: true,
         });
+    }
+
+    /// Opens the compact Delete Browsing Data confirmation modal (`Ctrl/Cmd+Shift+Delete`).
+    pub fn open_delete_browsing_data_modal(&mut self) {
+        self.delete_data_modal = Some(DeleteBrowsingDataModalState::default());
     }
 
     /// Opens and focuses the Find-in-Page bar (`Ctrl/Cmd+F`).
@@ -518,9 +560,30 @@ impl BrowserChrome {
         });
     }
 
-    /// Returns `true` when an Astralis chrome modal (such as the Bookmark editor) is currently open.
+    /// Returns `true` when an Astralis chrome modal (Bookmark editor or Delete browsing data) is open.
     pub fn has_modal_open(&self) -> bool {
-        self.bookmark_editor.is_some()
+        self.bookmark_editor.is_some() || self.delete_data_modal.is_some()
+    }
+
+    /// Returns `true` when overlays, DevTools, Find bar, or background async channels require a full `egui` pass.
+    pub fn has_active_overlay_or_async(&self) -> bool {
+        self.has_modal_open()
+            || self.devtools.open
+            || self.find_open
+            || self.updater_busy
+            || self.updater_rx.is_some()
+            || !self.find_rx.is_empty()
+            || !self.view_source_rx.is_empty()
+    }
+
+    /// Returns the last painted WebView ID tracked by [`BrowserChrome::render`].
+    pub fn last_painted_webview_id(&self) -> Option<WebViewId> {
+        self.last_painted_webview_id
+    }
+
+    /// Returns the exact physical-pixel WebView blit rect captured on the last full `egui` frame.
+    pub fn last_webview_blit_rect(&self) -> Option<euclid::default::Rect<i32>> {
+        *self.last_webview_blit_rect.lock()
     }
 
     /// Synchronizes omnibox text with the active tab's URL unless the user is actively editing it.
@@ -555,7 +618,8 @@ impl BrowserChrome {
         engine: &Rc<BrowserEngine>,
         offscreen_ctx: &Rc<OffscreenRenderingContext>,
         webview_needs_repaint: &mut bool,
-    ) {
+        is_window_fullscreen: bool,
+    ) -> ChromeWindowActions {
         self.poll_updater_channel();
         while let Ok(res) = self.find_rx.try_recv() {
             self.find_result = res;
@@ -576,10 +640,19 @@ impl BrowserChrome {
         let is_doc_fullscreen = active_meta.as_ref().is_some_and(|m| m.is_fullscreen);
         self.sync_from_active_tab(active_meta.as_ref());
 
+        let mut window_actions = ChromeWindowActions::default();
+
         // 1. Top Tab Strip + Navigation Toolbar + Bookmarks Bar + Find Bar (hidden during DOM fullscreen).
         if !is_doc_fullscreen {
             self.render_tab_strip(ui, engine, &tabs, active_meta.as_ref(), colors, is_incognito);
-            self.render_toolbar(ui, engine, active_meta.as_ref(), colors, is_incognito);
+            window_actions = self.render_toolbar(
+                ui,
+                engine,
+                active_meta.as_ref(),
+                colors,
+                is_incognito,
+                is_window_fullscreen,
+            );
             if self.bookmarks_bar_visible {
                 self.render_bookmarks_bar(ui, engine, colors);
             }
@@ -644,6 +717,7 @@ impl BrowserChrome {
             && webview_rect.height() >= 1.0
             && let Some(render_to_parent) = offscreen_ctx.render_to_parent_callback()
         {
+            let blit_rect_slot = Arc::clone(&self.last_webview_blit_rect);
             ui.ctx().layer_painter(LayerId::background()).add(PaintCallback {
                 rect: webview_rect,
                 callback: Arc::new(CallbackFn::new(move |info, painter| {
@@ -652,9 +726,12 @@ impl BrowserChrome {
                         Point2D::new(clip.left_px, clip.from_bottom_px),
                         Size2D::new(clip.width_px, clip.height_px),
                     );
+                    *blit_rect_slot.lock() = Some(rect_in_parent);
                     render_to_parent(painter.gl(), rect_in_parent);
                 })),
             });
+        } else {
+            *self.last_webview_blit_rect.lock() = None;
         }
 
         // 5. Status bar link-hover tooltip.
@@ -674,10 +751,13 @@ impl BrowserChrome {
             });
         }
 
-        // 6. Chrome & web content modals (Bookmark editor, alert/confirm/prompt, permissions).
+        // 6. Chrome & web content modals (Bookmark editor, delete browsing data, alert/confirm/prompt, permissions).
         self.render_bookmark_editor_modal(ui.ctx(), engine);
+        self.render_delete_browsing_data_modal(ui.ctx(), engine, colors);
         self.render_active_dialogs(ui.ctx(), engine);
         self.render_permission_prompts(ui.ctx(), engine);
+
+        window_actions
     }
 
     fn render_tab_strip(
@@ -696,40 +776,55 @@ impl BrowserChrome {
 
         Panel::top("astralis_tabs").frame(frame).show(ui, |ui| {
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
                 if is_incognito {
-                    ui.label(
-                        RichText::new("🛡 INCOGNITO")
-                            .strong()
-                            .size(11.0)
-                            .color(colors.incognito_accent),
-                    );
-                    ui.separator();
+                    Frame::NONE
+                        .fill(colors.incognito_accent.gamma_multiply(0.18))
+                        .stroke(Stroke::new(0.75, colors.incognito_accent))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(egui::Margin::symmetric(8, 2))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new("🛡 INCOGNITO")
+                                    .strong()
+                                    .size(10.5)
+                                    .color(colors.incognito_accent),
+                            );
+                        });
                 }
 
                 ScrollArea::horizontal()
                     .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
                             for tab in tabs {
                                 let is_active = Some(tab.id) == active_id;
                                 let bg = if is_active {
                                     colors.tab_active_bg
                                 } else {
-                                    colors.tab_inactive_bg
+                                    Color32::TRANSPARENT
                                 };
-                                let border_col = if tab.is_private {
-                                    colors.incognito_accent
-                                } else if is_active {
-                                    colors.accent
+                                let stroke = if is_active {
+                                    Stroke::new(
+                                        1.0,
+                                        if tab.is_private {
+                                            colors.incognito_accent
+                                        } else {
+                                            colors.border
+                                        },
+                                    )
+                                } else if tab.is_private {
+                                    Stroke::new(0.75, colors.incognito_accent.gamma_multiply(0.45))
                                 } else {
-                                    colors.border
+                                    Stroke::NONE
                                 };
 
                                 Frame::NONE
                                     .fill(bg)
-                                    .stroke(Stroke::new(1.0, border_col))
-                                    .corner_radius(CornerRadius::same(6))
-                                    .inner_margin(egui::Margin::symmetric(8, 3))
+                                    .stroke(stroke)
+                                    .corner_radius(CornerRadius::same(8))
+                                    .inner_margin(egui::Margin::symmetric(9, 4))
                                     .show(ui, |ui| {
                                         ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing.x = 4.0;
@@ -743,8 +838,17 @@ impl BrowserChrome {
                                             } else {
                                                 ""
                                             };
-                                            let label =
-                                                format!("{prefix}{}", truncate_text(&tab.title, 22));
+                                            let title_color = if is_active {
+                                                colors.text_primary
+                                            } else {
+                                                colors.text_secondary
+                                            };
+                                            let label = RichText::new(format!(
+                                                "{prefix}{}",
+                                                truncate_text(&tab.title, 22)
+                                            ))
+                                            .size(12.5)
+                                            .color(title_color);
                                             let tab_btn = ui.add(
                                                 Button::selectable(is_active, label).frame(false),
                                             );
@@ -770,18 +874,23 @@ impl BrowserChrome {
                                                     }
                                                     ui.close();
                                                 }
-                                                if ui.button("View Page Source (Ctrl/Cmd+U)").clicked() {
+                                                if ui
+                                                    .button("View Page Source (Ctrl/Cmd+U)")
+                                                    .clicked()
+                                                {
                                                     if !is_active {
                                                         engine.activate_tab(tab.id);
                                                     }
                                                     self.request_view_source(engine);
                                                     ui.close();
                                                 }
-                                                if ui.button("Bookmark Tab (Ctrl/Cmd+D)").clicked() {
+                                                if ui.button("Bookmark Tab (Ctrl/Cmd+D)").clicked()
+                                                {
                                                     if let Some(ref url) = tab.url {
                                                         let url_str = url.as_str().to_string();
-                                                        if let Some(existing) =
-                                                            engine.profile.find_bookmark_by_url(&url_str)
+                                                        if let Some(existing) = engine
+                                                            .profile
+                                                            .find_bookmark_by_url(&url_str)
                                                         {
                                                             self.open_bookmark_editor(existing);
                                                         } else if let Ok(created) = engine
@@ -798,7 +907,9 @@ impl BrowserChrome {
                                                 if ui
                                                     .add_enabled(
                                                         can_reopen,
-                                                        Button::new("Reopen Closed Tab (Ctrl/Cmd+Shift+T)"),
+                                                        Button::new(
+                                                            "Reopen Closed Tab (Ctrl/Cmd+Shift+T)",
+                                                        ),
                                                     )
                                                     .clicked()
                                                 {
@@ -816,8 +927,12 @@ impl BrowserChrome {
                                                 }
                                             });
                                             let close = ui.add(
-                                                Button::new(RichText::new("×").size(12.0))
-                                                    .frame(false),
+                                                Button::new(
+                                                    RichText::new("×")
+                                                        .size(12.0)
+                                                        .color(colors.text_muted),
+                                                )
+                                                .frame(false),
                                             );
                                             if close.clicked() {
                                                 engine.close_tab(tab.id);
@@ -830,28 +945,19 @@ impl BrowserChrome {
                             }
 
                             if ui
-                                .button("+")
+                                .add(
+                                    Button::new(RichText::new("+").size(15.0))
+                                        .frame_when_inactive(false)
+                                        .corner_radius(CornerRadius::same(12))
+                                        .min_size(Vec2::splat(24.0)),
+                                )
                                 .on_hover_text("New Tab (Ctrl/Cmd+T)")
                                 .clicked()
                             {
                                 self.omnibox_dirty = false;
                                 let url = Url::parse("astralis://newtab").expect("valid URL");
                                 engine.create_tab(url, engine.profile.is_incognito);
-                            }
-
-                            if ui
-                                .add(
-                                    Button::new(
-                                        RichText::new("+ Private").color(colors.incognito_accent),
-                                    )
-                                    .corner_radius(CornerRadius::same(5)),
-                                )
-                                .on_hover_text("New Private / Incognito Tab (Ctrl/Cmd+Shift+N)")
-                                .clicked()
-                            {
-                                self.omnibox_dirty = false;
-                                let url = Url::parse("astralis://incognito").expect("valid URL");
-                                engine.create_tab(url, true);
+                                self.focus_omnibox_requested = true;
                             }
                         });
                     });
@@ -866,21 +972,31 @@ impl BrowserChrome {
         active_meta: Option<&TabMetadata>,
         colors: ChromeColors,
         is_incognito: bool,
-    ) {
+        is_window_fullscreen: bool,
+    ) -> ChromeWindowActions {
+        let mut window_actions = ChromeWindowActions::default();
         let frame = Frame::default()
             .fill(colors.toolbar_bg)
             .inner_margin(egui::Margin::symmetric(8, 5));
 
         Panel::top("astralis_toolbar").frame(frame).show(ui, |ui| {
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
                 let can_back = active_meta.is_some_and(|m| m.can_go_back);
                 let can_fwd = active_meta.is_some_and(|m| m.can_go_forward);
                 let loading = active_meta.is_some_and(|m| {
                     matches!(m.load_status, LoadStatus::Started | LoadStatus::HeadParsed)
                 });
 
+                // Left: compact frameless circular hover navigation buttons (`←`, `→`, `↻`/`✕`).
                 if ui
-                    .add_enabled(can_back, Button::new("◀").min_size(Vec2::splat(24.0)))
+                    .add_enabled(
+                        can_back,
+                        Button::new(RichText::new("←").size(15.0))
+                            .frame_when_inactive(false)
+                            .corner_radius(CornerRadius::same(14))
+                            .min_size(Vec2::splat(28.0)),
+                    )
                     .on_hover_text("Back")
                     .clicked()
                     && let Some(wv) = engine.active_webview()
@@ -890,7 +1006,13 @@ impl BrowserChrome {
                 }
 
                 if ui
-                    .add_enabled(can_fwd, Button::new("▶").min_size(Vec2::splat(24.0)))
+                    .add_enabled(
+                        can_fwd,
+                        Button::new(RichText::new("→").size(15.0))
+                            .frame_when_inactive(false)
+                            .corner_radius(CornerRadius::same(14))
+                            .min_size(Vec2::splat(28.0)),
+                    )
                     .on_hover_text("Forward")
                     .clicked()
                     && let Some(wv) = engine.active_webview()
@@ -901,15 +1023,25 @@ impl BrowserChrome {
 
                 if loading {
                     if ui
-                        .add(Button::new("✕").min_size(Vec2::splat(24.0)))
-                        .on_hover_text("Stop")
+                        .add(
+                            Button::new(RichText::new("✕").size(13.0))
+                                .frame_when_inactive(false)
+                                .corner_radius(CornerRadius::same(14))
+                                .min_size(Vec2::splat(28.0)),
+                        )
+                        .on_hover_text("Stop loading")
                         .clicked()
                         && let Some(wv) = engine.active_webview()
                     {
                         wv.stop();
                     }
                 } else if ui
-                    .add(Button::new("↻").min_size(Vec2::splat(24.0)))
+                    .add(
+                        Button::new(RichText::new("↻").size(15.0))
+                            .frame_when_inactive(false)
+                            .corner_radius(CornerRadius::same(14))
+                            .min_size(Vec2::splat(28.0)),
+                    )
                     .on_hover_text("Reload (Ctrl/Cmd+R)")
                     .clicked()
                     && let Some(wv) = engine.active_webview()
@@ -918,206 +1050,692 @@ impl BrowserChrome {
                     wv.reload();
                 }
 
-                // Home button
-                if ui
-                    .add(Button::new("⌂").min_size(Vec2::splat(24.0)))
-                    .on_hover_text("Home (New Tab)")
-                    .clicked()
-                {
-                    self.omnibox_dirty = false;
-                    let home = if is_incognito {
-                        Url::parse("astralis://incognito").expect("valid URL")
-                    } else {
-                        Url::parse("astralis://newtab").expect("valid URL")
-                    };
-                    engine.navigate_active(home);
-                }
-
-                // Security / TLS badge + blocked-tracker counter
-                let (badge_text, badge_color, badge_tip) = match active_meta.map(|m| &m.security_badge)
-                {
-                    Some(SecurityBadge::SecureHttps) => ("🔒", colors.success, "Encrypted HTTPS connection"),
-                    Some(SecurityBadge::LocalSecure) => ("🏠", colors.success, "Local secure context"),
-                    Some(SecurityBadge::Internal) => ("✦", colors.accent, "Astralis internal page"),
-                    Some(SecurityBadge::MixedContent) => ("⚠", colors.warning, "HTTPS page with mixed content"),
-                    Some(SecurityBadge::InsecureHttp) => ("🔓", colors.warning, "Unencrypted HTTP connection"),
-                    Some(SecurityBadge::Dangerous(reason)) => ("⛔", colors.danger, reason.as_str()),
-                    None => ("✦", colors.text_muted, "No active page"),
-                };
                 let tab_blocked = active_meta.map(|m| m.blocked_count).unwrap_or(0);
-                let sec_label = if tab_blocked > 0 {
-                    format!("{badge_text} 🛡{tab_blocked}")
-                } else {
-                    badge_text.to_string()
-                };
-                if ui
-                    .add(Button::new(RichText::new(sec_label).color(badge_color)))
-                    .on_hover_text(badge_tip)
-                    .clicked()
-                {
-                    self.toggle_drawer(DrawerTab::Security);
-                }
+                let zoom = active_meta.map(|m| m.page_zoom).unwrap_or(1.0);
+                let matching_pw_count = self
+                    .cache
+                    .vault_match_count(&engine.profile, active_meta.and_then(|m| m.url.as_ref()));
+                let ext_count = self.cache.enabled_extension_count(&engine.profile);
 
-                // Right-aligned toolbar action buttons + flexible omnibox in the center.
+                // Right of Omnibox (`🧩N` only when extensions enabled or drawer active, plus `⋮` menu)
+                // and flexible centered pill Omnibox filling remaining horizontal space.
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    // Settings / System drawer button
-                    let sys_active = self.active_drawer == Some(DrawerTab::System);
-                    if ui
-                        .selectable_label(sys_active, "⚙")
-                        .on_hover_text("System & Updates (Ctrl/Cmd+,)")
-                        .clicked()
-                    {
-                        self.toggle_drawer(DrawerTab::System);
-                    }
+                    ui.spacing_mut().item_spacing.x = 6.0;
 
-                    // DevTools toggle button
-                    if ui
-                        .selectable_label(self.devtools.open, "🛠")
-                        .on_hover_text("Developer Tools (F12 / Ctrl+Shift+I)")
-                        .clicked()
-                    {
-                        self.devtools.toggle();
-                    }
-
-                    // Theme quick-switcher button
-                    let theme_active = self.active_drawer == Some(DrawerTab::Themes);
-                    if ui
-                        .selectable_label(theme_active, "🎨")
-                        .on_hover_text("Themes")
-                        .clicked()
-                    {
-                        self.toggle_drawer(DrawerTab::Themes);
-                    }
-
-                    // Extensions button + badge (served from cache)
-                    let ext_count = self.cache.enabled_extension_count(&engine.profile);
-                    let ext_label = if ext_count > 0 {
-                        format!("🧩{ext_count}")
+                    // `⋮` Overflow Menu Button (anchored BOTTOM_END to Chrome-style popup).
+                    let overflow_popup_id = Id::unique("astralis_overflow_menu_popup");
+                    let menu_open = Popup::is_id_open(ui.ctx(), overflow_popup_id);
+                    let menu_btn = ui
+                        .add(
+                            Button::new("")
+                                .selected(menu_open)
+                                .frame_when_inactive(menu_open)
+                                .corner_radius(CornerRadius::same(14))
+                                .min_size(Vec2::splat(28.0)),
+                        )
+                        .on_hover_text("Customize and control Astralis");
+                    let dot_color = if menu_open || self.available_update.is_some() {
+                        colors.accent
                     } else {
-                        "🧩".to_string()
+                        colors.text_primary
                     };
+                    paint_three_dots_icon(ui.painter(), menu_btn.rect.center(), dot_color);
+
+                    window_actions = self.render_overflow_menu(
+                        &menu_btn,
+                        overflow_popup_id,
+                        engine,
+                        colors,
+                        is_incognito,
+                        is_window_fullscreen,
+                        zoom,
+                        tab_blocked,
+                        ext_count,
+                    );
+
+                    // Subtle Extensions button ONLY when enabled extensions > 0 or Extensions drawer is open.
                     let ext_active = self.active_drawer == Some(DrawerTab::Extensions);
-                    if ui
-                        .selectable_label(ext_active, ext_label)
-                        .on_hover_text("Extensions (Ctrl/Cmd+Shift+E)")
-                        .clicked()
+                    if (ext_count > 0 || ext_active)
+                        && ui
+                            .add(
+                                Button::selectable(
+                                    ext_active,
+                                    RichText::new(if ext_count > 0 {
+                                        format!("🧩{ext_count}")
+                                    } else {
+                                        "🧩".to_string()
+                                    })
+                                    .size(13.0),
+                                )
+                                .corner_radius(CornerRadius::same(14))
+                                .min_size(Vec2::new(28.0, 28.0)),
+                            )
+                            .on_hover_text("Extensions (Ctrl/Cmd+Shift+E)")
+                            .clicked()
                     {
                         self.toggle_drawer(DrawerTab::Extensions);
                     }
 
-                    // Passwords & Passkeys button + matching credential count badge (served from cache)
-                    let matching_pw_count = self
-                        .cache
-                        .vault_match_count(&engine.profile, active_meta.and_then(|m| m.url.as_ref()));
-                    let pw_label = if matching_pw_count > 0 {
-                        format!("🔑{matching_pw_count}")
-                    } else {
-                        "🔑".to_string()
-                    };
-                    let pw_active = self.active_drawer == Some(DrawerTab::Passwords);
-                    if ui
-                        .selectable_label(pw_active, pw_label)
-                        .on_hover_text("Passwords & Passkeys (Ctrl/Cmd+Shift+P)")
-                        .clicked()
-                    {
-                        self.toggle_drawer(DrawerTab::Passwords);
-                    }
-
-                    // History drawer button
-                    let hist_active = self.active_drawer == Some(DrawerTab::History);
-                    if ui
-                        .selectable_label(hist_active, "🕘")
-                        .on_hover_text("History (Ctrl/Cmd+H)")
-                        .clicked()
-                    {
-                        self.toggle_drawer(DrawerTab::History);
-                    }
-
-                    // Bookmarks drawer button
-                    let bm_active = self.active_drawer == Some(DrawerTab::Bookmarks);
-                    if ui
-                        .selectable_label(bm_active, "⭐")
-                        .on_hover_text("Bookmarks (Ctrl/Cmd+Shift+O · Bar: Ctrl/Cmd+Shift+B)")
-                        .clicked()
-                    {
-                        self.toggle_drawer(DrawerTab::Bookmarks);
-                    }
-
-                    // Zoom indicator (click resets to 100%)
-                    let zoom = active_meta.map(|m| m.page_zoom).unwrap_or(1.0);
-                    if (zoom - 1.0).abs() > 0.01
-                        && ui
-                            .button(format!("{}%", (zoom * 100.0).round() as i32))
-                            .on_hover_text("Reset zoom (Ctrl/Cmd+0)")
-                            .clicked()
-                    {
-                        engine.set_active_zoom(1.0);
-                    }
-
-                    // Omnibox Star Button (`★` accent when bookmarked, `☆` muted when not; served from cache)
-                    let active_url_str = active_meta
-                        .and_then(|m| m.url.as_ref())
-                        .map(|u| u.as_str())
-                        .unwrap_or("");
-                    let is_starred = self.cache.is_url_bookmarked(&engine.profile, active_url_str);
-                    let (star_glyph, star_col, star_tip) = if is_starred {
-                        ("★", colors.accent, "Edit bookmark (Ctrl/Cmd+D)")
-                    } else {
-                        ("☆", colors.text_muted, "Bookmark this page (Ctrl/Cmd+D)")
-                    };
-                    if ui
-                        .add(
-                            Button::new(RichText::new(star_glyph).size(15.0).color(star_col))
-                                .min_size(Vec2::splat(24.0)),
-                        )
-                        .on_hover_text(star_tip)
-                        .clicked()
-                    {
-                        self.trigger_bookmark_active(engine);
-                    }
-
-                    // Omnibox URL / Search input fills remaining horizontal space.
+                    // Single Pill Omnibox containing left security badge, frameless TextEdit,
+                    // and right inline controls (Zoom%, Passwords match chip, Star).
                     let omnibox_id = Id::unique("astralis_omnibox_input");
-                    let hint = if is_incognito {
-                        "Search privately or enter address"
+                    let omnibox_focused = ui.ctx().memory(|m| m.has_focus(omnibox_id));
+                    let omnibox_stroke = if omnibox_focused {
+                        Stroke::new(1.5, colors.input_focus_border)
                     } else {
-                        "Search or enter address"
+                        Stroke::new(1.0, colors.input_border)
                     };
-                    let resp = ui.add_sized(
-                        ui.available_size(),
-                        TextEdit::singleline(&mut self.omnibox_text)
-                            .id(omnibox_id)
-                            .hint_text(hint),
-                    );
 
-                    if self.focus_omnibox_requested {
-                        self.focus_omnibox_requested = false;
-                        resp.request_focus();
-                    }
-                    if resp.changed() {
-                        self.omnibox_dirty = true;
-                    }
-                    if resp.gained_focus()
-                        && let Some(mut state) = TextEditState::load(ui.ctx(), omnibox_id)
-                    {
-                        state.cursor.set_char_range(Some(CCursorRange::two(
-                            CCursor::new(0),
-                            CCursor::new(self.omnibox_text.chars().count()),
-                        )));
-                        state.store(ui.ctx(), omnibox_id);
-                    }
-                    if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                        self.omnibox_dirty = false;
-                        if let Some(url) = crate::resolve_omnibox_input(
-                            &self.omnibox_text,
-                            crate::DEFAULT_SEARCH_TEMPLATE,
-                        ) {
-                            engine.navigate_active(url);
-                        }
-                    }
+                    let pill_width = ui.available_width().max(120.0);
+                    Frame::NONE
+                        .fill(colors.input_bg)
+                        .stroke(omnibox_stroke)
+                        .corner_radius(CornerRadius::same(16))
+                        .inner_margin(egui::Margin::symmetric(8, 2))
+                        .show(ui, |ui| {
+                            ui.set_width((pill_width - 16.0).max(100.0));
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+
+                                // Left inside pill: security icon (+ tiny `🛡N` chip ONLY if `tab_blocked > 0`).
+                                let (badge_text, badge_color, badge_tip) =
+                                    match active_meta.map(|m| &m.security_badge) {
+                                        Some(SecurityBadge::SecureHttps) => {
+                                            ("🔒", colors.success, "Encrypted HTTPS connection")
+                                        }
+                                        Some(SecurityBadge::LocalSecure) => {
+                                            ("🔒", colors.success, "Local secure context")
+                                        }
+                                        Some(SecurityBadge::Internal) => {
+                                            ("✦", colors.accent, "Astralis internal page")
+                                        }
+                                        Some(SecurityBadge::MixedContent) => {
+                                            ("⚠", colors.warning, "HTTPS page with mixed content")
+                                        }
+                                        Some(SecurityBadge::InsecureHttp) => {
+                                            ("🔓", colors.warning, "Unencrypted HTTP connection")
+                                        }
+                                        Some(SecurityBadge::Dangerous(reason)) => {
+                                            ("⛔", colors.danger, reason.as_str())
+                                        }
+                                        None => ("✦", colors.text_muted, "No active page"),
+                                    };
+                                let sec_label = if tab_blocked > 0 {
+                                    format!("{badge_text} 🛡{tab_blocked}")
+                                } else {
+                                    badge_text.to_string()
+                                };
+                                if ui
+                                    .add(
+                                        Button::new(
+                                            RichText::new(sec_label).size(12.5).color(badge_color),
+                                        )
+                                        .frame_when_inactive(false)
+                                        .corner_radius(CornerRadius::same(12))
+                                        .min_size(Vec2::new(22.0, 22.0)),
+                                    )
+                                    .on_hover_text(badge_tip)
+                                    .clicked()
+                                {
+                                    self.toggle_drawer(DrawerTab::Security);
+                                }
+
+                                // Right inside pill: Star, optional `🔑N`, optional `Zoom%`, and center frameless TextEdit.
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+
+                                    // Star bookmark button (`★`/`☆`, `Ctrl/Cmd+D`).
+                                    let active_url_str = active_meta
+                                        .and_then(|m| m.url.as_ref())
+                                        .map(|u| u.as_str())
+                                        .unwrap_or("");
+                                    let is_starred =
+                                        self.cache.is_url_bookmarked(&engine.profile, active_url_str);
+                                    let (star_glyph, star_col, star_tip) = if is_starred {
+                                        ("★", colors.accent, "Edit bookmark (Ctrl/Cmd+D)")
+                                    } else {
+                                        ("☆", colors.text_muted, "Bookmark this page (Ctrl/Cmd+D)")
+                                    };
+                                    if ui
+                                        .add(
+                                            Button::new(
+                                                RichText::new(star_glyph).size(14.5).color(star_col),
+                                            )
+                                            .frame_when_inactive(false)
+                                            .corner_radius(CornerRadius::same(11))
+                                            .min_size(Vec2::splat(22.0)),
+                                        )
+                                        .on_hover_text(star_tip)
+                                        .clicked()
+                                    {
+                                        self.trigger_bookmark_active(engine);
+                                    }
+
+                                    // Vault match chip ONLY when `matching_pw_count > 0`.
+                                    if matching_pw_count > 0
+                                        && ui
+                                            .add(
+                                                Button::new(
+                                                    RichText::new(format!("🔑{matching_pw_count}"))
+                                                        .size(11.5)
+                                                        .color(colors.accent),
+                                                )
+                                                .frame_when_inactive(false)
+                                                .corner_radius(CornerRadius::same(10))
+                                                .min_size(Vec2::new(24.0, 20.0)),
+                                            )
+                                            .on_hover_text(
+                                                "Saved passwords for this site (Ctrl/Cmd+Shift+P)",
+                                            )
+                                            .clicked()
+                                    {
+                                        self.toggle_drawer(DrawerTab::Passwords);
+                                    }
+
+                                    // Zoom pill ONLY when `|zoom - 1.0| > 0.01`.
+                                    if (zoom - 1.0).abs() > 0.01
+                                        && ui
+                                            .add(
+                                                Button::new(
+                                                    RichText::new(format!(
+                                                        "{}%",
+                                                        (zoom * 100.0).round() as i32
+                                                    ))
+                                                    .size(11.0)
+                                                    .color(colors.text_secondary),
+                                                )
+                                                .fill(colors.panel_bg)
+                                                .stroke(Stroke::new(0.75, colors.border))
+                                                .corner_radius(CornerRadius::same(10))
+                                                .min_size(Vec2::new(36.0, 20.0)),
+                                            )
+                                            .on_hover_text("Reset zoom to 100% (Ctrl/Cmd+0)")
+                                            .clicked()
+                                    {
+                                        engine.set_active_zoom(1.0);
+                                    }
+
+                                    // Center inside pill: frameless single-line Omnibox TextEdit.
+                                    let hint = if is_incognito {
+                                        "Search privately or enter web address"
+                                    } else {
+                                        "Search or enter web address"
+                                    };
+                                    let edit_w = ui.available_width().max(48.0);
+                                    let resp = ui.add_sized(
+                                        Vec2::new(edit_w, 22.0),
+                                        TextEdit::singleline(&mut self.omnibox_text)
+                                            .id(omnibox_id)
+                                            .frame(Frame::NONE)
+                                            .hint_text(hint),
+                                    );
+
+                                    if self.focus_omnibox_requested {
+                                        self.focus_omnibox_requested = false;
+                                        resp.request_focus();
+                                    }
+                                    if resp.changed() {
+                                        self.omnibox_dirty = true;
+                                    }
+                                    if resp.gained_focus()
+                                        && let Some(mut state) =
+                                            TextEditState::load(ui.ctx(), omnibox_id)
+                                    {
+                                        state.cursor.set_char_range(Some(CCursorRange::two(
+                                            CCursor::new(0),
+                                            CCursor::new(self.omnibox_text.chars().count()),
+                                        )));
+                                        state.store(ui.ctx(), omnibox_id);
+                                    }
+                                    if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                                        self.omnibox_dirty = false;
+                                        if let Some(url) = crate::resolve_omnibox_input(
+                                            &self.omnibox_text,
+                                            crate::DEFAULT_SEARCH_TEMPLATE,
+                                        ) {
+                                            engine.navigate_active(url);
+                                        }
+                                    }
+                                });
+                            });
+                        });
                 });
             });
         });
+
+        window_actions
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_overflow_menu(
+        &mut self,
+        menu_btn: &egui::Response,
+        popup_id: Id,
+        engine: &Rc<BrowserEngine>,
+        colors: ChromeColors,
+        is_incognito: bool,
+        is_window_fullscreen: bool,
+        zoom: f32,
+        tab_blocked: u64,
+        ext_count: usize,
+    ) -> ChromeWindowActions {
+        let mut actions = ChromeWindowActions::default();
+        let mut close_popup = false;
+
+        let menu_frame = Frame::NONE
+            .fill(colors.panel_bg)
+            .stroke(Stroke::new(1.0, colors.border))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(egui::Margin::same(10))
+            .shadow(Shadow {
+                offset: [0, 4],
+                blur: 14,
+                spread: 0,
+                color: Color32::from_black_alpha(90),
+            });
+
+        Popup::from_toggle_button_response(menu_btn)
+            .id(popup_id)
+            .kind(PopupKind::Menu)
+            .align(RectAlign::BOTTOM_END)
+            .gap(6.0)
+            .width(324.0)
+            .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+            .frame(menu_frame)
+            .show(|ui| {
+                ui.set_width(304.0);
+                ui.spacing_mut().item_spacing.y = 8.0;
+
+                // Optional slim accent banner ONLY when a newer Astralis release is available.
+                if let Some(ref update) = self.available_update {
+                    let banner_text = format!("⬆  Update available: {}", update.tag_name);
+                    let banner = Button::new(
+                        RichText::new(banner_text)
+                            .strong()
+                            .size(12.5)
+                            .color(Color32::WHITE),
+                    )
+                    .fill(colors.accent.lerp_to_gamma(colors.panel_bg, 0.25))
+                    .stroke(Stroke::new(1.0, colors.accent))
+                    .corner_radius(CornerRadius::same(10))
+                    .min_size(Vec2::new(304.0, 34.0));
+                    if ui.add(banner).clicked() {
+                        self.active_drawer = Some(DrawerTab::System);
+                        self.invalidate_cache_for_drawer(DrawerTab::System);
+                        close_popup = true;
+                    }
+                }
+
+                // Top 3 Quick-Action Pill Cards (`New tab`, `New window`, `Incognito`).
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let card_w = (304.0 - 16.0) / 3.0;
+                    if overflow_quick_action_card(
+                        ui,
+                        card_w,
+                        QuickActionIcon::NewTab,
+                        "New tab",
+                        colors,
+                    )
+                    .on_hover_text(platform_shortcut("T", false))
+                    .clicked()
+                    {
+                        self.omnibox_dirty = false;
+                        let url = Url::parse("astralis://newtab").expect("valid URL");
+                        engine.create_tab(url, engine.profile.is_incognito);
+                        self.focus_omnibox_requested = true;
+                        close_popup = true;
+                    }
+                    if overflow_quick_action_card(
+                        ui,
+                        card_w,
+                        QuickActionIcon::NewWindow,
+                        "New window",
+                        colors,
+                    )
+                    .clicked()
+                    {
+                        actions.open_new_window = true;
+                        close_popup = true;
+                    }
+                    if overflow_quick_action_card(
+                        ui,
+                        card_w,
+                        QuickActionIcon::Incognito,
+                        "Incognito",
+                        colors,
+                    )
+                    .on_hover_text(platform_shortcut("N", true))
+                    .clicked()
+                    {
+                        self.omnibox_dirty = false;
+                        let url = Url::parse("astralis://incognito").expect("valid URL");
+                        engine.create_tab(url, true);
+                        self.focus_omnibox_requested = true;
+                        close_popup = true;
+                    }
+                });
+
+                // Section: Your Astralis
+                ui.label(
+                    RichText::new("Your Astralis")
+                        .size(13.0)
+                        .color(colors.text_secondary),
+                );
+                overflow_section_frame(colors, egui::Margin::same(6)).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+
+                    // Profile header row: circular monogram + profile name + Encrypted/Incognito pill + `›`
+                    let (row_rect, row_resp) = ui.allocate_exact_size(
+                        Vec2::new(ui.available_width().max(260.0), 38.0),
+                        Sense::click(),
+                    );
+                    if row_resp.hovered() {
+                        ui.painter().rect_filled(
+                            row_rect,
+                            CornerRadius::same(8),
+                            colors.tab_hover_bg,
+                        );
+                    }
+                    let avatar_center = egui::pos2(row_rect.min.x + 20.0, row_rect.center().y);
+                    let avatar_col = if is_incognito {
+                        colors.incognito_accent
+                    } else {
+                        colors.accent
+                    };
+                    paint_profile_avatar(
+                        ui.painter(),
+                        avatar_center,
+                        &engine.profile.profile_name,
+                        avatar_col,
+                    );
+                    ui.painter().text(
+                        egui::pos2(row_rect.min.x + 42.0, row_rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        truncate_text(&engine.profile.profile_name, 16),
+                        egui::FontId::proportional(13.5),
+                        colors.text_primary,
+                    );
+                    let pill_label = if is_incognito {
+                        "Incognito"
+                    } else {
+                        "Encrypted"
+                    };
+                    let pill_w = 72.0;
+                    let pill_rect = egui::Rect::from_center_size(
+                        egui::pos2(row_rect.max.x - 22.0 - pill_w * 0.5, row_rect.center().y),
+                        Vec2::new(pill_w, 22.0),
+                    );
+                    ui.painter().rect_filled(
+                        pill_rect,
+                        CornerRadius::same(11),
+                        avatar_col.lerp_to_gamma(colors.panel_bg, 0.25),
+                    );
+                    ui.painter().text(
+                        pill_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        pill_label,
+                        egui::FontId::proportional(11.5),
+                        Color32::WHITE,
+                    );
+                    ui.painter().text(
+                        egui::pos2(row_rect.max.x - 10.0, row_rect.center().y),
+                        egui::Align2::CENTER_CENTER,
+                        "›",
+                        egui::FontId::proportional(15.0),
+                        colors.text_muted,
+                    );
+                    if row_resp.clicked() {
+                        self.omnibox_dirty = false;
+                        let url = Url::parse("astralis://about").expect("valid URL");
+                        engine.navigate_active(url);
+                        close_popup = true;
+                    }
+
+                    ui.separator();
+
+                    if overflow_menu_row(ui, "🔑", "Passwords and autofill", "›", colors).clicked()
+                    {
+                        self.toggle_drawer(DrawerTab::Passwords);
+                        close_popup = true;
+                    }
+                    let hist_sc = platform_shortcut("H", false);
+                    if overflow_menu_row(ui, "🕘", "History", &hist_sc, colors).clicked() {
+                        self.toggle_drawer(DrawerTab::History);
+                        close_popup = true;
+                    }
+                    let bm_sc = platform_shortcut("O", true);
+                    if overflow_menu_row(ui, "☆", "Bookmarks and lists", &bm_sc, colors).clicked()
+                    {
+                        self.toggle_drawer(DrawerTab::Bookmarks);
+                        close_popup = true;
+                    }
+                    let bm_bar_sc = platform_shortcut("B", true);
+                    let bm_bar_icon = if self.bookmarks_bar_visible {
+                        "☑"
+                    } else {
+                        "☐"
+                    };
+                    if overflow_menu_row(
+                        ui,
+                        bm_bar_icon,
+                        "Show bookmarks bar",
+                        &bm_bar_sc,
+                        colors,
+                    )
+                    .clicked()
+                    {
+                        self.toggle_bookmarks_bar(&engine.profile);
+                    }
+                    let ext_hint = if ext_count > 0 {
+                        format!("{ext_count} ›")
+                    } else {
+                        "›".to_string()
+                    };
+                    if overflow_menu_row(ui, "🧩", "Extensions", &ext_hint, colors).clicked() {
+                        self.toggle_drawer(DrawerTab::Extensions);
+                        close_popup = true;
+                    }
+                    #[cfg(target_os = "macos")]
+                    let del_sc = "⌘⇧⌫";
+                    #[cfg(not(target_os = "macos"))]
+                    let del_sc = "Ctrl+Shift+Del";
+                    if overflow_menu_row(ui, "✕", "Delete browsing data", del_sc, colors).clicked()
+                    {
+                        self.open_delete_browsing_data_modal();
+                        close_popup = true;
+                    }
+                });
+
+                // Section: Tools and actions
+                ui.label(
+                    RichText::new("Tools and actions")
+                        .size(13.0)
+                        .color(colors.text_secondary),
+                );
+
+                // Zoom + Fullscreen Card
+                overflow_section_frame(colors, egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("🔍  Zoom").color(colors.text_primary));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+
+                            let fs_tip = if is_window_fullscreen {
+                                "Exit fullscreen (F11)"
+                            } else {
+                                "Fullscreen (F11)"
+                            };
+                            let fs_btn = ui
+                                .add(
+                                    Button::new("")
+                                        .fill(colors.panel_bg)
+                                        .corner_radius(CornerRadius::same(13))
+                                        .min_size(Vec2::splat(26.0)),
+                                )
+                                .on_hover_text(fs_tip);
+                            paint_fullscreen_icon(
+                                ui.painter(),
+                                fs_btn.rect.center(),
+                                is_window_fullscreen,
+                                if is_window_fullscreen {
+                                    colors.accent
+                                } else {
+                                    colors.text_primary
+                                },
+                            );
+                            if fs_btn.clicked() {
+                                actions.toggle_fullscreen = true;
+                                close_popup = true;
+                            }
+
+                            ui.separator();
+
+                            if ui
+                                .add(
+                                    Button::new(RichText::new("+").size(14.0))
+                                        .fill(colors.panel_bg)
+                                        .corner_radius(CornerRadius::same(13))
+                                        .min_size(Vec2::splat(26.0)),
+                                )
+                                .on_hover_text("Zoom in")
+                                .clicked()
+                            {
+                                engine.set_active_zoom(zoom + 0.1);
+                            }
+
+                            let pct = (zoom * 100.0).round() as i32;
+                            if ui
+                                .add(
+                                    Button::new(
+                                        RichText::new(format!("{pct}%"))
+                                            .size(12.5)
+                                            .color(colors.text_primary),
+                                    )
+                                    .frame_when_inactive(false)
+                                    .corner_radius(CornerRadius::same(8))
+                                    .min_size(Vec2::new(42.0, 24.0)),
+                                )
+                                .on_hover_text("Reset zoom to 100%")
+                                .clicked()
+                            {
+                                engine.set_active_zoom(1.0);
+                            }
+
+                            if ui
+                                .add(
+                                    Button::new(RichText::new("−").size(14.0))
+                                        .fill(colors.panel_bg)
+                                        .corner_radius(CornerRadius::same(13))
+                                        .min_size(Vec2::splat(26.0)),
+                                )
+                                .on_hover_text("Zoom out")
+                                .clicked()
+                            {
+                                engine.set_active_zoom(zoom - 0.1);
+                            }
+                        });
+                    });
+                });
+
+                // Tools Card
+                overflow_section_frame(colors, egui::Margin::same(6)).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+
+                    let find_sc = platform_shortcut("F", false);
+                    if overflow_menu_row(ui, "🔍", "Find in page", &find_sc, colors).clicked() {
+                        self.open_find_bar();
+                        close_popup = true;
+                    }
+                    let src_sc = platform_shortcut("U", false);
+                    if overflow_menu_row(ui, "📄", "View page source", &src_sc, colors).clicked() {
+                        self.request_view_source(engine);
+                        close_popup = true;
+                    }
+                    if overflow_menu_row(ui, "🛠", "Developer tools", "F12", colors).clicked() {
+                        self.devtools.toggle();
+                        close_popup = true;
+                    }
+                    let sec_hint = if tab_blocked > 0 {
+                        format!("🛡{tab_blocked} ›")
+                    } else {
+                        "›".to_string()
+                    };
+                    if overflow_menu_row(ui, "🛡", "Shields & security", &sec_hint, colors)
+                        .clicked()
+                    {
+                        self.toggle_drawer(DrawerTab::Security);
+                        close_popup = true;
+                    }
+                    if overflow_menu_row(ui, "🎨", "Themes & appearance", "›", colors).clicked() {
+                        self.toggle_drawer(DrawerTab::Themes);
+                        close_popup = true;
+                    }
+                    let sys_hint = if self.available_update.is_some() {
+                        "● ›"
+                    } else {
+                        "›"
+                    };
+                    if overflow_menu_row(ui, "⚙", "Media, DRM & updates", sys_hint, colors)
+                        .clicked()
+                    {
+                        self.toggle_drawer(DrawerTab::System);
+                        close_popup = true;
+                    }
+                });
+
+                // Footer Row (`Exit` | `Settings` on left, `About ›` on right).
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if ui
+                        .add(
+                            Button::new(RichText::new("⎋  Exit").color(colors.text_primary))
+                                .frame_when_inactive(false)
+                                .corner_radius(CornerRadius::same(8)),
+                        )
+                        .clicked()
+                    {
+                        engine.request_exit();
+                        close_popup = true;
+                    }
+                    if ui
+                        .add(
+                            Button::new(RichText::new("⚙  Settings").color(colors.text_primary))
+                                .frame_when_inactive(false)
+                                .corner_radius(CornerRadius::same(8)),
+                        )
+                        .clicked()
+                    {
+                        self.omnibox_dirty = false;
+                        let url = Url::parse("astralis://settings").expect("valid URL");
+                        engine.navigate_active(url);
+                        close_popup = true;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(
+                                Button::new(
+                                    RichText::new("About  ›").color(colors.text_secondary),
+                                )
+                                .frame_when_inactive(false)
+                                .corner_radius(CornerRadius::same(8)),
+                            )
+                            .clicked()
+                        {
+                            self.omnibox_dirty = false;
+                            let url = Url::parse("astralis://about").expect("valid URL");
+                            engine.navigate_active(url);
+                            close_popup = true;
+                        }
+                    });
+                });
+            });
+
+        if close_popup {
+            Popup::close_id(&menu_btn.ctx, popup_id);
+        }
+
+        actions
     }
 
     fn render_bookmarks_bar(
@@ -1467,7 +2085,7 @@ impl BrowserChrome {
                     DrawerTab::Extensions => self.render_extensions_drawer(ui, engine),
                     DrawerTab::Themes => self.render_themes_drawer(ui, engine, colors, is_incognito),
                     DrawerTab::Security => self.render_security_drawer(ui, engine),
-                    DrawerTab::System => self.render_system_drawer(ui, engine),
+                    DrawerTab::System => self.render_system_drawer(ui, engine, colors),
                 });
             });
     }
@@ -2324,11 +2942,95 @@ impl BrowserChrome {
         }
     }
 
-    fn render_system_drawer(&mut self, ui: &mut Ui, engine: &Rc<BrowserEngine>) {
-        ui.heading("Updates & System");
+    fn render_system_drawer(
+        &mut self,
+        ui: &mut Ui,
+        engine: &Rc<BrowserEngine>,
+        colors: ChromeColors,
+    ) {
+        ui.heading("Media, DRM & System");
         ui.label(format!("Astralis v{}", crate::VERSION));
         ui.label(format!("Profile: {}", engine.profile.profile_name));
         ui.label(format!("Keyring: {}", engine.profile.keyring_backend));
+
+        ui.separator();
+        ui.label(RichText::new("Media & DRM").strong());
+        let drm = self.cached_drm_status.get_or_insert_with(|| {
+            let configured = engine.profile.widevine_cdm_path();
+            if self.drm_cdm_path_input.is_empty()
+                && let Some(ref p) = configured
+            {
+                self.drm_cdm_path_input = p.clone();
+            }
+            crate::drm::detect_drm_status(configured.as_deref())
+        });
+        ui.label(format!("Media backend: {}", drm.media_backend_label()));
+        ui.label(format!(
+            "W3C EME ClearKey (org.w3.clearkey): {}",
+            if drm.eme_clearkey_enabled {
+                "Enabled"
+            } else {
+                "Disabled"
+            }
+        ));
+        ui.label(format!(
+            "W3C MSE (MediaSource): {}",
+            if drm.mse_supported {
+                "Supported"
+            } else {
+                "Not yet supported"
+            }
+        ));
+        let wv_col = match drm.widevine_state {
+            crate::drm::WidevineCdmState::DetectedInactive => colors.warning,
+            crate::drm::WidevineCdmState::ConfiguredMissing => colors.danger,
+            crate::drm::WidevineCdmState::NotConfigured => colors.text_secondary,
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Widevine CDM (com.widevine.alpha):");
+            ui.label(RichText::new(drm.widevine_badge()).strong().color(wv_col));
+        });
+        ui.label(
+            RichText::new(&drm.widevine_status)
+                .small()
+                .color(colors.text_muted),
+        );
+
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(format!(
+                "User-supplied Widevine CDM path (or set {}):",
+                crate::drm::WIDEVINE_CDM_PATH_ENV
+            ))
+            .small(),
+        );
+        ui.horizontal(|ui| {
+            ui.add(
+                TextEdit::singleline(&mut self.drm_cdm_path_input)
+                    .hint_text("/path/to/libwidevinecdm.so")
+                    .desired_width(180.0),
+            );
+            if ui.button("Save").clicked() {
+                engine
+                    .profile
+                    .set_widevine_cdm_path(Some(&self.drm_cdm_path_input));
+                let updated = crate::drm::detect_drm_status(
+                    engine.profile.widevine_cdm_path().as_deref(),
+                );
+                self.drm_status_msg = Some(format!("Widevine status: {}", updated.widevine_badge()));
+                self.cached_drm_status = Some(updated);
+            }
+            if ui.button("Clear").clicked() {
+                self.drm_cdm_path_input.clear();
+                engine.profile.set_widevine_cdm_path(None);
+                let updated = crate::drm::detect_drm_status(None);
+                self.drm_status_msg = Some("Cleared configured Widevine CDM path.".to_string());
+                self.cached_drm_status = Some(updated);
+            }
+        });
+        if let Some(ref msg) = self.drm_status_msg {
+            ui.label(RichText::new(msg).small().color(colors.text_secondary));
+        }
 
         ui.separator();
         ui.label(RichText::new("Auto-Updater (GitHub Releases)").strong());
@@ -2580,6 +3282,308 @@ impl BrowserChrome {
             }
         }
     }
+
+    fn render_delete_browsing_data_modal(
+        &mut self,
+        ctx: &egui::Context,
+        engine: &Rc<BrowserEngine>,
+        colors: ChromeColors,
+    ) {
+        let Some(mut state) = self.delete_data_modal.take() else {
+            return;
+        };
+
+        let history_count = engine.profile.list_history().len();
+        let cache_stats = engine.profile.cache.stats();
+        let cookie_count = engine.profile.cookies.len();
+        let private_tabs_count = engine
+            .tabs_metadata()
+            .iter()
+            .filter(|t| t.is_private)
+            .count();
+
+        let mut keep_open = true;
+        let mut confirm_delete = false;
+
+        Modal::new(Id::unique("astralis_delete_browsing_data_modal")).show(ctx, |ui| {
+            ui.set_min_width(360.0);
+            ui.heading("Delete browsing data");
+            ui.label(
+                RichText::new("Select the local encrypted data you want to remove from this profile.")
+                    .small()
+                    .color(colors.text_secondary),
+            );
+            ui.add_space(8.0);
+
+            ui.checkbox(
+                &mut state.clear_history,
+                format!("Browsing history ({history_count} entries)"),
+            );
+            ui.checkbox(
+                &mut state.clear_cache,
+                format!(
+                    "Encrypted cache ({} entries, {:.1} KiB)",
+                    cache_stats.entry_count,
+                    cache_stats.total_encrypted_bytes as f64 / 1024.0
+                ),
+            );
+            ui.checkbox(
+                &mut state.clear_cookies,
+                format!("Cookies and site data ({cookie_count} stored cookies)"),
+            );
+            ui.checkbox(
+                &mut state.close_incognito_tabs,
+                format!("Close Incognito tabs and purge private data ({private_tabs_count} open)"),
+            );
+
+            ui.add_space(10.0);
+            let any_selected = state.clear_history
+                || state.clear_cache
+                || state.clear_cookies
+                || state.close_incognito_tabs;
+
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let delete_btn = Button::new(RichText::new("Delete data").color(Color32::WHITE))
+                        .fill(colors.danger)
+                        .corner_radius(CornerRadius::same(8));
+                    if ui.add_enabled(any_selected, delete_btn).clicked() {
+                        confirm_delete = true;
+                        keep_open = false;
+                    }
+                    if ui
+                        .add(Button::new("Cancel").corner_radius(CornerRadius::same(8)))
+                        .clicked()
+                        || ui.input(|i| i.key_pressed(Key::Escape))
+                    {
+                        keep_open = false;
+                    }
+                });
+            });
+        });
+
+        if confirm_delete {
+            let _ = engine.profile.clear_browsing_data(ClearBrowsingDataOptions {
+                history: state.clear_history,
+                cache: state.clear_cache,
+                cookies: false, // Handled below via `engine.clear_all_cookies()` to also clear Servo's live jar.
+            });
+            if state.clear_cookies {
+                engine.clear_all_cookies();
+            }
+            if state.close_incognito_tabs {
+                engine.close_all_private_tabs();
+                self.cache.invalidate_bookmarks();
+            }
+            if state.clear_history {
+                self.hist_status_msg = Some("Cleared browsing history.".to_string());
+            }
+        }
+
+        if keep_open {
+            self.delete_data_modal = Some(state);
+        }
+    }
+}
+
+fn overflow_section_card_bg(colors: ChromeColors) -> Color32 {
+    if colors.panel_bg == colors.tab_active_bg {
+        colors.input_bg
+    } else {
+        colors.tab_active_bg.lerp_to_gamma(colors.panel_bg, 0.35)
+    }
+}
+
+fn overflow_section_frame(colors: ChromeColors, inner_margin: egui::Margin) -> Frame {
+    Frame::NONE
+        .fill(overflow_section_card_bg(colors))
+        .stroke(Stroke::new(0.75, colors.border))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(inner_margin)
+}
+
+fn overflow_menu_row(
+    ui: &mut Ui,
+    icon: &str,
+    label: &str,
+    right_hint: &str,
+    colors: ChromeColors,
+) -> egui::Response {
+    let width = ui.available_width().max(180.0);
+    let mut btn = Button::new(RichText::new(format!("{icon}  {label}")).color(colors.text_primary))
+        .frame_when_inactive(false)
+        .corner_radius(CornerRadius::same(8))
+        .min_size(Vec2::new(width, 30.0));
+    if !right_hint.is_empty() {
+        btn = btn.shortcut_text(RichText::new(right_hint).small().color(colors.text_muted));
+    }
+    ui.add(btn)
+}
+
+fn overflow_quick_action_card(
+    ui: &mut Ui,
+    width: f32,
+    icon_kind: QuickActionIcon,
+    label: &str,
+    colors: ChromeColors,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 54.0), Sense::click());
+    let fill = if response.is_pointer_button_down_on() {
+        colors.tab_active_bg
+    } else if response.hovered() {
+        colors.tab_hover_bg
+    } else {
+        Color32::TRANSPARENT
+    };
+    let stroke_col = if response.hovered() {
+        colors.accent
+    } else {
+        colors.accent.lerp_to_gamma(colors.border, 0.5)
+    };
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        CornerRadius::same(10),
+        fill,
+        Stroke::new(1.0, stroke_col),
+        StrokeKind::Inside,
+    );
+
+    let icon_center = egui::pos2(rect.center().x, rect.min.y + 20.0);
+    let icon_color = colors.text_primary;
+    match icon_kind {
+        QuickActionIcon::NewTab => {
+            let box_rect = egui::Rect::from_center_size(icon_center, Vec2::new(15.0, 12.0));
+            painter.rect_stroke(
+                box_rect,
+                CornerRadius::same(2),
+                Stroke::new(1.4, icon_color),
+                StrokeKind::Inside,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(box_rect.min.x + 2.0, box_rect.min.y + 3.5),
+                    egui::pos2(box_rect.max.x - 2.0, box_rect.min.y + 3.5),
+                ],
+                Stroke::new(1.2, icon_color),
+            );
+        }
+        QuickActionIcon::NewWindow => {
+            let box_rect = egui::Rect::from_center_size(icon_center, Vec2::new(14.0, 12.0));
+            painter.rect_stroke(
+                box_rect,
+                CornerRadius::same(2),
+                Stroke::new(1.4, icon_color),
+                StrokeKind::Inside,
+            );
+            let plus_c = egui::pos2(box_rect.max.x - 1.0, box_rect.min.y + 1.0);
+            painter.line_segment(
+                [
+                    egui::pos2(plus_c.x - 3.0, plus_c.y),
+                    egui::pos2(plus_c.x + 3.0, plus_c.y),
+                ],
+                Stroke::new(1.4, colors.accent),
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(plus_c.x, plus_c.y - 3.0),
+                    egui::pos2(plus_c.x, plus_c.y + 3.0),
+                ],
+                Stroke::new(1.4, colors.accent),
+            );
+        }
+        QuickActionIcon::Incognito => {
+            painter.text(
+                icon_center,
+                egui::Align2::CENTER_CENTER,
+                "🛡",
+                egui::FontId::proportional(15.0),
+                colors.incognito_accent,
+            );
+        }
+    }
+
+    painter.text(
+        egui::pos2(rect.center().x, rect.max.y - 14.0),
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::FontId::proportional(12.0),
+        colors.text_primary,
+    );
+    response
+}
+
+#[derive(Debug, Clone, Copy)]
+enum QuickActionIcon {
+    NewTab,
+    NewWindow,
+    Incognito,
+}
+
+fn paint_three_dots_icon(painter: &egui::Painter, center: egui::Pos2, color: Color32) {
+    for dy in [-4.5_f32, 0.0, 4.5] {
+        painter.circle_filled(egui::pos2(center.x, center.y + dy), 1.5, color);
+    }
+}
+
+fn paint_fullscreen_icon(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    is_fullscreen: bool,
+    color: Color32,
+) {
+    let s = Stroke::new(1.4, color);
+    let r = 5.0;
+    let arm = 3.0;
+    if !is_fullscreen {
+        // Outward corners (`[ ]` enter fullscreen)
+        for (sx, sy) in [(-1.0_f32, -1.0_f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+            let corner = egui::pos2(center.x + sx * r, center.y + sy * r);
+            painter.line_segment([corner, egui::pos2(corner.x - sx * arm, corner.y)], s);
+            painter.line_segment([corner, egui::pos2(corner.x, corner.y - sy * arm)], s);
+        }
+    } else {
+        // Inward corners (exit fullscreen)
+        for (sx, sy) in [(-1.0_f32, -1.0_f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+            let inner = egui::pos2(center.x + sx * 2.0, center.y + sy * 2.0);
+            painter.line_segment([inner, egui::pos2(inner.x + sx * arm, inner.y)], s);
+            painter.line_segment([inner, egui::pos2(inner.x, inner.y + sy * arm)], s);
+        }
+    }
+}
+
+fn paint_profile_avatar(painter: &egui::Painter, center: egui::Pos2, name: &str, fill: Color32) {
+    painter.circle_filled(center, 14.0, fill);
+    let ch = name
+        .chars()
+        .find(|c| c.is_alphanumeric())
+        .unwrap_or('A')
+        .to_ascii_uppercase();
+    painter.text(
+        center,
+        egui::Align2::CENTER_CENTER,
+        ch.to_string(),
+        egui::FontId::proportional(14.0),
+        Color32::WHITE,
+    );
+}
+
+#[cfg(target_os = "macos")]
+fn platform_shortcut(key: &str, shift: bool) -> String {
+    if shift {
+        format!("⌘⇧{key}")
+    } else {
+        format!("⌘{key}")
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn platform_shortcut(key: &str, shift: bool) -> String {
+    if shift {
+        format!("Ctrl+Shift+{key}")
+    } else {
+        format!("Ctrl+{key}")
+    }
 }
 
 fn truncate_text(input: &str, max_chars: usize) -> String {
@@ -2741,5 +3745,30 @@ mod tests {
         assert!(cache.extensions_dirty);
         assert_eq!(cache.enabled_extension_count(&profile), 0);
         assert!(!cache.extensions_dirty);
+    }
+
+    #[test]
+    fn bookmarks_bar_defaults_hidden_and_modal_state_tracks_delete_browsing_data() {
+        let profile = BrowserProfile::new_ephemeral().expect("ephemeral profile");
+        profile
+            .add_bookmark("Rust".into(), "https://rust-lang.org/".into())
+            .expect("add bookmark");
+
+        let url = Url::parse("astralis://newtab").expect("valid url");
+        let mut chrome = BrowserChrome::new(&url, &profile);
+        // Clean top chrome keeps the Bookmarks Bar hidden by default until explicitly enabled.
+        assert!(!chrome.bookmarks_bar_visible);
+        assert!(!chrome.has_modal_open());
+
+        chrome.toggle_bookmarks_bar(&profile);
+        assert!(chrome.bookmarks_bar_visible);
+        assert_eq!(profile.bookmarks_bar_visible(), Some(true));
+
+        chrome.open_delete_browsing_data_modal();
+        assert!(chrome.has_modal_open());
+        assert_eq!(ChromeWindowActions::default(), ChromeWindowActions {
+            toggle_fullscreen: false,
+            open_new_window: false,
+        });
     }
 }

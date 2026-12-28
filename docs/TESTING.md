@@ -9,7 +9,7 @@ Astralis uses a **3-tier testing architecture** to ensure rock-solid cryptograph
 | Tier | Scope | Tooling / Entry Point | Target Runtime | Where It Runs |
 | --- | --- | --- | --- | --- |
 | **Tier 1** | Core Rust crates (crypto, vault, security, theming, extensions, updater, browser unit tests) | `cargo test` + `cargo clippy -- -D warnings` | ~1–2 min | Every push & PR (`ci.yml` `check-core` + 3-OS matrix) |
-| **Tier 2** | Headless Servo Web-Spec Conformance, Compliance & Regression Suite | `cargo test -p astralis-web-tests` (11 parallel OS test binaries) | ~2–4 min | Every push & PR on Linux (`ci.yml` `build-and-test`) |
+| **Tier 2** | Headless Servo Web-Spec Conformance, Compliance & Regression Suite | `cargo test -p astralis-web-tests` (13 parallel OS test binaries) | ~2–4 min | Every push & PR on Linux (`ci.yml` `build-and-test`) |
 | **Tier 3** | Upstream Web Platform Tests (WPT) against the real `astralis` binary via WebDriver Classic | `python3 scripts/run-wpt.py` -> `./servo/mach test-wpt --bin <astralis>` | ~5–15 min (curated) / 10-shard matrix (full) | Weekly schedule & on-demand (`wpt.yml`) |
 
 ---
@@ -46,7 +46,7 @@ cargo test \
 - **`astralis-extensions`**: Strict MV2 & MV3 manifest parsing & cross-version rejection, Chrome match patterns & globs, MV3 `declarativeNetRequest` + MV2 `webRequest` rule evaluation, unpacked / `.zip` / `.xpi` / CRX2 / CRX3 loading with zip-slip protection, JS shim generation, WAR origin enforcement, and Incognito default-off / split-mode isolation (validated against runnable fixtures in [`tests/fixtures/extensions/`](../tests/fixtures/extensions/)).
 - **`astralis-updater`**: SemVer tag parsing, 6-platform asset resolution, `SHA256SUMS.txt` parsing & constant-time verification, zip-slip & symlink-escape rejection, and end-to-end live mock GitHub Releases server tests covering `.tar.gz` and `.zip` download, verification, atomic swap, and rollback.
 
-To also run `astralis-browser` unit tests (CLI parsing, omnibox resolution, protocol HTML generation, profile persistence):
+To also run `astralis-browser` unit tests (CLI parsing, omnibox resolution, top-5 most visited site ranking, protocol HTML generation, Media & DRM status detection, profile persistence):
 
 ```bash
 cargo test -p astralis-browser
@@ -65,6 +65,8 @@ cargo test -p astralis-browser
 cargo test --release -p astralis-web-tests
 
 # Run a single web-spec domain or compliance binary
+cargo test --release -p astralis-web-tests --test browser_features_compliance
+cargo test --release -p astralis-web-tests --test webgpu_compliance
 cargo test --release -p astralis-web-tests --test css_compliance
 cargo test --release -p astralis-web-tests --test html5_compliance
 cargo test --release -p astralis-web-tests --test webgl_compliance
@@ -76,14 +78,16 @@ cargo test --release -p astralis-web-tests --test spec_crypto_security
 
 Servo's `ServoBuilder::build()` initializes process-global SpiderMonkey state (`script::init()`), so only one `Servo` runtime may be created per OS process. `astralis-web-tests` solves this cleanly by structuring each web-spec domain as its own Cargo integration test binary (`tests/spec_*.rs` and `tests/*_compliance.rs`) with a single `#[test]` entry point (`SpecSuiteRunner`) that runs all specs in that domain sequentially on fresh `WebView`s.
 
-Because Cargo executes separate `tests/*.rs` binaries in separate OS processes, `cargo test -p astralis-web-tests` runs all 11 domains **in parallel across CPU cores** with zero SpiderMonkey double-init conflicts and no `--test-threads=1` requirement.
+Because Cargo executes separate `tests/*.rs` binaries in separate OS processes, `cargo test -p astralis-web-tests` runs all 13 domains **in parallel across CPU cores** with zero SpiderMonkey double-init conflicts and no `--test-threads=1` requirement.
 
-### Covered Web-Spec Domains (11 Integration Binaries)
+### Covered Web-Spec Domains (13 Integration Binaries)
 
-#### Deep Spec Compliance & Regression Suites (4 Binaries)
+#### Deep Spec Compliance & Regression Suites (6 Binaries)
 
 | Test Binary | Web Specifications & Regressions Verified |
 | --- | --- |
+| `browser_features_compliance` | **Browser Capability & Privacy Matrix** (modeled on `https://thetest.com/tests/browser` and `https://testyourbrowser.com/`): `navigator.deviceMemory` quantization (`{0.25, 0.5, 1, 2, 4, 8}` GiB), `navigator.hardwareConcurrency`, `navigator.globalPrivacyControl` + `Sec-GPC: 1` HTTP header propagation, `navigator.doNotTrack`, `navigator.maxTouchPoints`, `CompressionStream`/`DecompressionStream` round-trip, `BroadcastChannel`, `URLPattern`, `Sanitizer`, `Geolocation`, `Notification`, `WakeLock`, `navigator.mediaCapabilities.decodingInfo()`, `navigator.permissions.query({ name: 'clipboard-read' })`, HTML5 `HTMLElement.draggable` defaults & reflection, non-hanging `RTCPeerConnection.createOffer()` settlement, Async Clipboard `readText()` `NotAllowedError` security gate without transient user activation, unprompted `window.open()` popup blocking, and full **W3C EME** (`org.w3.clearkey` license request -> JWK `update()` -> `keyStatuses` -> `close()` lifecycle plus honest `NotSupportedError` for `com.widevine.alpha`). |
+| `webgpu_compliance` | **WebGPU & SpiderMonkey Performance Regressions**: WGSL abstract-float math builtins (`mix`, `smoothstep`, `transpose`) compilation + pixel readback, multi-frame batched `GPUCanvasContext` swapchain ring reuse & 240 `queue.writeBuffer` staging-belt updates, batched `GPUComputePassEncoder` storage buffer readback, and SpiderMonkey x86-64 AVX2 `indexOf` + FP loop transition regression guard. |
 | `css_compliance` | **WebAssembly Feature Status (`webassembly.org/features/`) layout regressions**: viewBox-only SVG `<img>` (`max-width: 100%; max-height: 26px; height: auto;`) aspect-ratio preservation inside block, flex, and CSS Grid (`display: contents`, `width: min-content; min-width: 100%`) without column blow-up; inline `<svg viewBox="0 0 24 24"><path .../></svg>` inside `.icon` with `width: auto; height: 100%` and inherited CSS `fill` (geometry + live screenshot RGBA verification); HTML `<table>` (`colspan`/`rowspan`, `table-layout: fixed`/`auto`, `border-collapse`) & Grid (`display: contents`, `grid-column: 1 / -1`, `minmax()`, `repeat(calc(...), 1fr)`, `subgrid` detection). **Broad CSS coverage**: Flexbox (direction, wrap, grow/shrink/basis, gap, alignment, `order`), CSS Grid (explicit/implicit tracks, `grid-template-areas`, `auto-fit`/`auto-fill`, alignment, gap), Positioning (`relative`/`absolute`/`fixed`/`sticky`, `z-index` stacking contexts), Box Model (`border-box`/`content-box`, `aspect-ratio`, `min`/`max` precedence, margin collapsing), Selectors Level 4 (`:is()`, `:where()`, `:not()`, `:has()`, `:nth-child(An+B of S)`, attribute selectors, combinators), Cascade & Values (`@layer`, `--var`/`var()` fallbacks, `calc()`/`min()`/`max()`/`clamp()`, `color-mix()`, `rgb(r g b / a)`, `@media`, `@supports`), and Visuals (`transform: translate/scale/rotate`, `opacity`, `border-radius`, `overflow: hidden/auto`, `filter`, `clip-path`). |
 | `html5_compliance` | Semantic HTML5 landmarks (`<header>`, `<nav>`, `<main>`, `<article>`, `<section>`, `<aside>`, `<footer>`), `<details>`/`<summary>`, `<dialog>` (`show`/`showModal`/`close`/`returnValue`); Forms & Constraint Validation API (`required`, `minlength`/`maxlength`, `pattern`, `type="email"`, `type="number"`, `min`/`max`/`step`, `checkValidity()`, `validity`, `setCustomValidity()`, `FormData`); `<canvas>` 2D API (`fillRect`, paths/`arc`, gradients, transforms, `save`/`restore`, `globalAlpha`, `getImageData` pixel assertions, `toDataURL('image/png')` PNG header validation); `<template>` + `document.importNode`, Shadow DOM + `<slot>` + composed events, Custom Elements (`define`/`whenDefined`/upgrade), `DOMParser`/`XMLSerializer`; and core Web APIs (`History`, `URL`/`URLSearchParams`, `TextEncoder`/`TextDecoder`, `Blob`/`File`/`ArrayBuffer`/`DataView`, `structuredClone` with transfer, `AbortController`/`AbortSignal`, `MutationObserver`, `ResizeObserver`, `MessageChannel`, inline Blob Web Workers, `crypto.getRandomValues` + `SubtleCrypto` `SHA-256`, `Intl.NumberFormat`/`Intl.DateTimeFormat`, `localStorage`/`sessionStorage`, `performance.now()`). |
 | `webgl_compliance` | **WebGL 1 (`webgl`)**: context creation, `getParameter` (`VERSION`, `SHADING_LANGUAGE_VERSION`, `RENDERER`, `VENDOR`, `MAX_TEXTURE_SIZE`, `MAX_VERTEX_ATTRIBS`, `MAX_VIEWPORT_DIMS`), `clearColor` + `clear` + scissor test + `readPixels`, GLSL ES 1.00 shader compilation & error reporting, `ARRAY_BUFFER` `drawArrays` + uniform color + alpha blending, indexed drawing (`ELEMENT_ARRAY_BUFFER` + `drawElements`), 2D texture upload (`texImage2D`) + fragment sampler, offscreen framebuffer (`createFramebuffer` + color attachment + render-to-texture sampling), and strict `gl.getError() === gl.NO_ERROR`. **WebGL 2 (`webgl2`)**: context creation with graceful fallback reporting on WebGL1-only drivers, VAO (`createVertexArray`), GLSL ES 3.00 (`#version 300 es`), Uniform Buffer Objects (`UNIFORM_BUFFER` + `std140`), `drawArraysInstanced`, and sized `gl.RGBA8` `texImage2D`. |
@@ -100,6 +104,15 @@ Because Cargo executes separate `tests/*.rs` binaries in separate OS processes, 
 | `spec_crypto_security` | `crypto.getRandomValues`, `crypto.randomUUID`, WebCrypto `SubtleCrypto` (`SHA-256`/`SHA-512` NIST vectors, AES-GCM encrypt/decrypt/tamper rejection, HMAC-SHA256, ECDSA P-256 sign/verify, PBKDF2 `deriveBits`), cross-origin CORS allow & deny, Content-Security-Policy nonce enforcement, `Referrer-Policy`, and `window.isSecureContext`. |
 | `spec_graphics_events_observers` | Canvas 2D pixel verification (`getImageData`), paths & transforms, inline SVG geometry (`getBBox`), WebGL context initialization, DOM Event capture/bubble/stopPropagation/preventDefault/`CustomEvent`, `ResizeObserver`, `IntersectionObserver`, and Performance & Navigation Timing (`performance.now`, `mark`, `measure`). |
 | `spec_astralis_features` | End-to-end Astralis integration inside real Servo `WebView`s: normal vs. Incognito isolation (`WebViewBuilder::private(true)` + `clear_private_data()`), live MV2 & MV3 extension injection + DNR request blocking + `chrome-extension://` WAR access, HTTPS-First + `ContentBlocker` tracker blocking, and `astralis-vault` passkey + `astralis-storage` encrypted persistence verification. |
+
+### Real-World Browser Capability & Benchmark Validation Targets
+
+In addition to deterministic local Tier 2 integration tests, Astralis is regularly validated interactively and via `--webdriver` against public browser test sites and benchmarks:
+
+- **`https://thetest.com/tests/browser`** — Hardware/environment matrix (`hardwareConcurrency`, `deviceMemory`), privacy posture (Global Privacy Control, Mixed Content blocking, Popup Blocker), modern web APIs (WebAssembly, WebGPU, WebAuthn, Compression Streams, Geolocation, WebRTC), and Media Capabilities.
+- **`https://testyourbrowser.com/`** — HTML5 capability checks (`HTMLElement.draggable`, Geolocation, Notifications, LocalStorage, IndexedDB, Service Workers, Modern CSS), WebGL 1/2, and non-hanging WebRTC probing.
+- **`https://webassembly.org/features/`** — Phase 5 WebAssembly feature compliance and SVG/CSS Grid layout fidelity.
+- **Speedometer 3.1 & WebGPU 3D scenes** — DOM/CSS/JS responsiveness and zero-copy GPU frame presentation.
 
 ---
 

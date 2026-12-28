@@ -58,6 +58,8 @@ pub enum BrowserShortcut {
     TogglePasswordsDrawer,
     ToggleExtensionsDrawer,
     ToggleSettingsDrawer,
+    ToggleFullscreen,
+    DeleteBrowsingData,
     SwitchTabIndex(usize),
     SwitchLastTab,
     NextTab,
@@ -110,6 +112,9 @@ pub fn match_browser_shortcut(key_event: &KeyboardEvent) -> Option<BrowserShortc
         .shortcut(CMD_OR_CONTROL, 'F', || matched = Some(BrowserShortcut::FindInPage))
         .shortcut(CMD_OR_CONTROL, 'u', || matched = Some(BrowserShortcut::ViewSource))
         .shortcut(CMD_OR_CONTROL, 'U', || matched = Some(BrowserShortcut::ViewSource))
+        .shortcut(Modifiers::empty(), Key::Named(NamedKey::F11), || {
+            matched = Some(BrowserShortcut::ToggleFullscreen);
+        })
         .shortcut(Modifiers::empty(), Key::Named(NamedKey::F12), || {
             matched = Some(BrowserShortcut::ToggleDevTools);
         })
@@ -128,6 +133,12 @@ pub fn match_browser_shortcut(key_event: &KeyboardEvent) -> Option<BrowserShortc
         })
         .shortcut(cmd_shift, 'E', || {
             matched = Some(BrowserShortcut::ToggleExtensionsDrawer);
+        })
+        .shortcut(cmd_shift, Key::Named(NamedKey::Delete), || {
+            matched = Some(BrowserShortcut::DeleteBrowsingData);
+        })
+        .shortcut(cmd_shift, Key::Named(NamedKey::Backspace), || {
+            matched = Some(BrowserShortcut::DeleteBrowsingData);
         })
         .shortcut(CMD_OR_CONTROL, ',', || {
             matched = Some(BrowserShortcut::ToggleSettingsDrawer);
@@ -532,6 +543,18 @@ mod tests {
         assert_eq!(
             match_browser_shortcut(&kb(CMD_OR_CONTROL, Key::Character("t".into()))),
             Some(BrowserShortcut::NewTab)
+        );
+        assert_eq!(
+            match_browser_shortcut(&kb(Modifiers::empty(), Key::Named(NamedKey::F11))),
+            Some(BrowserShortcut::ToggleFullscreen)
+        );
+        assert_eq!(
+            match_browser_shortcut(&kb(cmd_shift, Key::Named(NamedKey::Delete))),
+            Some(BrowserShortcut::DeleteBrowsingData)
+        );
+        assert_eq!(
+            match_browser_shortcut(&kb(cmd_shift, Key::Named(NamedKey::Backspace))),
+            Some(BrowserShortcut::DeleteBrowsingData)
         );
     }
 }

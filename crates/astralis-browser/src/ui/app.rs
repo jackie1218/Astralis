@@ -3,11 +3,14 @@
 //! Owns the native window, Servo `WindowRenderingContext` / `OffscreenRenderingContext`,
 //! `EguiGlow` chrome surface, [`BrowserEngine`], and optional [`WebDriverController`].
 
+use std::process::Command;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
+use egui::{ClippedPrimitive, ViewportInfo, ViewportOutput};
 use egui_glow::EguiGlow;
 use euclid::{Point2D, Scale, Size2D};
 use log::{error, info, warn};
@@ -23,13 +26,13 @@ use winit::application::ApplicationHandler;
 use winit::event::{ElementState, Ime, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::ModifiersState;
-use winit::window::{CursorIcon, Window, WindowId};
+use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
 
 use crate::cli::CliArgs;
 use crate::engine::BrowserEngine;
 use crate::headless::resolve_initial_url;
 use crate::profile::BrowserProfile;
-use crate::ui::chrome::{BrowserChrome, DrawerTab};
+use crate::ui::chrome::{BrowserChrome, ChromeWindowActions, DrawerTab};
 use crate::ui::input::{
     BrowserShortcut, keyboard_event_from_winit, match_browser_shortcut,
     mouse_button_event_from_winit, mouse_left_viewport_event, mouse_move_event,
@@ -85,6 +88,11 @@ struct DesktopState {
     pointer_in_webview: bool,
     webview_focused: bool,
     webview_needs_repaint: bool,
+    egui_dirty: bool,
+    egui_viewport_info: ViewportInfo,
+    cached_chrome_primitives: Vec<ClippedPrimitive>,
+    cached_egui_ppp: f32,
+    chrome_cache_valid: bool,
     last_title: String,
     last_cursor: Cursor,
     // Keep `window` last so native surface stays alive until all GL contexts are destroyed.
@@ -234,6 +242,7 @@ impl AstralisApp {
         );
 
         let chrome = BrowserChrome::new(&initial_url, &engine.profile);
+        let initial_ppp = window.scale_factor() as f32;
         window.request_redraw();
 
         self.state = Some(DesktopState {
@@ -249,6 +258,11 @@ impl AstralisApp {
             pointer_in_webview: false,
             webview_focused: true,
             webview_needs_repaint: true,
+            egui_dirty: true,
+            egui_viewport_info: ViewportInfo::default(),
+            cached_chrome_primitives: Vec::new(),
+            cached_egui_ppp: initial_ppp,
+            chrome_cache_valid: false,
             last_title: "Astralis".to_string(),
             last_cursor: Cursor::default(),
             window,
@@ -298,6 +312,9 @@ impl AstralisApp {
         let ui_dirty = state.engine.take_needs_ui_update();
         if webview_dirty {
             state.webview_needs_repaint = true;
+        }
+        if ui_dirty {
+            state.egui_dirty = true;
         }
         if webview_dirty || ui_dirty {
             state.window.request_redraw();
@@ -351,12 +368,16 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
                     state.window_rendering_context.resize(*new_size);
                     update_engine_geometry(&state.engine, &state.window);
                     state.webview_needs_repaint = true;
+                    state.egui_dirty = true;
+                    state.chrome_cache_valid = false;
                     should_redraw = true;
                 }
             }
             WindowEvent::ScaleFactorChanged { .. } => {
                 update_engine_geometry(&state.engine, &state.window);
                 state.webview_needs_repaint = true;
+                state.egui_dirty = true;
+                state.chrome_cache_valid = false;
                 should_redraw = true;
             }
             WindowEvent::ModifiersChanged(mods) => {
@@ -368,6 +389,7 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
                     Point2D::new(position.x as f32 / scale, position.y as f32 / scale);
             }
             WindowEvent::ThemeChanged(winit_theme) => {
+                state.egui_dirty = true;
                 if let Some(wv) = state.engine.active_webview() {
                     wv.notify_theme_change(match winit_theme {
                         winit::window::Theme::Light => ServoTheme::Light,
@@ -376,9 +398,13 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
                 }
             }
             WindowEvent::DroppedFile(path) => {
+                state.egui_dirty = true;
                 if let Ok(url) = Url::from_file_path(path) {
                     state.engine.navigate_active(url);
                 }
+            }
+            WindowEvent::Focused(_) => {
+                state.egui_dirty = true;
             }
             WindowEvent::RedrawRequested => {
                 should_redraw = true;
@@ -394,6 +420,7 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
             let servo_kb = keyboard_event_from_winit(key_ev, state.modifiers);
             if let Some(shortcut) = match_browser_shortcut(&servo_kb) {
                 execute_shortcut(state, shortcut);
+                state.egui_dirty = true;
                 state.window.request_redraw();
                 self.pump_and_check_exit(event_loop);
                 event_loop.set_control_flow(ControlFlow::Wait);
@@ -406,16 +433,123 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
             if let Err(err) = state.offscreen_ctx.make_current() {
                 warn!("make_current failed during paint: {err:?}");
             } else {
-                let engine = Rc::clone(&state.engine);
-                let offscreen = Rc::clone(&state.offscreen_ctx);
-                let chrome = &mut state.chrome;
-                let webview_needs_repaint = &mut state.webview_needs_repaint;
-                state.egui_glow.run(&state.window, |ui| {
-                    chrome.render(ui, &engine, &offscreen, webview_needs_repaint);
+                let has_modal_now = has_active_modal(&state.engine) || state.chrome.has_modal_open();
+                let egui_popup_now = state.egui_glow.egui_ctx.any_popup_open();
+                let active_wv = state.engine.active_webview();
+                let blit_rect = state.chrome.last_webview_blit_rect();
+                let wv_matches_cache = active_wv.as_ref().is_some_and(|wv| {
+                    state.chrome.last_painted_webview_id() == Some(wv.id())
+                        && blit_rect.is_some_and(|r| {
+                            let sz = wv.size();
+                            (sz.width as i32) == r.width() && (sz.height as i32) == r.height()
+                        })
                 });
-                state.window_rendering_context.prepare_for_rendering();
-                state.egui_glow.paint(&state.window);
-                state.window_rendering_context.present();
+                let can_use_cached_chrome = !state.egui_dirty
+                    && state.chrome_cache_valid
+                    && wv_matches_cache
+                    && !has_modal_now
+                    && !egui_popup_now
+                    && !state.chrome.has_active_overlay_or_async()
+                    && !state.egui_glow.egui_ctx.has_requested_repaint();
+
+                if can_use_cached_chrome {
+                    if state.engine.take_needs_repaint() || state.webview_needs_repaint {
+                        if let Some(wv) = active_wv {
+                            wv.paint();
+                        }
+                        state.webview_needs_repaint = false;
+                    }
+                    state.window_rendering_context.prepare_for_rendering();
+                    if let (Some(rect_in_parent), Some(render_to_parent)) =
+                        (blit_rect, state.offscreen_ctx.render_to_parent_callback())
+                    {
+                        render_to_parent(state.egui_glow.painter.gl(), rect_in_parent);
+                    }
+                    let dimensions: [u32; 2] = state.window.inner_size().into();
+                    state.egui_glow.painter.paint_primitives(
+                        dimensions,
+                        state.cached_egui_ppp,
+                        &state.cached_chrome_primitives,
+                    );
+                    state.window_rendering_context.present();
+                } else {
+                    let engine = Rc::clone(&state.engine);
+                    let offscreen = Rc::clone(&state.offscreen_ctx);
+                    let chrome = &mut state.chrome;
+                    let webview_needs_repaint = &mut state.webview_needs_repaint;
+                    let is_window_fullscreen = state.window.fullscreen().is_some();
+                    let mut actions = ChromeWindowActions::default();
+
+                    let raw_input = state.egui_glow.egui_winit.take_egui_input(&state.window);
+                    let egui::FullOutput {
+                        platform_output,
+                        mut textures_delta,
+                        shapes,
+                        pixels_per_point,
+                        viewport_output,
+                    } = state.egui_glow.egui_ctx.run_ui(raw_input, |ui| {
+                        actions = chrome.render(
+                            ui,
+                            &engine,
+                            &offscreen,
+                            webview_needs_repaint,
+                            is_window_fullscreen,
+                        );
+                    });
+
+                    let mut keep_egui_dirty = false;
+                    for (_, ViewportOutput { commands, repaint_delay, .. }) in viewport_output {
+                        if repaint_delay < Duration::from_secs(1) {
+                            keep_egui_dirty = true;
+                        }
+                        let mut actions_requested = Default::default();
+                        egui_glow::egui_winit::process_viewport_commands(
+                            &state.egui_glow.egui_ctx,
+                            &mut state.egui_viewport_info,
+                            commands,
+                            &state.window,
+                            &mut actions_requested,
+                        );
+                    }
+                    state
+                        .egui_glow
+                        .egui_winit
+                        .handle_platform_output(&state.window, platform_output);
+
+                    let clipped_primitives =
+                        state.egui_glow.egui_ctx.tessellate(shapes, pixels_per_point);
+                    let dimensions: [u32; 2] = state.window.inner_size().into();
+
+                    state.window_rendering_context.prepare_for_rendering();
+                    state.egui_glow.painter.paint_and_update_textures(
+                        dimensions,
+                        pixels_per_point,
+                        &clipped_primitives,
+                        &mut textures_delta,
+                    );
+                    state.window_rendering_context.present();
+
+                    // Cache only mesh primitives for pure-WebView frames (never cache stale FBO callbacks).
+                    state.cached_chrome_primitives = clipped_primitives
+                        .into_iter()
+                        .filter(|cp| matches!(cp.primitive, egui::epaint::Primitive::Mesh(_)))
+                        .collect();
+                    state.cached_egui_ppp = pixels_per_point;
+                    state.chrome_cache_valid = true;
+                    state.egui_dirty = keep_egui_dirty;
+
+                    if actions.toggle_fullscreen {
+                        toggle_window_fullscreen(&state.window);
+                        state.egui_dirty = true;
+                        state.chrome_cache_valid = false;
+                        state.webview_needs_repaint = true;
+                        state.window.request_redraw();
+                    }
+                    if actions.open_new_window {
+                        let open_incognito = state.engine.is_active_tab_private();
+                        spawn_new_window(&self.cli, open_incognito);
+                    }
+                }
             }
         }
 
@@ -464,6 +598,7 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
                 && !egui_keyboard_active
                 && matches!(event, WindowEvent::ModifiersChanged(_));
             if resp.repaint && !suppress_redraw {
+                state.egui_dirty = true;
                 state.window.request_redraw();
             }
             if matches!(event, WindowEvent::CursorMoved { .. }) && pointer_in_webview && !has_modal
@@ -508,11 +643,17 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
                             && btn_state == ElementState::Pressed
                         {
                             state.webview_focused = true;
+                            let mut surrendered = false;
                             state.egui_glow.egui_ctx.memory_mut(|m| {
                                 if let Some(f) = m.focused() {
                                     m.surrender_focus(f);
+                                    surrendered = true;
                                 }
                             });
+                            if surrendered {
+                                state.egui_dirty = true;
+                                state.window.request_redraw();
+                            }
                         }
                         if button == MouseButton::Back && btn_state == ElementState::Pressed {
                             webview.go_back(1);
@@ -697,6 +838,17 @@ fn execute_shortcut(state: &mut DesktopState, shortcut: BrowserShortcut) {
         BrowserShortcut::ToggleSettingsDrawer => {
             state.chrome.toggle_drawer(DrawerTab::System);
         }
+        BrowserShortcut::ToggleFullscreen => {
+            toggle_window_fullscreen(&state.window);
+            state.egui_dirty = true;
+            state.chrome_cache_valid = false;
+            state.webview_needs_repaint = true;
+        }
+        BrowserShortcut::DeleteBrowsingData => {
+            state.chrome.open_delete_browsing_data_modal();
+            state.webview_focused = false;
+            state.egui_dirty = true;
+        }
         BrowserShortcut::SwitchTabIndex(idx) => {
             state.chrome.omnibox_dirty = false;
             state.engine.activate_tab_by_index(idx);
@@ -731,6 +883,36 @@ fn execute_shortcut(state: &mut DesktopState, shortcut: BrowserShortcut) {
         BrowserShortcut::Quit => {
             state.engine.request_exit();
         }
+    }
+}
+
+fn toggle_window_fullscreen(window: &Window) {
+    if window.fullscreen().is_some() {
+        window.set_fullscreen(None);
+    } else {
+        window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+    }
+}
+
+fn spawn_new_window(cli: &CliArgs, incognito: bool) {
+    let Ok(exe) = std::env::current_exe() else {
+        warn!("Unable to determine current executable path for New Window");
+        return;
+    };
+    let mut cmd = Command::new(exe);
+    if incognito || cli.incognito {
+        cmd.arg("--incognito");
+    } else if cli.temporary_storage {
+        cmd.arg("--temporary-storage");
+    }
+    if let Some(ref profile) = cli.profile {
+        cmd.arg("--profile").arg(profile);
+    }
+    if let Some(ref config_dir) = cli.config_dir {
+        cmd.arg("--config-dir").arg(config_dir);
+    }
+    if let Err(err) = cmd.spawn() {
+        warn!("Failed to spawn new Astralis window: {err}");
     }
 }
 

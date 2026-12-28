@@ -485,6 +485,13 @@ impl WebViewDelegate for AstralisWebViewDelegate {
         let is_private = webview.is_private();
         let mut meta_map = self.shared.tab_meta.borrow_mut();
         if let Some(meta) = meta_map.get_mut(&id) {
+            let same_document = meta.url.as_ref().is_some_and(|prev| {
+                prev.scheme() == url.scheme()
+                    && prev.host_str() == url.host_str()
+                    && prev.port() == url.port()
+                    && prev.path() == url.path()
+                    && prev.query() == url.query()
+            });
             meta.had_mixed_content = false;
             meta.security_badge = self
                 .shared
@@ -492,11 +499,12 @@ impl WebViewDelegate for AstralisWebViewDelegate {
                 .url_guard
                 .classify_security_state(&url, false);
             meta.url = Some(url.clone());
-            if meta.title.is_empty() || meta.title == "New Tab" || meta.title == "Private Tab" {
-                meta.title = url
-                    .host_str()
-                    .map(str::to_string)
-                    .unwrap_or_else(|| url.as_str().to_string());
+            if !same_document
+                || meta.title.is_empty()
+                || meta.title == "New Tab"
+                || meta.title == "Private Tab"
+            {
+                meta.title = fallback_title_for_url(&url, is_private);
             }
             self.shared
                 .profile
@@ -1828,6 +1836,36 @@ impl BrowserEngine {
         self.shared.tabs.borrow_mut().clear();
         self.profile.shutdown();
     }
+}
+
+fn fallback_title_for_url(url: &Url, is_private: bool) -> String {
+    if url.scheme().eq_ignore_ascii_case("astralis") {
+        let slug = crate::protocols::extract_internal_page_name(url);
+        return match slug.as_str() {
+            "newtab" => {
+                if is_private {
+                    "Private Tab".to_string()
+                } else {
+                    "New Tab".to_string()
+                }
+            }
+            "incognito" => "Private Tab".to_string(),
+            "settings" => "Settings".to_string(),
+            "about" => "About Astralis".to_string(),
+            "bookmarks" => "Bookmarks".to_string(),
+            "history" => "History".to_string(),
+            "passwords" => "Passwords & Passkeys".to_string(),
+            "extensions" => "Extensions".to_string(),
+            "themes" => "Themes".to_string(),
+            "security" => "Security & Privacy".to_string(),
+            "source" => "View Source".to_string(),
+            "blocked" => "Connection Blocked".to_string(),
+            _ => "Astralis".to_string(),
+        };
+    }
+    url.host_str()
+        .map(str::to_string)
+        .unwrap_or_else(|| url.as_str().to_string())
 }
 
 fn build_blocked_url(blocked: &Url, reason: &str) -> Option<Url> {

@@ -179,19 +179,20 @@ Astralis supports Servo's WebDriver Classic and WPT runner CLI contract so `./se
 | [`crates/astralis-theme`](crates/astralis-theme/) | TOML/JSON theme loader with `extends` inheritance, 4 built-in themes, WCAG contrast checks, `egui` & CSS variable export. |
 | [`crates/astralis-extensions`](crates/astralis-extensions/) | Native Manifest v2 & v3 WebExtension engine (DNR, webRequest, unpacked/ZIP/XPI/CRX loader, JS shim, isolated storage). |
 | [`crates/astralis-updater`](crates/astralis-updater/) | GitHub Releases client, SemVer matcher, streaming SHA-256 verifier, zip-slip-safe extractor, atomic binary swapper. |
-| [`crates/astralis-web-tests`](crates/astralis-web-tests/) | Headless Servo Web-Spec Conformance Suite covering HTML5, DOM, CSS, ECMAScript, Wasm, Fetch, WebSockets, WebCrypto, Canvas, and Astralis features. |
+| [`crates/astralis-web-tests`](crates/astralis-web-tests/) | Headless Servo Web-Spec Conformance Suite covering HTML5, DOM, CSS, ECMAScript, Wasm, Fetch, WebSockets, WebCrypto, Canvas, WebGL, WebGPU, W3C EME, Privacy/Modern Browser Features, and Astralis integration. |
 
 ---
 
 ## Documentation
 
 - [**Architecture Guide**](docs/ARCHITECTURE.md) — Crate map, Servo embedding & private browsing, encrypted storage hierarchy, and release/update lifecycle.
-- [**UI & Shortcuts Guide**](docs/UI.md) — Chrome layout, keyboard shortcuts, 5 side-drawer panels, `astralis://` internal pages, and Incognito indicators.
+- [**UI & Shortcuts Guide**](docs/UI.md) — Clean Chrome-style chrome & `⋮` overflow menu, keyboard shortcuts, 7 side-drawer panels, clean `astralis://newtab` with top-5 visited sites, and Incognito indicators.
 - [**Theming Guide**](docs/THEMING.md) — Write custom TOML/JSON themes in 10 lines, palette tokens, layout metrics, and CSS variables.
 - [**Vault Format Specification (`.avault` v1)**](docs/VAULT_FORMAT.md) — Open cryptographic specification, Passkey COSE/CBOR layout, OS keyring schema, and browser import formats.
 - [**Security Architecture**](docs/SECURITY.md) — Threat model, HTTPS-First, URL guard, content blocker, permission boundaries, and Incognito guarantees.
 - [**WebExtension Engine (MV2 & MV3)**](docs/EXTENSIONS.md) — Supported manifests, JS APIs, DNR/webRequest rules, packaging formats, and incognito gating.
-- [**Testing & WPT Guide**](docs/TESTING.md) — 3-tier test strategy (core crates, headless web-spec conformance suite, and full WPT via `scripts/run-wpt.py`).
+- [**Media Playback, EME & DRM Guide**](docs/MEDIA_AND_DRM.md) — W3C EME ClearKey support, optional GStreamer playback, pluggable Widevine CDM readiness, and commercial DRM/MSE prerequisites.
+- [**Testing & WPT Guide**](docs/TESTING.md) — 3-tier test strategy (core crates, headless web-spec conformance suite, public browser test sites, and full WPT via `scripts/run-wpt.py`).
 
 ---
 

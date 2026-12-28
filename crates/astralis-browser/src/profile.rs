@@ -53,12 +53,44 @@ fn default_bookmark_pinned() -> bool {
     true
 }
 
+fn default_visit_count() -> u64 {
+    1
+}
+
 /// A single browsing history record stored inside the encrypted history KV store.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HistoryEntry {
     pub url: String,
     pub title: String,
     pub visited_at_unix: i64,
+    #[serde(default = "default_visit_count")]
+    pub visit_count: u64,
+}
+
+/// An aggregated most-frequently-visited webpage derived from encrypted browsing history.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TopSite {
+    pub url: String,
+    pub title: String,
+    pub host: String,
+    pub visit_count: u64,
+    pub last_visited_unix: i64,
+}
+
+/// Selection of browsing data categories to delete via [`BrowserProfile::clear_browsing_data`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ClearBrowsingDataOptions {
+    pub history: bool,
+    pub cache: bool,
+    pub cookies: bool,
+}
+
+/// Summary of which browsing data categories were cleared.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ClearBrowsingDataReport {
+    pub history_cleared: bool,
+    pub cache_cleared: bool,
+    pub cookies_cleared: bool,
 }
 
 /// A saved bookmark record stored inside the encrypted bookmarks KV store.
@@ -574,24 +606,42 @@ impl BrowserProfile {
             return;
         }
         let scheme = url.scheme();
-        if matches!(scheme, "about" | "data" | "blob" | "astralis-rpc") {
+        if matches!(
+            scheme,
+            "about" | "data" | "blob" | "astralis" | "astralis-rpc"
+        ) {
             return;
         }
         let mut entries = self.list_history();
         let now = OffsetDateTime::now_utc().unix_timestamp();
-        let entry = HistoryEntry {
-            url: url.as_str().to_string(),
-            title: if title.trim().is_empty() {
-                url.as_str().to_string()
-            } else {
-                title.to_string()
-            },
-            visited_at_unix: now,
+        let trimmed_title = title.trim();
+        let resolved_title = if trimmed_title.is_empty() {
+            url.as_str().to_string()
+        } else {
+            trimmed_title.to_string()
         };
-        entries.push(entry);
-        if entries.len() > MAX_HISTORY_ENTRIES {
-            let drain_count = entries.len() - MAX_HISTORY_ENTRIES;
-            entries.drain(0..drain_count);
+
+        let canonical_new = canonicalize_history_url(url.as_str());
+        if let Some(last) = entries.last_mut()
+            && canonicalize_history_url(&last.url) == canonical_new
+            && canonical_new.is_some()
+        {
+            last.visit_count = last.visit_count.saturating_add(1);
+            last.visited_at_unix = now;
+            if !trimmed_title.is_empty() && trimmed_title != url.as_str() {
+                last.title = resolved_title;
+            }
+        } else {
+            entries.push(HistoryEntry {
+                url: url.as_str().to_string(),
+                title: resolved_title,
+                visited_at_unix: now,
+                visit_count: 1,
+            });
+            if entries.len() > MAX_HISTORY_ENTRIES {
+                let drain_count = entries.len() - MAX_HISTORY_ENTRIES;
+                entries.drain(0..drain_count);
+            }
         }
         let _ = self.history.set_typed("entries", &entries);
     }
@@ -618,6 +668,126 @@ impl BrowserProfile {
             .ok()
             .flatten()
             .unwrap_or_default()
+    }
+
+    /// Returns up to `limit` most frequently visited `http`/`https` webpages sorted by
+    /// `(visit_count DESC, last_visited_unix DESC)`.
+    ///
+    /// Canonicalizes URLs by stripping `#fragment` and lowercasing the host, summing
+    /// `visit_count` across all matching history entries while preserving the most recent
+    /// meaningful title.
+    pub fn top_visited_sites(&self, limit: usize) -> Vec<TopSite> {
+        if limit == 0 || self.is_incognito {
+            return Vec::new();
+        }
+
+        struct Agg {
+            url: String,
+            host: String,
+            best_title: Option<String>,
+            visit_count: u64,
+            last_visited_unix: i64,
+            last_order: usize,
+        }
+
+        let mut by_key: std::collections::HashMap<String, Agg> = std::collections::HashMap::new();
+
+        for (idx, entry) in self.list_history().into_iter().enumerate() {
+            let Some((canonical_url, host)) = canonicalize_history_url(&entry.url) else {
+                continue;
+            };
+            let visits = entry.visit_count.max(1);
+            let trimmed_title = entry.title.trim();
+            let meaningful_title = if !trimmed_title.is_empty()
+                && trimmed_title != entry.url
+                && trimmed_title != canonical_url
+            {
+                Some(trimmed_title.to_string())
+            } else {
+                None
+            };
+
+            by_key
+                .entry(canonical_url.clone())
+                .and_modify(|agg| {
+                    agg.visit_count = agg.visit_count.saturating_add(visits);
+                    if entry.visited_at_unix > agg.last_visited_unix
+                        || (entry.visited_at_unix == agg.last_visited_unix && idx >= agg.last_order)
+                    {
+                        agg.last_visited_unix = entry.visited_at_unix;
+                        agg.last_order = idx;
+                        agg.url = canonical_url.clone();
+                        if let Some(ref t) = meaningful_title {
+                            agg.best_title = Some(t.clone());
+                        }
+                    } else if agg.best_title.is_none()
+                        && let Some(ref t) = meaningful_title
+                    {
+                        agg.best_title = Some(t.clone());
+                    }
+                })
+                .or_insert_with(|| Agg {
+                    url: canonical_url,
+                    host,
+                    best_title: meaningful_title,
+                    visit_count: visits,
+                    last_visited_unix: entry.visited_at_unix,
+                    last_order: idx,
+                });
+        }
+
+        let mut ranked: Vec<Agg> = by_key.into_values().collect();
+        ranked.sort_by(|a, b| {
+            b.visit_count
+                .cmp(&a.visit_count)
+                .then_with(|| b.last_visited_unix.cmp(&a.last_visited_unix))
+                .then_with(|| b.last_order.cmp(&a.last_order))
+        });
+
+        ranked
+            .into_iter()
+            .take(limit)
+            .map(|agg| {
+                let title = agg.best_title.unwrap_or_else(|| {
+                    agg.host
+                        .strip_prefix("www.")
+                        .unwrap_or(&agg.host)
+                        .to_string()
+                });
+                TopSite {
+                    url: agg.url,
+                    title,
+                    host: agg.host,
+                    visit_count: agg.visit_count,
+                    last_visited_unix: agg.last_visited_unix,
+                }
+            })
+            .collect()
+    }
+
+    /// Clears selected categories of browsing data (history, encrypted cache, encrypted cookies)
+    /// and persists updated stores when not in incognito mode.
+    pub fn clear_browsing_data(
+        &self,
+        options: ClearBrowsingDataOptions,
+    ) -> Result<ClearBrowsingDataReport> {
+        let mut report = ClearBrowsingDataReport::default();
+        if options.history {
+            self.clear_history()?;
+            report.history_cleared = true;
+        }
+        if options.cache {
+            self.cache.clear()?;
+            report.cache_cleared = true;
+        }
+        if options.cookies {
+            self.cookies.clear_all();
+            if !self.is_incognito {
+                self.cookies.save()?;
+            }
+            report.cookies_cleared = true;
+        }
+        Ok(report)
     }
 
     /// Clears all stored browsing history entries and persists the empty store.
@@ -942,6 +1112,33 @@ impl BrowserProfile {
         }
     }
 
+    /// Returns an optional user-configured Widevine CDM library path from encrypted settings.
+    pub fn widevine_cdm_path(&self) -> Option<String> {
+        self.settings
+            .get_typed::<String>(crate::drm::WIDEVINE_CDM_SETTING_KEY)
+            .ok()
+            .flatten()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Saves or clears the optional user-configured Widevine CDM library path in encrypted settings.
+    pub fn set_widevine_cdm_path(&self, path: Option<&str>) {
+        match path.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(clean) => {
+                let _ = self
+                    .settings
+                    .set_typed(crate::drm::WIDEVINE_CDM_SETTING_KEY, &clean.to_string());
+            }
+            None => {
+                self.settings.remove(crate::drm::WIDEVINE_CDM_SETTING_KEY);
+            }
+        }
+        if !self.is_incognito {
+            let _ = self.settings.save();
+        }
+    }
+
     /// Switches the active theme and persists the choice in encrypted settings.
     pub fn set_active_theme(&self, theme_id: &str) -> Result<()> {
         self.themes
@@ -1120,6 +1317,19 @@ fn backup_unreadable_path(path: &Path) {
 
 fn ext_storage_key_name(ext_id: &str, area: StorageArea) -> String {
     format!("ext:{ext_id}:{}", area.as_str())
+}
+
+fn canonicalize_history_url(raw: &str) -> Option<(String, String)> {
+    let mut parsed = Url::parse(raw.trim()).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    parsed.set_fragment(None);
+    Some((parsed.as_str().to_string(), host))
 }
 
 /// Normalizes a bookmark URL for reliable equality & deduplication comparisons.
@@ -1718,5 +1928,139 @@ mod tests {
         assert_eq!(profile.bookmarks_bar_visible(), None);
         profile.set_bookmarks_bar_visible(true);
         assert_eq!(profile.bookmarks_bar_visible(), Some(true));
+    }
+
+    #[test]
+    fn history_entry_deserializes_legacy_json_without_visit_count() {
+        let legacy_json = r#"{
+            "url": "https://servo.org/",
+            "title": "Servo",
+            "visited_at_unix": 1700000000
+        }"#;
+        let parsed: HistoryEntry = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.url, "https://servo.org/");
+        assert_eq!(parsed.title, "Servo");
+        assert_eq!(parsed.visited_at_unix, 1_700_000_000);
+        assert_eq!(parsed.visit_count, 1);
+    }
+
+    #[test]
+    fn top_visited_sites_ranks_top_five_and_canonicalizes_urls() {
+        let tmp = TempDir::new().unwrap();
+        let profile = BrowserProfile::open_at(
+            tmp.path().join("top_sites_prof"),
+            tmp.path().join("top_sites_cfg"),
+        )
+        .unwrap();
+
+        // Internal astralis:// URLs must be ignored by history & top sites.
+        profile.record_history(&Url::parse("astralis://newtab").unwrap(), "New Tab", false);
+        profile.record_history(&Url::parse("astralis://settings").unwrap(), "Settings", false);
+        assert!(profile.list_history().is_empty());
+
+        // Seed 6 distinct sites with varying visit counts, fragments, and host casing.
+        let s1 = Url::parse("https://Rust-Lang.org/").unwrap();
+        let s1_frag = Url::parse("https://rust-lang.org/#install").unwrap();
+        let s2 = Url::parse("https://servo.org/").unwrap();
+        let s3 = Url::parse("https://developer.mozilla.org/en-US/").unwrap();
+        let s4 = Url::parse("https://github.com/").unwrap();
+        let s5 = Url::parse("https://thetest.com/tests/browser").unwrap();
+        let s6 = Url::parse("https://testyourbrowser.com/").unwrap();
+
+        // Visit s1 5 times (mixed consecutive + non-consecutive + fragment + casing).
+        profile.record_history(&s1, "Rust Programming Language", false);
+        profile.record_history(&s1_frag, "Rust Programming Language", false);
+        profile.record_history(&s2, "Servo", false);
+        profile.record_history(&s1, "Rust Programming Language", false);
+        profile.record_history(&s1, "Rust Programming Language", false);
+        profile.record_history(&s1_frag, "Rust Programming Language", false);
+
+        // Visit s2 3 more times (total 4).
+        for _ in 0..3 {
+            profile.record_history(&s2, "Servo Engine", false);
+        }
+        // Visit s3 3 times.
+        for _ in 0..3 {
+            profile.record_history(&s3, "MDN Web Docs", false);
+        }
+        // Visit s4 2 times.
+        for _ in 0..2 {
+            profile.record_history(&s4, "GitHub", false);
+        }
+        // Visit s5 2 times (later than s4, so breaks tie ahead of s4 or right alongside).
+        for _ in 0..2 {
+            profile.record_history(&s5, "TheTest Browser", false);
+        }
+        // Visit s6 1 time (should be excluded from top 5).
+        profile.record_history(&s6, "Test Your Browser", false);
+
+        let top5 = profile.top_visited_sites(5);
+        assert_eq!(top5.len(), 5);
+        assert_eq!(top5[0].url, "https://rust-lang.org/");
+        assert_eq!(top5[0].host, "rust-lang.org");
+        assert_eq!(top5[0].visit_count, 5);
+        assert_eq!(top5[0].title, "Rust Programming Language");
+
+        assert_eq!(top5[1].url, "https://servo.org/");
+        assert_eq!(top5[1].visit_count, 4);
+        assert_eq!(top5[1].title, "Servo Engine");
+
+        assert_eq!(top5[2].url, "https://developer.mozilla.org/en-US/");
+        assert_eq!(top5[2].visit_count, 3);
+
+        assert_eq!(top5[3].url, "https://thetest.com/tests/browser");
+        assert_eq!(top5[3].visit_count, 2);
+
+        assert_eq!(top5[4].url, "https://github.com/");
+        assert_eq!(top5[4].visit_count, 2);
+    }
+
+    #[test]
+    fn clear_browsing_data_and_widevine_cdm_setting_work() {
+        let tmp = TempDir::new().unwrap();
+        let profile = BrowserProfile::open_at(
+            tmp.path().join("cbd_prof"),
+            tmp.path().join("cbd_cfg"),
+        )
+        .unwrap();
+
+        profile.record_history(&Url::parse("https://example.com/").unwrap(), "Example", false);
+        profile.cookies.set_cookie(StoredCookie {
+            name: "sid".into(),
+            value: "abc".into(),
+            domain: "example.com".into(),
+            path: "/".into(),
+            expires_unix: None,
+            secure: true,
+            http_only: true,
+            same_site: SameSitePolicy::Lax,
+            host_only: true,
+            created_unix: 1_700_000_000,
+            last_access_unix: 1_700_000_000,
+        });
+        assert_eq!(profile.list_history().len(), 1);
+        assert_eq!(profile.cookies.len(), 1);
+
+        let report = profile
+            .clear_browsing_data(ClearBrowsingDataOptions {
+                history: true,
+                cache: true,
+                cookies: true,
+            })
+            .unwrap();
+        assert!(report.history_cleared);
+        assert!(report.cache_cleared);
+        assert!(report.cookies_cleared);
+        assert!(profile.list_history().is_empty());
+        assert_eq!(profile.cookies.len(), 0);
+
+        assert_eq!(profile.widevine_cdm_path(), None);
+        profile.set_widevine_cdm_path(Some("/opt/widevine/libwidevinecdm.so"));
+        assert_eq!(
+            profile.widevine_cdm_path().as_deref(),
+            Some("/opt/widevine/libwidevinecdm.so")
+        );
+        profile.set_widevine_cdm_path(Some("   "));
+        assert_eq!(profile.widevine_cdm_path(), None);
     }
 }

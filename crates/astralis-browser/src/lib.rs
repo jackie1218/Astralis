@@ -6,6 +6,7 @@
 //! GitHub Releases auto-updater (`astralis-updater`).
 
 pub mod cli;
+pub mod drm;
 pub mod engine;
 pub mod headless;
 pub mod profile;

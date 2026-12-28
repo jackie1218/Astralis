@@ -262,6 +262,22 @@ impl CliArgs {
             dom_storage_manager_api_enabled: true,
             dom_fontface_enabled: true,
             dom_web_animations_enabled: true,
+            dom_geolocation_enabled: true,
+            dom_notification_enabled: true,
+            dom_wakelock_enabled: true,
+            dom_sanitizer_enabled: true,
+            dom_entries_api_enabled: true,
+            dom_exec_command_enabled: true,
+            dom_navigator_protocol_handlers_enabled: true,
+            dom_async_clipboard_enabled: true,
+            dom_webrtc_enabled: true,
+            dom_webrtc_transceiver_enabled: true,
+            dom_encrypted_media_enabled: true,
+            dom_media_capabilities_enabled: true,
+            privacy_global_privacy_control_enabled: true,
+            privacy_do_not_track_enabled: false,
+            dom_popup_blocker_enabled: true,
+            webgl_mask_debug_renderer_info: false,
             layout_css_aspect_ratio_enabled: true,
             layout_css_backdrop_filter_enabled: true,
             layout_css_columns_enabled: true,
@@ -269,6 +285,7 @@ impl CliArgs {
             layout_css_ellipse_corners_enabled: true,
             layout_css_font_variations_enabled: true,
             layout_css_writing_mode_enabled: true,
+            layout_css_webkit_text_fill_color_enabled: true,
             // Disable Servo's plaintext disk HTTP cache — Astralis manages its own AEAD-encrypted cache.
             network_http_disk_cache_enabled: false,
             network_http_cache_enabled: true,
@@ -501,5 +518,29 @@ mod tests {
 
         // Invalid port should fail cleanly.
         assert!(CliArgs::try_parse_from(["astralis", "--devtools", "not-a-port"]).is_err());
+    }
+
+    #[test]
+    fn enables_modern_web_privacy_and_eme_preferences_by_default() {
+        let args = CliArgs::try_parse_from(["astralis"]).unwrap();
+        let prefs = args.build_servo_preferences().unwrap();
+
+        assert!(prefs.dom_geolocation_enabled);
+        assert!(prefs.dom_notification_enabled);
+        assert!(prefs.dom_wakelock_enabled);
+        assert!(prefs.dom_sanitizer_enabled);
+        assert!(prefs.dom_entries_api_enabled);
+        assert!(prefs.dom_exec_command_enabled);
+        assert!(prefs.dom_navigator_protocol_handlers_enabled);
+        assert!(prefs.dom_async_clipboard_enabled);
+        assert!(prefs.dom_webrtc_enabled);
+        assert!(prefs.dom_webrtc_transceiver_enabled);
+        assert!(prefs.dom_encrypted_media_enabled);
+        assert!(prefs.dom_media_capabilities_enabled);
+        assert!(prefs.privacy_global_privacy_control_enabled);
+        assert!(!prefs.privacy_do_not_track_enabled);
+        assert!(prefs.dom_popup_blocker_enabled);
+        assert!(!prefs.webgl_mask_debug_renderer_info);
+        assert!(prefs.layout_css_webkit_text_fill_color_enabled);
     }
 }
