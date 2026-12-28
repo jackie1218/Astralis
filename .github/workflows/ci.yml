@@ -106,7 +106,7 @@ jobs:
             build-essential clang llvm-dev libclang-dev cmake gperf m4 lld pkg-config \
             libdbus-1-dev libudev-dev libunwind-dev liblzma-dev \
             libfreetype6-dev libharfbuzz-dev libglib2.0-dev \
-            libegl1-mesa-dev libgles2-mesa-dev libgl1-mesa-dri \
+            libegl1-mesa-dev libgles2-mesa-dev libgl1-mesa-dri mesa-vulkan-drivers \
             libx11-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libxmu-dev xorg-dev libxkbcommon-dev libxkbcommon-x11-dev \
             fonts-liberation fonts-dejavu-core

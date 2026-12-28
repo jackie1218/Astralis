@@ -251,7 +251,11 @@ impl CliArgs {
             dom_adoptedstylesheet_enabled: true,
             dom_visual_viewport_enabled: true,
             viewport_meta_enabled: true,
-            accessibility_enabled: true,
+            // Enable Servo accessibility only when WebDriver is active (for GetComputedRole /
+            // GetComputedLabel); normal sessions keep it off unless overridden via `--pref`
+            // because Astralis does not attach AccessKit to WebViews and enabling it adds
+            // DOM mutation overhead on high-frequency HUD updates.
+            accessibility_enabled: self.webdriver.is_some(),
             dom_intersection_observer_enabled: true,
             dom_offscreen_canvas_enabled: true,
             dom_permissions_enabled: true,
@@ -457,6 +461,7 @@ mod tests {
         let prefs = args.build_servo_preferences().unwrap();
         assert!(!prefs.dom_webgpu_enabled);
         assert_eq!(prefs.layout_threads, 4);
+        assert!(prefs.accessibility_enabled);
     }
 
     #[test]
@@ -486,6 +491,7 @@ mod tests {
         assert_eq!(default_args.devtools, None);
         let default_prefs = default_args.build_servo_preferences().unwrap();
         assert!(!default_prefs.devtools_server_enabled);
+        assert!(!default_prefs.accessibility_enabled);
 
         let args = CliArgs::try_parse_from(["astralis", "--devtools", "6080"]).unwrap();
         assert_eq!(args.devtools, Some(6080));

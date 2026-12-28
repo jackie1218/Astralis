@@ -19,7 +19,7 @@ default-members = [
     "crates/astralis-extensions",
     "crates/astralis-browser",
 ]
-exclude = ["servo"]
+exclude = ["servo", "vendor/naga-31.0.1", "vendor/wgpu-core-31.0.1"]
 
 [workspace.package]
 version = "0.1.0"
@@ -154,3 +154,8 @@ lto = "thin"
 codegen-units = 1
 opt-level = "s"
 strip = true
+
+[patch.crates-io]
+naga = { path = "vendor/naga-31.0.1" }
+wgpu-core = { path = "vendor/wgpu-core-31.0.1" }
+

@@ -82,7 +82,9 @@ struct DesktopState {
     modifiers: ModifiersState,
     last_mouse_logical: Point2D<f32, DeviceIndependentPixel>,
     last_webview_mouse: DevicePoint,
+    pointer_in_webview: bool,
     webview_focused: bool,
+    webview_needs_repaint: bool,
     last_title: String,
     last_cursor: Cursor,
     // Keep `window` last so native surface stays alive until all GL contexts are destroyed.
@@ -244,7 +246,9 @@ impl AstralisApp {
             modifiers: ModifiersState::empty(),
             last_mouse_logical: Point2D::zero(),
             last_webview_mouse: DevicePoint::zero(),
+            pointer_in_webview: false,
             webview_focused: true,
+            webview_needs_repaint: true,
             last_title: "Astralis".to_string(),
             last_cursor: Cursor::default(),
             window,
@@ -290,7 +294,12 @@ impl AstralisApp {
             state.last_cursor = meta.cursor;
         }
 
-        if state.engine.take_needs_repaint() || state.engine.take_needs_ui_update() {
+        let webview_dirty = state.engine.take_needs_repaint();
+        let ui_dirty = state.engine.take_needs_ui_update();
+        if webview_dirty {
+            state.webview_needs_repaint = true;
+        }
+        if webview_dirty || ui_dirty {
             state.window.request_redraw();
         }
 
@@ -341,11 +350,13 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
                 if new_size.width > 0 && new_size.height > 0 {
                     state.window_rendering_context.resize(*new_size);
                     update_engine_geometry(&state.engine, &state.window);
+                    state.webview_needs_repaint = true;
                     should_redraw = true;
                 }
             }
             WindowEvent::ScaleFactorChanged { .. } => {
                 update_engine_geometry(&state.engine, &state.window);
+                state.webview_needs_repaint = true;
                 should_redraw = true;
             }
             WindowEvent::ModifiersChanged(mods) => {
@@ -398,8 +409,9 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
                 let engine = Rc::clone(&state.engine);
                 let offscreen = Rc::clone(&state.offscreen_ctx);
                 let chrome = &mut state.chrome;
+                let webview_needs_repaint = &mut state.webview_needs_repaint;
                 state.egui_glow.run(&state.window, |ui| {
-                    chrome.render(ui, &engine, &offscreen);
+                    chrome.render(ui, &engine, &offscreen, webview_needs_repaint);
                 });
                 state.window_rendering_context.prepare_for_rendering();
                 state.egui_glow.paint(&state.window);
@@ -411,15 +423,47 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
         let pointer_in_webview = state
             .chrome
             .is_in_webview(state.last_mouse_logical.x, state.last_mouse_logical.y);
-        let has_modal = has_active_modal(&state.engine) || state.chrome.has_modal_open();
+        let prev_pointer_in_webview = state.pointer_in_webview;
+        match &event {
+            WindowEvent::CursorMoved { .. } => {
+                state.pointer_in_webview = pointer_in_webview;
+            }
+            WindowEvent::CursorLeft { .. } => {
+                state.pointer_in_webview = false;
+            }
+            _ => {}
+        }
 
-        let egui_consumed = if has_modal
-            || !pointer_in_webview
-            || !state.webview_focused
-            || !matches!(event, WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_))
-        {
+        let has_modal = has_active_modal(&state.engine) || state.chrome.has_modal_open();
+        let egui_ctx = &state.egui_glow.egui_ctx;
+        let egui_popup_open = egui_ctx.any_popup_open();
+        let egui_pointer_active =
+            egui_ctx.egui_is_using_pointer() || egui_ctx.is_pointer_over_egui() || egui_popup_open;
+        let egui_keyboard_active = egui_ctx.egui_wants_keyboard_input() || egui_popup_open;
+
+        // Avoid forwarding pure WebView interaction events into egui (preventing `request_redraw()`
+        // storms on every mouse move / wheel tick / key press over an active WebGPU or 3D canvas)
+        // once any chrome hover/popup/focus state has cleared.
+        let skip_egui = matches!(event, WindowEvent::RedrawRequested)
+            || (!has_modal
+                && match &event {
+                    WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_) => {
+                        state.webview_focused && !egui_keyboard_active
+                    }
+                    WindowEvent::CursorMoved { .. } => {
+                        pointer_in_webview && prev_pointer_in_webview && !egui_pointer_active
+                    }
+                    WindowEvent::MouseWheel { .. } => pointer_in_webview && !egui_pointer_active,
+                    _ => false,
+                });
+
+        let egui_consumed = if !skip_egui {
             let resp = state.egui_glow.on_window_event(&state.window, &event);
-            if resp.repaint && event != WindowEvent::RedrawRequested {
+            let suppress_redraw = !has_modal
+                && state.webview_focused
+                && !egui_keyboard_active
+                && matches!(event, WindowEvent::ModifiersChanged(_));
+            if resp.repaint && !suppress_redraw {
                 state.window.request_redraw();
             }
             if matches!(event, WindowEvent::CursorMoved { .. }) && pointer_in_webview && !has_modal
@@ -565,6 +609,9 @@ fn execute_shortcut(state: &mut DesktopState, shortcut: BrowserShortcut) {
         BrowserShortcut::CloseTab => {
             if let Some(wv) = state.engine.active_webview() {
                 state.engine.close_tab(wv.id());
+                if state.engine.profile.is_incognito {
+                    state.chrome.invalidate_bookmarks_cache();
+                }
             }
         }
         BrowserShortcut::ReopenClosedTab => {

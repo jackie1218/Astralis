@@ -14,12 +14,15 @@
 //! - Modal dialogs for Bookmark Quick-Edit, web `alert()` / `confirm()` / `prompt()`, and permission prompts
 //! - Servo WebView FBO blit callback on `LayerId::background()`
 
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use astralis_extensions::InstalledExtensionSummary;
 use astralis_security::{HttpsMode, PermissionDecision, SecurityBadge};
+use astralis_theme::ChromeColors;
 use astralis_updater::{
     AutoUpdater, UpdateCheckResult, UpdateConfig, UpdateInfo, apply_update,
     current_update_target_path,
@@ -42,7 +45,9 @@ use servo::{
 use url::Url;
 
 use crate::engine::{BrowserEngine, TabMetadata};
-use crate::profile::{BookmarkEntry, BrowserProfile, DEFAULT_BOOKMARK_FOLDER};
+use crate::profile::{
+    BookmarkEntry, BrowserProfile, DEFAULT_BOOKMARK_FOLDER, normalize_bookmark_url,
+};
 use crate::ui::devtools::{
     DevToolsPanel, FindMatchResult, build_find_clear_script, build_find_in_page_script,
     build_find_step_script, build_page_source_script, parse_find_result, parse_page_source_result,
@@ -77,6 +82,209 @@ enum UpdaterMessage {
     Installed(std::result::Result<String, String>),
 }
 
+/// Cached browser chrome metadata avoiding per-frame theme rebuilds, encrypted bookmark
+/// JSON deserialization, extension manifest cloning, and password vault scans.
+struct ChromeMetadataCache {
+    // --- Theme Visuals & Colors ---
+    applied_visuals_key: Option<(String, bool)>,
+    cached_chrome_colors: Option<ChromeColors>,
+    theme_dirty: bool,
+
+    // --- Bookmarks ---
+    cached_bookmarks: Vec<BookmarkEntry>,
+    cached_pinned_bookmarks: Vec<BookmarkEntry>,
+    cached_bookmark_folders: Vec<String>,
+    cached_bookmark_urls: HashSet<String>,
+    bookmarks_dirty: bool,
+    cached_starred_url: String,
+    cached_is_starred: bool,
+    starred_valid: bool,
+
+    // --- Extensions ---
+    cached_extensions: Vec<InstalledExtensionSummary>,
+    cached_enabled_extension_count: usize,
+    extensions_dirty: bool,
+
+    // --- Vault Password Matches ---
+    cached_vault_url: String,
+    cached_vault_match_count: usize,
+    vault_dirty: bool,
+}
+
+impl ChromeMetadataCache {
+    fn new(profile: &BrowserProfile) -> Self {
+        let mut cache = Self {
+            applied_visuals_key: None,
+            cached_chrome_colors: None,
+            theme_dirty: true,
+            cached_bookmarks: Vec::new(),
+            cached_pinned_bookmarks: Vec::new(),
+            cached_bookmark_folders: Vec::new(),
+            cached_bookmark_urls: HashSet::new(),
+            bookmarks_dirty: true,
+            cached_starred_url: String::new(),
+            cached_is_starred: false,
+            starred_valid: false,
+            cached_extensions: Vec::new(),
+            cached_enabled_extension_count: 0,
+            extensions_dirty: true,
+            cached_vault_url: String::new(),
+            cached_vault_match_count: 0,
+            vault_dirty: true,
+        };
+        cache.refresh_bookmarks(profile);
+        cache.refresh_extensions(profile);
+        cache
+    }
+
+    /// Synchronizes `egui::Visuals` with the active theme and incognito state only when
+    /// the active theme ID, incognito flag, or theme definition actually changed.
+    fn sync_theme(
+        &mut self,
+        ctx: &egui::Context,
+        profile: &BrowserProfile,
+        is_incognito: bool,
+    ) -> ChromeColors {
+        let mgr = profile.themes.read();
+        let active_id = mgr.active_id();
+        let up_to_date = !self.theme_dirty
+            && self
+                .applied_visuals_key
+                .as_ref()
+                .is_some_and(|(id, inc)| id == active_id && *inc == is_incognito);
+        if up_to_date && let Some(colors) = self.cached_chrome_colors {
+            return colors;
+        }
+
+        let visuals = mgr.to_egui_visuals(is_incognito);
+        let colors = mgr.chrome_colors(is_incognito);
+        let active_id_owned = active_id.to_string();
+        drop(mgr);
+
+        ctx.set_visuals(visuals);
+        self.applied_visuals_key = Some((active_id_owned, is_incognito));
+        self.cached_chrome_colors = Some(colors);
+        self.theme_dirty = false;
+        colors
+    }
+
+    fn invalidate_theme(&mut self) {
+        self.theme_dirty = true;
+    }
+
+    fn refresh_bookmarks(&mut self, profile: &BrowserProfile) {
+        let list = profile.list_bookmarks();
+        let pinned: Vec<BookmarkEntry> = list.iter().filter(|b| b.pinned).cloned().collect();
+
+        let mut folder_set: BTreeSet<String> = BTreeSet::new();
+        folder_set.insert(DEFAULT_BOOKMARK_FOLDER.to_string());
+        let mut url_set = HashSet::with_capacity(list.len());
+        for entry in &list {
+            let folder = entry.folder.trim();
+            if !folder.is_empty() {
+                folder_set.insert(folder.to_string());
+            }
+            let norm = normalize_bookmark_url(&entry.url);
+            if !norm.is_empty() {
+                url_set.insert(norm);
+            }
+        }
+        let mut folders = Vec::with_capacity(folder_set.len());
+        if folder_set.remove(DEFAULT_BOOKMARK_FOLDER) {
+            folders.push(DEFAULT_BOOKMARK_FOLDER.to_string());
+        }
+        folders.extend(folder_set);
+
+        self.cached_bookmarks = list;
+        self.cached_pinned_bookmarks = pinned;
+        self.cached_bookmark_folders = folders;
+        self.cached_bookmark_urls = url_set;
+        self.bookmarks_dirty = false;
+        self.starred_valid = false;
+    }
+
+    fn ensure_bookmarks(&mut self, profile: &BrowserProfile) {
+        if self.bookmarks_dirty {
+            self.refresh_bookmarks(profile);
+        }
+    }
+
+    fn invalidate_bookmarks(&mut self) {
+        self.bookmarks_dirty = true;
+        self.starred_valid = false;
+    }
+
+    fn is_url_bookmarked(&mut self, profile: &BrowserProfile, url_str: &str) -> bool {
+        self.ensure_bookmarks(profile);
+        if url_str.is_empty() {
+            if !self.starred_valid || !self.cached_starred_url.is_empty() {
+                self.cached_starred_url.clear();
+                self.cached_is_starred = false;
+                self.starred_valid = true;
+            }
+            return false;
+        }
+        if !self.starred_valid || self.cached_starred_url != url_str {
+            self.cached_starred_url.clear();
+            self.cached_starred_url.push_str(url_str);
+            let norm = normalize_bookmark_url(url_str);
+            self.cached_is_starred = !norm.is_empty() && self.cached_bookmark_urls.contains(&norm);
+            self.starred_valid = true;
+        }
+        self.cached_is_starred
+    }
+
+    fn refresh_extensions(&mut self, profile: &BrowserProfile) {
+        self.cached_extensions = profile.extensions.list_extensions();
+        self.cached_enabled_extension_count =
+            self.cached_extensions.iter().filter(|e| e.enabled).count();
+        self.extensions_dirty = false;
+    }
+
+    fn ensure_extensions(&mut self, profile: &BrowserProfile) {
+        if self.extensions_dirty {
+            self.refresh_extensions(profile);
+        }
+    }
+
+    fn invalidate_extensions(&mut self) {
+        self.extensions_dirty = true;
+    }
+
+    fn enabled_extension_count(&mut self, profile: &BrowserProfile) -> usize {
+        self.ensure_extensions(profile);
+        self.cached_enabled_extension_count
+    }
+
+    fn invalidate_vault(&mut self) {
+        self.vault_dirty = true;
+    }
+
+    fn vault_match_count(&mut self, profile: &BrowserProfile, active_url: Option<&Url>) -> usize {
+        match active_url {
+            None => {
+                if !self.cached_vault_url.is_empty() || self.vault_dirty {
+                    self.cached_vault_url.clear();
+                    self.cached_vault_match_count = 0;
+                    self.vault_dirty = false;
+                }
+                0
+            }
+            Some(url) => {
+                let url_str = url.as_str();
+                if self.vault_dirty || self.cached_vault_url != url_str {
+                    self.cached_vault_url.clear();
+                    self.cached_vault_url.push_str(url_str);
+                    self.cached_vault_match_count =
+                        profile.vault.read().find_passwords_for_url(url).len();
+                    self.vault_dirty = false;
+                }
+                self.cached_vault_match_count
+            }
+        }
+    }
+}
+
 /// Interactive browser chrome state owned by the desktop window.
 pub struct BrowserChrome {
     pub omnibox_text: String,
@@ -84,6 +292,8 @@ pub struct BrowserChrome {
     pub focus_omnibox_requested: bool,
     pub active_drawer: Option<DrawerTab>,
     pub webview_rect: egui::Rect,
+    last_painted_webview_id: Option<WebViewId>,
+    cache: ChromeMetadataCache,
 
     // --- Bookmarks Bar & Quick-Edit Popover State ---
     pub bookmarks_bar_visible: bool,
@@ -148,9 +358,10 @@ impl BrowserChrome {
     pub fn new(initial_url: &Url, profile: &BrowserProfile) -> Self {
         let (find_tx, find_rx) = unbounded();
         let (view_source_tx, view_source_rx) = unbounded();
+        let cache = ChromeMetadataCache::new(profile);
         let bookmarks_bar_visible = profile
             .bookmarks_bar_visible()
-            .unwrap_or_else(|| !profile.list_bookmarks().is_empty());
+            .unwrap_or(!cache.cached_bookmarks.is_empty());
 
         Self {
             omnibox_text: initial_url.to_string(),
@@ -158,6 +369,8 @@ impl BrowserChrome {
             focus_omnibox_requested: false,
             active_drawer: None,
             webview_rect: egui::Rect::NOTHING,
+            last_painted_webview_id: None,
+            cache,
             bookmarks_bar_visible,
             bookmark_editor: None,
             find_open: false,
@@ -205,7 +418,22 @@ impl BrowserChrome {
             self.active_drawer = None;
         } else {
             self.active_drawer = Some(tab);
+            self.invalidate_cache_for_drawer(tab);
         }
+    }
+
+    fn invalidate_cache_for_drawer(&mut self, tab: DrawerTab) {
+        match tab {
+            DrawerTab::Bookmarks => self.cache.invalidate_bookmarks(),
+            DrawerTab::Passwords => self.cache.invalidate_vault(),
+            DrawerTab::Extensions => self.cache.invalidate_extensions(),
+            _ => {}
+        }
+    }
+
+    /// Marks the cached bookmarks list dirty (e.g. after incognito data purge).
+    pub fn invalidate_bookmarks_cache(&mut self) {
+        self.cache.invalidate_bookmarks();
     }
 
     /// Toggles the horizontal Bookmarks Bar and persists the preference in encrypted settings.
@@ -230,6 +458,7 @@ impl BrowserChrome {
             .profile
             .add_bookmark(meta.title.clone(), url_str)
         {
+            self.cache.invalidate_bookmarks();
             if engine.profile.bookmarks_bar_visible().is_none() {
                 self.bookmarks_bar_visible = true;
             }
@@ -316,11 +545,16 @@ impl BrowserChrome {
 
     /// Renders all Astralis UI chrome, Bookmarks Bar, Find Bar, Side-Drawer, DevTools, dialogs,
     /// and queues the Servo FBO blit callback.
+    ///
+    /// Only invokes `WebView::paint()` when `webview_needs_repaint` is `true` (or the viewport
+    /// resized / active tab switched / Servo flagged a repaint), while always blitting the
+    /// offscreen FBO so pure `egui` chrome updates never flicker or stall WebRender.
     pub fn render(
         &mut self,
         ui: &mut Ui,
         engine: &Rc<BrowserEngine>,
         offscreen_ctx: &Rc<OffscreenRenderingContext>,
+        webview_needs_repaint: &mut bool,
     ) {
         self.poll_updater_channel();
         while let Ok(res) = self.find_rx.try_recv() {
@@ -333,14 +567,9 @@ impl BrowserChrome {
         }
 
         let is_incognito = engine.is_active_tab_private();
-        let (visuals, colors) = {
-            let mgr = engine.profile.themes.read();
-            (
-                mgr.to_egui_visuals(is_incognito),
-                mgr.chrome_colors(is_incognito),
-            )
-        };
-        ui.ctx().set_visuals(visuals);
+        let colors = self
+            .cache
+            .sync_theme(ui.ctx(), &engine.profile, is_incognito);
 
         let tabs = engine.tabs_metadata();
         let active_meta = engine.active_tab_metadata();
@@ -381,16 +610,33 @@ impl BrowserChrome {
         let webview_rect = ui.available_rect_before_wrap();
         self.webview_rect = webview_rect;
 
-        // Resize active Servo WebView if its physical viewport dimensions changed.
+        // Resize active Servo WebView if its physical viewport dimensions changed, and only
+        // call `active_wv.paint()` when Servo produced a new frame or the viewport / active tab
+        // changed. `OffscreenRenderingContext`'s FBO retains the previous frame across pure
+        // egui chrome repaints, so the blit callback below always composites cleanly.
         let scale = Scale::<f32, DeviceIndependentPixel, DevicePixel>::new(ui.ctx().pixels_per_point());
         let phys_w = (webview_rect.width() * scale.get()).round().max(1.0) as u32;
         let phys_h = (webview_rect.height() * scale.get()).round().max(1.0) as u32;
+        if engine.take_needs_repaint() {
+            *webview_needs_repaint = true;
+        }
         if let Some(active_wv) = engine.active_webview() {
             let current = active_wv.size();
             if (current.width as u32) != phys_w || (current.height as u32) != phys_h {
                 active_wv.resize(PhysicalSize::new(phys_w, phys_h));
+                *webview_needs_repaint = true;
             }
-            active_wv.paint();
+            if self.last_painted_webview_id != Some(active_wv.id()) {
+                self.last_painted_webview_id = Some(active_wv.id());
+                *webview_needs_repaint = true;
+            }
+            if *webview_needs_repaint {
+                active_wv.paint();
+                *webview_needs_repaint = false;
+            }
+        } else {
+            self.last_painted_webview_id = None;
+            *webview_needs_repaint = false;
         }
 
         // Blit Servo's offscreen FBO into the egui background layer at `webview_rect`.
@@ -440,7 +686,7 @@ impl BrowserChrome {
         engine: &Rc<BrowserEngine>,
         tabs: &[TabMetadata],
         active_meta: Option<&TabMetadata>,
-        colors: astralis_theme::ChromeColors,
+        colors: ChromeColors,
         is_incognito: bool,
     ) {
         let active_id = active_meta.map(|m| m.id);
@@ -508,6 +754,9 @@ impl BrowserChrome {
                                             }
                                             if tab_btn.middle_clicked() {
                                                 engine.close_tab(tab.id);
+                                                if engine.profile.is_incognito {
+                                                    self.cache.invalidate_bookmarks();
+                                                }
                                             }
                                             tab_btn.context_menu(|ui| {
                                                 if ui.button("Duplicate Tab").clicked() {
@@ -539,6 +788,7 @@ impl BrowserChrome {
                                                             .profile
                                                             .add_bookmark(tab.title.clone(), url_str)
                                                         {
+                                                            self.cache.invalidate_bookmarks();
                                                             self.open_bookmark_editor(created);
                                                         }
                                                     }
@@ -559,6 +809,9 @@ impl BrowserChrome {
                                                 ui.separator();
                                                 if ui.button("Close Tab").clicked() {
                                                     engine.close_tab(tab.id);
+                                                    if engine.profile.is_incognito {
+                                                        self.cache.invalidate_bookmarks();
+                                                    }
                                                     ui.close();
                                                 }
                                             });
@@ -568,6 +821,9 @@ impl BrowserChrome {
                                             );
                                             if close.clicked() {
                                                 engine.close_tab(tab.id);
+                                                if engine.profile.is_incognito {
+                                                    self.cache.invalidate_bookmarks();
+                                                }
                                             }
                                         });
                                     });
@@ -608,7 +864,7 @@ impl BrowserChrome {
         ui: &mut Ui,
         engine: &Rc<BrowserEngine>,
         active_meta: Option<&TabMetadata>,
-        colors: astralis_theme::ChromeColors,
+        colors: ChromeColors,
         is_incognito: bool,
     ) {
         let frame = Frame::default()
@@ -733,14 +989,8 @@ impl BrowserChrome {
                         self.toggle_drawer(DrawerTab::Themes);
                     }
 
-                    // Extensions button + badge
-                    let ext_count = engine
-                        .profile
-                        .extensions
-                        .list_extensions()
-                        .into_iter()
-                        .filter(|e| e.enabled)
-                        .count();
+                    // Extensions button + badge (served from cache)
+                    let ext_count = self.cache.enabled_extension_count(&engine.profile);
                     let ext_label = if ext_count > 0 {
                         format!("🧩{ext_count}")
                     } else {
@@ -755,11 +1005,10 @@ impl BrowserChrome {
                         self.toggle_drawer(DrawerTab::Extensions);
                     }
 
-                    // Passwords & Passkeys button + matching credential count badge
-                    let matching_pw_count = active_meta
-                        .and_then(|m| m.url.as_ref())
-                        .map(|u| engine.profile.vault.read().find_passwords_for_url(u).len())
-                        .unwrap_or(0);
+                    // Passwords & Passkeys button + matching credential count badge (served from cache)
+                    let matching_pw_count = self
+                        .cache
+                        .vault_match_count(&engine.profile, active_meta.and_then(|m| m.url.as_ref()));
                     let pw_label = if matching_pw_count > 0 {
                         format!("🔑{matching_pw_count}")
                     } else {
@@ -805,13 +1054,12 @@ impl BrowserChrome {
                         engine.set_active_zoom(1.0);
                     }
 
-                    // Omnibox Star Button (`★` accent when bookmarked, `☆` muted when not)
+                    // Omnibox Star Button (`★` accent when bookmarked, `☆` muted when not; served from cache)
                     let active_url_str = active_meta
                         .and_then(|m| m.url.as_ref())
                         .map(|u| u.as_str())
                         .unwrap_or("");
-                    let is_starred = !active_url_str.is_empty()
-                        && engine.profile.is_bookmarked(active_url_str);
+                    let is_starred = self.cache.is_url_bookmarked(&engine.profile, active_url_str);
                     let (star_glyph, star_col, star_tip) = if is_starred {
                         ("★", colors.accent, "Edit bookmark (Ctrl/Cmd+D)")
                     } else {
@@ -876,22 +1124,24 @@ impl BrowserChrome {
         &mut self,
         ui: &mut Ui,
         engine: &Rc<BrowserEngine>,
-        colors: astralis_theme::ChromeColors,
+        colors: ChromeColors,
     ) {
+        self.cache.ensure_bookmarks(&engine.profile);
+
         let frame = Frame::default()
             .fill(colors.toolbar_bg)
             .stroke(Stroke::new(0.5, colors.border))
             .inner_margin(egui::Margin::symmetric(8, 3));
 
+        let mut open_editor_for: Option<BookmarkEntry> = None;
+        let mut unpin_id: Option<String> = None;
+        let mut delete_id: Option<String> = None;
+        let mut trigger_bookmark = false;
+
         Panel::top("astralis_bookmarks_bar")
             .frame(frame)
             .show(ui, |ui| {
-                let pinned: Vec<BookmarkEntry> = engine
-                    .profile
-                    .list_bookmarks()
-                    .into_iter()
-                    .filter(|b| b.pinned)
-                    .collect();
+                let pinned = &self.cache.cached_pinned_bookmarks;
 
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
@@ -910,7 +1160,7 @@ impl BrowserChrome {
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 4.0;
-                                    for bm in &pinned {
+                                    for bm in pinned {
                                         let glyph = bookmark_favicon_glyph(&bm.url);
                                         let label =
                                             format!("{glyph} {}", truncate_text(&bm.title, 20));
@@ -952,18 +1202,16 @@ impl BrowserChrome {
                                                 ui.close();
                                             }
                                             if ui.button("Edit…").clicked() {
-                                                self.open_bookmark_editor(bm.clone());
+                                                open_editor_for = Some(bm.clone());
                                                 ui.close();
                                             }
                                             if ui.button("Unpin from Bar").clicked() {
-                                                let _ =
-                                                    engine.profile.set_bookmark_pinned(&bm.id, false);
+                                                unpin_id = Some(bm.id.clone());
                                                 ui.close();
                                             }
                                             ui.separator();
                                             if ui.button("Delete").clicked() {
-                                                let _ =
-                                                    engine.profile.remove_bookmark_by_id(&bm.id);
+                                                delete_id = Some(bm.id.clone());
                                                 ui.close();
                                             }
                                         });
@@ -1005,11 +1253,26 @@ impl BrowserChrome {
                             .on_hover_text("Bookmark current page to Bookmarks Bar (Ctrl/Cmd+D)")
                             .clicked()
                         {
-                            self.trigger_bookmark_active(engine);
+                            trigger_bookmark = true;
                         }
                     });
                 });
             });
+
+        if let Some(bm) = open_editor_for {
+            self.open_bookmark_editor(bm);
+        }
+        if let Some(id) = unpin_id {
+            let _ = engine.profile.set_bookmark_pinned(&id, false);
+            self.cache.invalidate_bookmarks();
+        }
+        if let Some(id) = delete_id {
+            let _ = engine.profile.remove_bookmark_by_id(&id);
+            self.cache.invalidate_bookmarks();
+        }
+        if trigger_bookmark {
+            self.trigger_bookmark_active(engine);
+        }
     }
 
     fn render_find_bar(
@@ -1156,7 +1419,7 @@ impl BrowserChrome {
         engine: &Rc<BrowserEngine>,
         active_tab: DrawerTab,
         active_meta: Option<&TabMetadata>,
-        colors: astralis_theme::ChromeColors,
+        colors: ChromeColors,
         is_incognito: bool,
     ) {
         let frame = Frame::default()
@@ -1183,6 +1446,9 @@ impl BrowserChrome {
                         (DrawerTab::System, "⚙ Sys"),
                     ] {
                         if ui.selectable_label(active_tab == tab, label).clicked() {
+                            if active_tab != tab {
+                                self.invalidate_cache_for_drawer(tab);
+                            }
                             self.active_drawer = Some(tab);
                         }
                     }
@@ -1211,8 +1477,10 @@ impl BrowserChrome {
         ui: &mut Ui,
         engine: &Rc<BrowserEngine>,
         active_meta: Option<&TabMetadata>,
-        colors: astralis_theme::ChromeColors,
+        colors: ChromeColors,
     ) {
+        self.cache.ensure_bookmarks(&engine.profile);
+
         ui.horizontal(|ui| {
             ui.heading("Bookmarks");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1242,8 +1510,7 @@ impl BrowserChrome {
             );
         });
 
-        // Folder filter pills
-        let folders = engine.profile.list_bookmark_folders();
+        // Folder filter pills (served from cache)
         ui.horizontal_wrapped(|ui| {
             if ui
                 .selectable_label(self.bm_selected_folder.is_empty(), "All")
@@ -1251,7 +1518,7 @@ impl BrowserChrome {
             {
                 self.bm_selected_folder.clear();
             }
-            for folder in &folders {
+            for folder in &self.cache.cached_bookmark_folders {
                 if ui
                     .selectable_label(self.bm_selected_folder == *folder, folder)
                     .clicked()
@@ -1263,81 +1530,92 @@ impl BrowserChrome {
         ui.separator();
 
         let query = self.bm_search.trim().to_ascii_lowercase();
-        let bookmarks: Vec<BookmarkEntry> = engine
-            .profile
-            .list_bookmarks()
-            .into_iter()
-            .filter(|b| {
-                if !self.bm_selected_folder.is_empty() && b.folder != self.bm_selected_folder {
-                    return false;
-                }
-                if query.is_empty() {
-                    return true;
-                }
-                b.title.to_ascii_lowercase().contains(&query)
-                    || b.url.to_ascii_lowercase().contains(&query)
-                    || b.folder.to_ascii_lowercase().contains(&query)
-            })
-            .collect();
+        let mut delete_id: Option<String> = None;
+        let mut toggle_pin: Option<(String, bool)> = None;
+        let mut edit_bm: Option<BookmarkEntry> = None;
+        let mut any_matched = false;
 
-        if bookmarks.is_empty() {
+        for bm in &self.cache.cached_bookmarks {
+            if !self.bm_selected_folder.is_empty() && bm.folder != self.bm_selected_folder {
+                continue;
+            }
+            if !query.is_empty()
+                && !bm.title.to_ascii_lowercase().contains(&query)
+                && !bm.url.to_ascii_lowercase().contains(&query)
+                && !bm.folder.to_ascii_lowercase().contains(&query)
+            {
+                continue;
+            }
+            any_matched = true;
+            ui.group(|ui| {
+                ui.horizontal(|ui| {
+                    let title_btn = ui.add(
+                        Button::new(RichText::new(truncate_text(&bm.title, 26)).strong())
+                            .frame(false),
+                    );
+                    if title_btn.clicked()
+                        && let Ok(u) = Url::parse(&bm.url)
+                    {
+                        self.omnibox_dirty = false;
+                        engine.navigate_active(u);
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.small_button("×").on_hover_text("Delete bookmark").clicked() {
+                            delete_id = Some(bm.id.clone());
+                        }
+                        if ui.small_button("Edit").clicked() {
+                            edit_bm = Some(bm.clone());
+                        }
+                        let pin_icon = if bm.pinned { "★" } else { "☆" };
+                        if ui
+                            .small_button(pin_icon)
+                            .on_hover_text(if bm.pinned {
+                                "Unpin from Bookmarks Bar"
+                            } else {
+                                "Pin to Bookmarks Bar"
+                            })
+                            .clicked()
+                        {
+                            toggle_pin = Some((bm.id.clone(), !bm.pinned));
+                        }
+                        if ui
+                            .small_button("+Tab")
+                            .on_hover_text("Open in new tab")
+                            .clicked()
+                            && let Ok(u) = Url::parse(&bm.url)
+                        {
+                            self.omnibox_dirty = false;
+                            engine.create_tab(u, engine.is_active_tab_private());
+                        }
+                    });
+                });
+                ui.label(
+                    RichText::new(format!("📁 {} · {}", bm.folder, truncate_text(&bm.url, 44)))
+                        .small()
+                        .color(colors.text_muted),
+                );
+            });
+        }
+
+        if !any_matched {
             ui.label(
                 RichText::new("No matching bookmarks.")
                     .small()
                     .color(colors.text_muted),
             );
-        } else {
-            for bm in bookmarks {
-                ui.group(|ui| {
-                    ui.horizontal(|ui| {
-                        let title_btn = ui.add(
-                            Button::new(RichText::new(truncate_text(&bm.title, 26)).strong())
-                                .frame(false),
-                        );
-                        if title_btn.clicked()
-                            && let Ok(u) = Url::parse(&bm.url)
-                        {
-                            self.omnibox_dirty = false;
-                            engine.navigate_active(u);
-                        }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.small_button("×").on_hover_text("Delete bookmark").clicked() {
-                                let _ = engine.profile.remove_bookmark_by_id(&bm.id);
-                                self.bm_status_msg = Some("Deleted bookmark.".to_string());
-                            }
-                            if ui.small_button("Edit").clicked() {
-                                self.open_bookmark_editor(bm.clone());
-                            }
-                            let pin_icon = if bm.pinned { "★" } else { "☆" };
-                            if ui
-                                .small_button(pin_icon)
-                                .on_hover_text(if bm.pinned {
-                                    "Unpin from Bookmarks Bar"
-                                } else {
-                                    "Pin to Bookmarks Bar"
-                                })
-                                .clicked()
-                            {
-                                let _ = engine.profile.set_bookmark_pinned(&bm.id, !bm.pinned);
-                            }
-                            if ui
-                                .small_button("+Tab")
-                                .on_hover_text("Open in new tab")
-                                .clicked()
-                                && let Ok(u) = Url::parse(&bm.url)
-                            {
-                                self.omnibox_dirty = false;
-                                engine.create_tab(u, engine.is_active_tab_private());
-                            }
-                        });
-                    });
-                    ui.label(
-                        RichText::new(format!("📁 {} · {}", bm.folder, truncate_text(&bm.url, 44)))
-                            .small()
-                            .color(colors.text_muted),
-                    );
-                });
-            }
+        }
+
+        if let Some(id) = delete_id {
+            let _ = engine.profile.remove_bookmark_by_id(&id);
+            self.cache.invalidate_bookmarks();
+            self.bm_status_msg = Some("Deleted bookmark.".to_string());
+        }
+        if let Some((id, pinned)) = toggle_pin {
+            let _ = engine.profile.set_bookmark_pinned(&id, pinned);
+            self.cache.invalidate_bookmarks();
+        }
+        if let Some(bm) = edit_bm {
+            self.open_bookmark_editor(bm);
         }
 
         ui.separator();
@@ -1371,6 +1649,7 @@ impl BrowserChrome {
                     self.bm_new_pinned,
                 ) {
                     Ok(_) => {
+                        self.cache.invalidate_bookmarks();
                         self.bm_new_title.clear();
                         self.bm_new_url.clear();
                         self.bm_status_msg = Some("Bookmark saved.".to_string());
@@ -1394,6 +1673,7 @@ impl BrowserChrome {
                         .and_then(|html| engine.profile.import_bookmarks_html(&html))
                     {
                         Ok(n) => {
+                            self.cache.invalidate_bookmarks();
                             self.bm_status_msg =
                                 Some(format!("Imported {n} bookmark(s) from '{}'.", path.display()));
                         }
@@ -1540,11 +1820,11 @@ impl BrowserChrome {
             return;
         };
 
+        self.cache.ensure_bookmarks(&engine.profile);
+
         let mut keep_open = true;
         let mut save_clicked = false;
         let mut remove_clicked = false;
-
-        let folders = engine.profile.list_bookmark_folders();
 
         Modal::new(Id::unique("astralis_bookmark_editor_modal")).show(ctx, |ui| {
             ui.set_min_width(340.0);
@@ -1570,7 +1850,7 @@ impl BrowserChrome {
                 ui.add(TextEdit::singleline(&mut editor.folder).desired_width(250.0));
             });
             ui.horizontal_wrapped(|ui| {
-                for f in &folders {
+                for f in &self.cache.cached_bookmark_folders {
                     if ui.selectable_label(editor.folder == *f, f).clicked() {
                         editor.folder = f.clone();
                     }
@@ -1596,6 +1876,7 @@ impl BrowserChrome {
 
         if remove_clicked {
             let _ = engine.profile.remove_bookmark_by_id(&editor.id);
+            self.cache.invalidate_bookmarks();
         } else if save_clicked {
             let _ = engine.profile.update_bookmark(
                 &editor.id,
@@ -1604,6 +1885,7 @@ impl BrowserChrome {
                 editor.folder.clone(),
                 editor.pinned,
             );
+            self.cache.invalidate_bookmarks();
         }
 
         if keep_open {
@@ -1697,6 +1979,7 @@ impl BrowserChrome {
         if let Some(id) = delete_id {
             engine.profile.vault.write().delete_password(&id);
             let _ = engine.profile.save_vault();
+            self.cache.invalidate_vault();
             self.pw_status_msg = Some("Deleted password entry.".to_string());
         }
 
@@ -1746,6 +2029,7 @@ impl BrowserChrome {
                     updated_at: String::new(),
                 });
                 let _ = engine.profile.save_vault();
+                self.cache.invalidate_vault();
                 self.pw_new_title.clear();
                 self.pw_new_url.clear();
                 self.pw_new_username.clear();
@@ -1779,6 +2063,7 @@ impl BrowserChrome {
                         .import_passwords_from_file(&path, &ImportOptions::default())
                     {
                         Ok(rep) => {
+                            self.cache.invalidate_vault();
                             self.pw_status_msg = Some(format!(
                                 "Imported {} ({:?}, skipped {}, failed {})",
                                 rep.imported, rep.format_detected, rep.skipped, rep.failed
@@ -1825,6 +2110,7 @@ impl BrowserChrome {
                 match engine.profile.install_extension_from_path(&path) {
                     Ok(ext_id) => {
                         engine.refresh_extension_user_contents();
+                        self.cache.invalidate_extensions();
                         self.ext_status_msg = Some(format!("Installed extension '{ext_id}'."));
                         self.ext_load_path.clear();
                     }
@@ -1836,14 +2122,14 @@ impl BrowserChrome {
         });
         ui.separator();
 
-        let extensions = engine.profile.extensions.list_extensions();
-        if extensions.is_empty() {
+        self.cache.ensure_extensions(&engine.profile);
+        if self.cache.cached_extensions.is_empty() {
             ui.label("No extensions installed.");
             return;
         }
 
         let mut changed = false;
-        for ext in extensions {
+        for ext in &self.cache.cached_extensions {
             ui.group(|ui| {
                 ui.horizontal(|ui| {
                     ui.strong(&ext.name);
@@ -1883,6 +2169,7 @@ impl BrowserChrome {
 
         if changed {
             engine.refresh_extension_user_contents();
+            self.cache.invalidate_extensions();
         }
     }
 
@@ -1890,7 +2177,7 @@ impl BrowserChrome {
         &mut self,
         ui: &mut Ui,
         engine: &Rc<BrowserEngine>,
-        _colors: astralis_theme::ChromeColors,
+        _colors: ChromeColors,
         _is_incognito: bool,
     ) {
         ui.heading("Themes");
@@ -1909,6 +2196,7 @@ impl BrowserChrome {
         if ui.button("Reload Custom Themes").clicked() {
             match engine.profile.reload_themes() {
                 Ok(count) => {
+                    self.cache.invalidate_theme();
                     self.theme_status_msg = Some(format!("Loaded {count} custom theme(s)."));
                 }
                 Err(err) => {
@@ -1937,6 +2225,7 @@ impl BrowserChrome {
                         if let Err(err) = engine.profile.set_active_theme(&theme.id) {
                             self.theme_status_msg = Some(format!("Theme error: {err}"));
                         } else {
+                            self.cache.invalidate_theme();
                             engine.notify_all_webviews_theme();
                             self.theme_status_msg =
                                 Some(format!("Activated theme '{}'.", theme.name));
@@ -2031,6 +2320,7 @@ impl BrowserChrome {
         ui.add_space(6.0);
         if ui.button("Purge All Incognito Data").clicked() {
             engine.close_all_private_tabs();
+            self.cache.invalidate_bookmarks();
         }
     }
 
@@ -2350,4 +2640,106 @@ pub fn build_autofill_script(username: &str, password: &str) -> String {
   if (passEl) fill(passEl, p);
 }})();"#
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chrome_metadata_cache_bookmarks_vault_and_theme_invalidation() {
+        let profile = BrowserProfile::new_ephemeral().expect("ephemeral profile");
+        let mut cache = ChromeMetadataCache::new(&profile);
+
+        // 1. Theme visuals & colors cache updates only when theme ID or incognito state changes.
+        let ctx = egui::Context::default();
+        let dark_normal = cache.sync_theme(&ctx, &profile, false);
+        assert_eq!(
+            cache.applied_visuals_key,
+            Some(("astralis-dark".to_string(), false))
+        );
+        assert!(!cache.theme_dirty);
+        // Repeated call with same theme/incognito hits cache and returns identical colors.
+        assert_eq!(cache.sync_theme(&ctx, &profile, false), dark_normal);
+
+        // Switching incognito flag refreshes visuals and colors.
+        let dark_incognito = cache.sync_theme(&ctx, &profile, true);
+        assert_eq!(
+            cache.applied_visuals_key,
+            Some(("astralis-dark".to_string(), true))
+        );
+        assert_ne!(dark_incognito, dark_normal);
+
+        // Switching active theme refreshes visuals and colors.
+        profile
+            .set_active_theme("astralis-light")
+            .expect("activate light theme");
+        let light_normal = cache.sync_theme(&ctx, &profile, false);
+        assert_eq!(
+            cache.applied_visuals_key,
+            Some(("astralis-light".to_string(), false))
+        );
+        assert_ne!(light_normal, dark_normal);
+
+        // 2. Bookmarks cache reflects mutations once invalidated.
+        let target_url = "https://example.org/app";
+        assert!(!cache.is_url_bookmarked(&profile, target_url));
+        assert!(cache.cached_pinned_bookmarks.is_empty());
+
+        let added = profile
+            .add_bookmark_in_folder(
+                "Example".to_string(),
+                target_url.to_string(),
+                "Work".to_string(),
+                true,
+            )
+            .expect("add bookmark");
+        cache.invalidate_bookmarks();
+        assert!(cache.is_url_bookmarked(&profile, target_url));
+        assert_eq!(cache.cached_pinned_bookmarks.len(), 1);
+        assert!(cache.cached_bookmark_folders.iter().any(|f| f == "Work"));
+
+        profile
+            .remove_bookmark_by_id(&added.id)
+            .expect("remove bookmark");
+        cache.invalidate_bookmarks();
+        assert!(!cache.is_url_bookmarked(&profile, target_url));
+        assert!(cache.cached_pinned_bookmarks.is_empty());
+
+        // 3. Vault match count caches per URL and updates on URL switch or invalidation.
+        let url_a = Url::parse("https://login.example.com/signin").expect("valid url");
+        let url_b = Url::parse("https://other.example.net/").expect("valid url");
+        assert_eq!(cache.vault_match_count(&profile, Some(&url_a)), 0);
+        assert!(!cache.vault_dirty);
+
+        let entry_id = profile.vault.write().add_password(PasswordEntry {
+            id: String::new(),
+            title: "Example".to_string(),
+            origin: astralis_vault::normalize_origin(&url_a),
+            url: url_a.to_string(),
+            username: "alice".to_string(),
+            password: "secret".to_string(),
+            totp_secret: None,
+            notes: String::new(),
+            tags: Vec::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        });
+        cache.invalidate_vault();
+        assert_eq!(cache.vault_match_count(&profile, Some(&url_a)), 1);
+        assert_eq!(cache.vault_match_count(&profile, Some(&url_b)), 0);
+
+        profile.vault.write().delete_password(&entry_id);
+        cache.invalidate_vault();
+        assert_eq!(cache.vault_match_count(&profile, Some(&url_a)), 0);
+        assert_eq!(cache.vault_match_count(&profile, None), 0);
+
+        // 4. Extensions cache initializes cleanly and supports invalidation.
+        assert_eq!(cache.enabled_extension_count(&profile), 0);
+        assert!(!cache.extensions_dirty);
+        cache.invalidate_extensions();
+        assert!(cache.extensions_dirty);
+        assert_eq!(cache.enabled_extension_count(&profile), 0);
+        assert!(!cache.extensions_dirty);
+    }
 }
