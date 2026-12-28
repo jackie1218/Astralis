@@ -1,0 +1,1714 @@
+//! Servo engine wrapper, tab lifecycle, security enforcement, extension injection,
+//! encrypted cookie synchronization, and embedder control tracking for Astralis.
+
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use astralis_extensions::{
+    ExtensionHostDelegate, NetworkRuleOutcome, RequestContext, ResourceType, TabCreateProperties,
+    TabInfo, TabQuery, TabUpdateProperties,
+};
+use astralis_security::{
+    BlockDecision, NavigationDecision, PermissionDecision, PermissionKind, SecurityBadge,
+    SubresourceDecision, UrlThreatKind,
+};
+use astralis_storage::{SameSitePolicy, StoredCookie};
+use cookie::{Cookie, Expiration, SameSite};
+use crossbeam_channel::Sender;
+use euclid::{Point2D, Scale, Size2D};
+use http::StatusCode;
+use http::header::{self, HeaderMap, HeaderValue};
+use log::{debug, info, warn};
+use parking_lot::Mutex;
+use servo::profile_traits::mem::MemoryReportResult;
+use servo::user_contents::{UserScript, UserStyleSheet};
+use servo::{
+    CookieSource, Cursor, DeviceIndependentPixel, DeviceIntPoint, DeviceIntRect,
+    DevicePixel, EmbedderControl, EmbedderControlId, EventLoopWaker, GenericSender, InputEventId,
+    InputEventResult, JSValue, LoadStatus, NavigationRequest, PermissionFeature, PermissionRequest,
+    Preferences, RenderingContext, ScreenGeometry, Servo, ServoBuilder, ServoDelegate, ServoError,
+    SimpleDialog, StorageType, Theme as ServoTheme, UserContentManager, WebDriverJSResult,
+    WebDriverLoadStatusMessage, WebDriverUserPrompt, WebDriverUserPromptAction, WebResourceLoad,
+    WebResourceResponse, WebView, WebViewBuilder, WebViewDelegate, WebViewId,
+};
+use servo_base::generic_channel::GenericCallback;
+use tempfile::TempDir;
+use time::OffsetDateTime;
+use url::Url;
+
+use crate::cli::CliArgs;
+use crate::profile::BrowserProfile;
+use crate::protocols::{RpcContext, build_protocol_registry, webauthn_bridge_script};
+
+/// Per-tab UI and security metadata synchronized from Servo callbacks.
+#[derive(Debug, Clone)]
+pub struct TabMetadata {
+    pub id: WebViewId,
+    pub url: Option<Url>,
+    pub title: String,
+    pub status_text: Option<String>,
+    pub load_status: LoadStatus,
+    pub can_go_back: bool,
+    pub can_go_forward: bool,
+    pub security_badge: SecurityBadge,
+    pub had_mixed_content: bool,
+    pub is_private: bool,
+    pub page_zoom: f32,
+    pub blocked_count: u64,
+    pub cursor: Cursor,
+    pub is_fullscreen: bool,
+    pub crashed: Option<String>,
+}
+
+impl TabMetadata {
+    fn new(id: WebViewId, initial_url: Url, is_private: bool, badge: SecurityBadge) -> Self {
+        Self {
+            id,
+            url: Some(initial_url),
+            title: if is_private {
+                "Private Tab".to_string()
+            } else {
+                "New Tab".to_string()
+            },
+            status_text: None,
+            load_status: LoadStatus::Started,
+            can_go_back: false,
+            can_go_forward: false,
+            security_badge: badge,
+            had_mixed_content: false,
+            is_private,
+            page_zoom: 1.0,
+            blocked_count: 0,
+            cursor: Cursor::default(),
+            is_fullscreen: false,
+            crashed: None,
+        }
+    }
+}
+
+/// Pending permission request waiting for GUI user response.
+pub struct PendingPermissionPrompt {
+    pub webview_id: WebViewId,
+    pub origin: String,
+    pub kind: PermissionKind,
+    pub is_private: bool,
+    pub request: Option<PermissionRequest>,
+}
+
+/// Thread-safe snapshot of tabs exposed to [`ExtensionHostDelegate`] for `chrome.tabs.*`.
+#[derive(Default)]
+pub(crate) struct SharedTabSnapshot {
+    tabs: Mutex<Vec<TabInfo>>,
+    id_map: Mutex<HashMap<u64, WebViewId>>,
+    next_numeric_id: Mutex<u64>,
+    pending_tab_actions: Mutex<Vec<ExtensionTabAction>>,
+}
+
+enum ExtensionTabAction {
+    Create(Url, bool),
+    Update(WebViewId, Url),
+    Remove(Vec<WebViewId>),
+}
+
+impl SharedTabSnapshot {
+    fn sync_from_engine(&self, tabs: &[WebView], meta: &HashMap<WebViewId, TabMetadata>, active: Option<WebViewId>) {
+        let mut id_map = self.id_map.lock();
+        let mut next_id = self.next_numeric_id.lock();
+        let mut reverse: HashMap<WebViewId, u64> =
+            id_map.iter().map(|(&num, &wv)| (wv, num)).collect();
+        let mut out = Vec::with_capacity(tabs.len());
+
+        for (index, wv) in tabs.iter().enumerate() {
+            let wv_id = wv.id();
+            let numeric_id = *reverse.entry(wv_id).or_insert_with(|| {
+                *next_id += 1;
+                let assigned = *next_id;
+                id_map.insert(assigned, wv_id);
+                assigned
+            });
+            let m = meta.get(&wv_id);
+            out.push(TabInfo {
+                id: numeric_id,
+                window_id: 1,
+                index,
+                url: m
+                    .and_then(|t| t.url.as_ref())
+                    .map(|u| u.as_str().to_string())
+                    .or_else(|| Some("about:blank".to_string())),
+                title: m.map(|t| t.title.clone()),
+                active: active == Some(wv_id),
+                pinned: false,
+                incognito: m.map(|t| t.is_private).unwrap_or_else(|| wv.is_private()),
+                status: Some(match m.map(|t| t.load_status) {
+                    Some(LoadStatus::Complete | LoadStatus::Stopped) => "complete".to_string(),
+                    _ => "loading".to_string(),
+                }),
+            });
+        }
+        *self.tabs.lock() = out;
+    }
+}
+
+fn tab_matches_query(tab: &TabInfo, query: &TabQuery) -> bool {
+    if let Some(active) = query.active
+        && tab.active != active
+    {
+        return false;
+    }
+    if let Some(pinned) = query.pinned
+        && tab.pinned != pinned
+    {
+        return false;
+    }
+    if let Some(incognito) = query.incognito
+        && tab.incognito != incognito
+    {
+        return false;
+    }
+    if let Some(window_id) = query.window_id
+        && tab.window_id != window_id
+    {
+        return false;
+    }
+    if let Some(ref status) = query.status
+        && tab.status.as_deref() != Some(status.as_str())
+    {
+        return false;
+    }
+    if let Some(ref title) = query.title
+        && !tab
+            .title
+            .as_deref()
+            .is_some_and(|t| astralis_extensions::glob_match(title, t))
+    {
+        return false;
+    }
+    if let Some(ref patterns) = query.url {
+        let Some(ref tab_url_str) = tab.url else {
+            return false;
+        };
+        let Ok(tab_url) = Url::parse(tab_url_str) else {
+            return false;
+        };
+        let matched = patterns.iter().any(|p| {
+            astralis_extensions::MatchPattern::parse(p)
+                .map(|mp| mp.matches(&tab_url))
+                .unwrap_or(false)
+        });
+        if !matched {
+            return false;
+        }
+    }
+    true
+}
+
+struct AstralisExtensionHostDelegate {
+    snapshot: Arc<SharedTabSnapshot>,
+}
+
+impl ExtensionHostDelegate for AstralisExtensionHostDelegate {
+    fn query_tabs(&self, query: &TabQuery) -> astralis_extensions::Result<Vec<TabInfo>> {
+        let tabs = self.snapshot.tabs.lock();
+        Ok(tabs
+            .iter()
+            .filter(|t| tab_matches_query(t, query))
+            .cloned()
+            .collect())
+    }
+
+    fn get_tab(&self, tab_id: u64) -> astralis_extensions::Result<Option<TabInfo>> {
+        let tabs = self.snapshot.tabs.lock();
+        Ok(tabs.iter().find(|t| t.id == tab_id).cloned())
+    }
+
+    fn create_tab(&self, props: TabCreateProperties) -> astralis_extensions::Result<TabInfo> {
+        let url_str = props
+            .url
+            .unwrap_or_else(|| "astralis://newtab".to_string());
+        let url = Url::parse(&url_str)
+            .unwrap_or_else(|_| Url::parse("astralis://newtab").expect("valid URL"));
+        self.snapshot
+            .pending_tab_actions
+            .lock()
+            .push(ExtensionTabAction::Create(url.clone(), false));
+        let mut next = self.snapshot.next_numeric_id.lock();
+        *next += 1;
+        Ok(TabInfo {
+            id: *next,
+            window_id: 1,
+            index: self.snapshot.tabs.lock().len(),
+            url: Some(url.to_string()),
+            title: Some("New Tab".to_string()),
+            active: props.active.unwrap_or(true),
+            pinned: false,
+            incognito: false,
+            status: Some("loading".to_string()),
+        })
+    }
+
+    fn update_tab(
+        &self,
+        tab_id: Option<u64>,
+        props: TabUpdateProperties,
+    ) -> astralis_extensions::Result<TabInfo> {
+        let existing = {
+            let tabs = self.snapshot.tabs.lock();
+            match tab_id {
+                Some(id) => tabs.iter().find(|t| t.id == id).cloned(),
+                None => tabs.iter().find(|t| t.active).cloned(),
+            }
+        };
+        let Some(mut info) = existing else {
+            return Err(astralis_extensions::ExtensionError::ApiError(
+                "target tab not found".into(),
+            ));
+        };
+        if let Some(url_str) = props.url
+            && let Ok(url) = Url::parse(&url_str)
+            && let Some(&wv_id) = self.snapshot.id_map.lock().get(&info.id)
+        {
+            info.url = Some(url.to_string());
+            self.snapshot
+                .pending_tab_actions
+                .lock()
+                .push(ExtensionTabAction::Update(wv_id, url));
+        }
+        Ok(info)
+    }
+
+    fn remove_tabs(&self, tab_ids: &[u64]) -> astralis_extensions::Result<()> {
+        let map = self.snapshot.id_map.lock();
+        let wv_ids: Vec<WebViewId> = tab_ids
+            .iter()
+            .filter_map(|id| map.get(id).copied())
+            .collect();
+        if !wv_ids.is_empty() {
+            self.snapshot
+                .pending_tab_actions
+                .lock()
+                .push(ExtensionTabAction::Remove(wv_ids));
+        }
+        Ok(())
+    }
+}
+
+/// Shared interior state accessible from both [`BrowserEngine`] and [`AstralisWebViewDelegate`]
+/// without creating a reference cycle back to [`Servo`].
+pub(crate) struct EngineShared {
+    pub profile: Arc<BrowserProfile>,
+    pub rpc_ctx: Arc<RpcContext>,
+    pub tab_snapshot: Arc<SharedTabSnapshot>,
+    pub is_headless: bool,
+    pub tabs: RefCell<Vec<WebView>>,
+    pub active_tab_id: Cell<Option<WebViewId>>,
+    pub tab_meta: RefCell<HashMap<WebViewId, TabMetadata>>,
+    pub embedder_controls: RefCell<HashMap<WebViewId, Vec<EmbedderControl>>>,
+    pub pending_permissions: RefCell<Vec<PendingPermissionPrompt>>,
+    pub webdriver_load_senders: RefCell<HashMap<WebViewId, GenericSender<WebDriverLoadStatusMessage>>>,
+    pub pending_webdriver_events: RefCell<HashMap<InputEventId, (WebViewId, Sender<()>)>>,
+    pub script_interrupt_sender: RefCell<Option<GenericSender<WebDriverJSResult>>>,
+    pub screen_geometry: Cell<ScreenGeometry>,
+    pub hidpi_scale: Cell<Scale<f32, DeviceIndependentPixel, DevicePixel>>,
+    pub default_rendering_context: Rc<dyn RenderingContext>,
+    pub needs_repaint: Cell<bool>,
+    pub needs_ui_update: Cell<bool>,
+    pub exit_requested: Cell<bool>,
+    /// URLs explicitly requested by the embedder/CLI/WebDriver (so `data:text/html` works
+    /// for CLI `--dump-dom` and WebDriver while untrusted page redirects are still guarded).
+    pub trusted_navigation_urls: RefCell<HashSet<String>>,
+    /// URLs currently being upgraded from HTTP -> HTTPS (prevents redirect loops).
+    pub upgraded_hosts_in_flight: RefCell<HashSet<String>>,
+    /// Queued actions issued from inside `WebViewDelegate` callbacks to run cleanly after spin.
+    pub deferred_navigations: RefCell<Vec<(WebViewId, Url)>>,
+    pub deferred_closes: RefCell<Vec<WebViewId>>,
+    pub last_memory_report: Arc<Mutex<Option<String>>>,
+}
+
+impl EngineShared {
+    fn sync_tab_snapshot(&self) {
+        let tabs = self.tabs.borrow();
+        let meta = self.tab_meta.borrow();
+        self.tab_snapshot
+            .sync_from_engine(&tabs, &meta, self.active_tab_id.get());
+    }
+}
+
+struct AstralisServoDelegate {
+    profile: Arc<BrowserProfile>,
+}
+
+impl ServoDelegate for AstralisServoDelegate {
+    fn notify_error(&self, error: ServoError) {
+        warn!("Servo engine error: {error:?}");
+    }
+
+    fn load_web_resource(&self, load: WebResourceLoad) {
+        let url = load.request().url.as_url().clone();
+        if matches!(
+            self.profile.content_blocker.should_block(&url, None),
+            BlockDecision::Block { .. }
+        ) {
+            load.intercept(WebResourceResponse::new(url).status_code(StatusCode::FORBIDDEN))
+                .cancel();
+        }
+    }
+}
+
+/// [`WebViewDelegate`] implementation connecting Servo events to Astralis security,
+/// extensions, tab metadata, GUI dialogs, and WebDriver automation.
+pub struct AstralisWebViewDelegate {
+    shared: Rc<EngineShared>,
+}
+
+impl WebViewDelegate for AstralisWebViewDelegate {
+    fn screen_geometry(&self, _webview: WebView) -> Option<ScreenGeometry> {
+        Some(self.shared.screen_geometry.get())
+    }
+
+    fn notify_url_changed(&self, webview: WebView, url: Url) {
+        let id = webview.id();
+        let is_private = webview.is_private();
+        let mut meta_map = self.shared.tab_meta.borrow_mut();
+        if let Some(meta) = meta_map.get_mut(&id) {
+            meta.had_mixed_content = false;
+            meta.security_badge = self
+                .shared
+                .profile
+                .url_guard
+                .classify_security_state(&url, false);
+            meta.url = Some(url.clone());
+            if meta.title.is_empty() || meta.title == "New Tab" || meta.title == "Private Tab" {
+                meta.title = url
+                    .host_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| url.as_str().to_string());
+            }
+            self.shared
+                .profile
+                .record_history(&url, &meta.title, is_private);
+        }
+        drop(meta_map);
+        self.shared.needs_ui_update.set(true);
+        self.shared.sync_tab_snapshot();
+    }
+
+    fn notify_page_title_changed(&self, webview: WebView, title: Option<String>) {
+        let id = webview.id();
+        let mut meta_map = self.shared.tab_meta.borrow_mut();
+        if let Some(meta) = meta_map.get_mut(&id)
+            && let Some(t) = title.filter(|s| !s.trim().is_empty())
+        {
+            meta.title = t;
+        }
+        drop(meta_map);
+        self.shared.needs_ui_update.set(true);
+        self.shared.sync_tab_snapshot();
+    }
+
+    fn notify_status_text_changed(&self, webview: WebView, status: Option<String>) {
+        if let Some(meta) = self.shared.tab_meta.borrow_mut().get_mut(&webview.id()) {
+            meta.status_text = status;
+        }
+        self.shared.needs_ui_update.set(true);
+    }
+
+    fn notify_load_status_changed(&self, webview: WebView, status: LoadStatus) {
+        let id = webview.id();
+        if let Some(meta) = self.shared.tab_meta.borrow_mut().get_mut(&id) {
+            meta.load_status = status;
+        }
+        if let Some(sender) = self.shared.webdriver_load_senders.borrow().get(&id) {
+            let _ = sender.send(WebDriverLoadStatusMessage {
+                webview_id: id,
+                status,
+            });
+        }
+        if status == LoadStatus::Complete {
+            self.shared.webdriver_load_senders.borrow_mut().remove(&id);
+        }
+        self.shared.needs_ui_update.set(true);
+        self.shared.sync_tab_snapshot();
+    }
+
+    fn notify_history_changed(&self, webview: WebView, entries: Vec<Url>, current: usize) {
+        let id = webview.id();
+        if let Some(meta) = self.shared.tab_meta.borrow_mut().get_mut(&id) {
+            meta.can_go_back = current > 0;
+            meta.can_go_forward = current + 1 < entries.len();
+            if let Some(url) = entries.get(current) {
+                meta.url = Some(url.clone());
+                meta.security_badge = self
+                    .shared
+                    .profile
+                    .url_guard
+                    .classify_security_state(url, meta.had_mixed_content);
+            }
+        }
+        self.shared.needs_ui_update.set(true);
+    }
+
+    fn notify_cursor_changed(&self, webview: WebView, cursor: Cursor) {
+        if let Some(meta) = self.shared.tab_meta.borrow_mut().get_mut(&webview.id()) {
+            meta.cursor = cursor;
+        }
+        self.shared.needs_ui_update.set(true);
+    }
+
+    fn notify_new_frame_ready(&self, webview: WebView) {
+        if self.shared.is_headless {
+            webview.paint();
+        }
+        self.shared.needs_repaint.set(true);
+    }
+
+    fn notify_fullscreen_state_changed(&self, webview: WebView, is_fullscreen: bool) {
+        if let Some(meta) = self.shared.tab_meta.borrow_mut().get_mut(&webview.id()) {
+            meta.is_fullscreen = is_fullscreen;
+        }
+        self.shared.needs_ui_update.set(true);
+    }
+
+    fn notify_crashed(&self, webview: WebView, reason: String, _backtrace: Option<String>) {
+        warn!("WebView {:?} crashed: {reason}", webview.id());
+        if let Some(meta) = self.shared.tab_meta.borrow_mut().get_mut(&webview.id()) {
+            meta.crashed = Some(reason);
+        }
+        self.shared.needs_ui_update.set(true);
+    }
+
+    fn notify_closed(&self, webview: WebView) {
+        self.shared.deferred_closes.borrow_mut().push(webview.id());
+    }
+
+    fn notify_input_event_handled(
+        &self,
+        _webview: WebView,
+        event_id: InputEventId,
+        _result: InputEventResult,
+    ) {
+        if let Some((_, sender)) = self
+            .shared
+            .pending_webdriver_events
+            .borrow_mut()
+            .remove(&event_id)
+        {
+            let _ = sender.send(());
+        }
+    }
+
+    fn request_navigation(&self, webview: WebView, navigation_request: NavigationRequest) {
+        let url = navigation_request.url.clone();
+        let id = webview.id();
+        let is_private = webview.is_private() || self.shared.profile.is_incognito;
+
+        // Allow internal Astralis pages unconditionally.
+        if matches!(
+            url.scheme(),
+            "astralis" | "about" | "chrome-extension" | "moz-extension" | "astralis-extension"
+        ) {
+            navigation_request.allow();
+            return;
+        }
+
+        // 1. Check UrlSecurityGuard for dangerous schemes (javascript:, vbscript:, untrusted data:).
+        let is_trusted_embedder_nav = self.shared.is_headless
+            || self
+                .shared
+                .trusted_navigation_urls
+                .borrow_mut()
+                .remove(url.as_str());
+
+        let risk = self.shared.profile.url_guard.inspect_navigation(&url);
+        if !risk.is_safe() {
+            let block_scheme = risk.has_threat(UrlThreatKind::DangerousScheme)
+                && (url.scheme().eq_ignore_ascii_case("javascript")
+                    || url.scheme().eq_ignore_ascii_case("vbscript")
+                    || !is_trusted_embedder_nav);
+            if block_scheme {
+                let reason = risk
+                    .summary()
+                    .unwrap_or_else(|| "Dangerous navigation blocked".to_string());
+                warn!("Blocking dangerous navigation to '{}': {reason}", url);
+                navigation_request.deny();
+                if let Some(blocked_page) = build_blocked_url(&url, &reason) {
+                    self.shared
+                        .deferred_navigations
+                        .borrow_mut()
+                        .push((id, blocked_page));
+                }
+                return;
+            }
+        }
+
+        // 2. Evaluate HTTPS-First / HTTPS-Only policy.
+        match self
+            .shared
+            .profile
+            .https_policy
+            .evaluate_navigation_in_context(&url, is_private)
+        {
+            NavigationDecision::Allow => {
+                navigation_request.allow();
+            }
+            NavigationDecision::UpgradeTo(https_url) => {
+                let key = https_url.as_str().to_string();
+                let already_upgrading = !self
+                    .shared
+                    .upgraded_hosts_in_flight
+                    .borrow_mut()
+                    .insert(key);
+                if already_upgrading {
+                    navigation_request.allow();
+                } else {
+                    info!("HTTPS-First upgrading '{}' -> '{}'", url, https_url);
+                    navigation_request.deny();
+                    self.shared
+                        .deferred_navigations
+                        .borrow_mut()
+                        .push((id, https_url));
+                }
+            }
+            NavigationDecision::Block { url: blocked, reason }
+            | NavigationDecision::WarnInsecure { url: blocked, reason } => {
+                warn!("HTTPS policy blocked '{}': {reason}", blocked);
+                navigation_request.deny();
+                if let Some(blocked_page) = build_blocked_url(&blocked, &reason) {
+                    self.shared
+                        .deferred_navigations
+                        .borrow_mut()
+                        .push((id, blocked_page));
+                }
+            }
+        }
+    }
+
+    fn load_web_resource(&self, webview: WebView, load: WebResourceLoad) {
+        let req = load.request();
+        let url = req.url.as_url().clone();
+        let is_private = webview.is_private() || self.shared.profile.is_incognito;
+        let tab_id = webview.id();
+        let page_origin = webview.url();
+
+        // 1. Evaluate MV3 DNR & MV2 webRequest rules across active extensions.
+        let resource_type = destination_to_resource_type(&req.destination, req.is_for_main_frame);
+        let mut ctx = RequestContext::new(url.clone(), resource_type)
+            .with_method(req.method.as_str());
+        if let Some(ref referrer) = req.referrer_url {
+            ctx = ctx.with_initiator(referrer.as_url().clone());
+        } else if let Some(ref origin) = page_origin {
+            ctx = ctx.with_initiator(origin.clone());
+        }
+
+        match self
+            .shared
+            .profile
+            .extensions
+            .evaluate_network_request(&ctx, is_private)
+        {
+            NetworkRuleOutcome::Block => {
+                debug!("Extension DNR blocked '{}'", url);
+                if let Some(meta) = self.shared.tab_meta.borrow_mut().get_mut(&tab_id) {
+                    meta.blocked_count += 1;
+                }
+                load.intercept(WebResourceResponse::new(url).status_code(StatusCode::FORBIDDEN))
+                    .cancel();
+                self.shared.needs_ui_update.set(true);
+                return;
+            }
+            NetworkRuleOutcome::Redirect(target) | NetworkRuleOutcome::UpgradeScheme(target) => {
+                debug!("Extension DNR redirecting '{}' -> '{}'", url, target);
+                let mut headers = HeaderMap::new();
+                if let Ok(val) = HeaderValue::from_str(target.as_str()) {
+                    headers.insert(header::LOCATION, val);
+                }
+                let response = WebResourceResponse::new(url)
+                    .status_code(StatusCode::TEMPORARY_REDIRECT)
+                    .headers(headers);
+                load.intercept(response).finish();
+                return;
+            }
+            NetworkRuleOutcome::Allow | NetworkRuleOutcome::ModifyHeaders { .. } => {}
+        }
+
+        // 2. Evaluate built-in ContentBlocker (trackers / ad / malware domains).
+        if !req.is_for_main_frame
+            && matches!(
+                self.shared
+                    .profile
+                    .content_blocker
+                    .should_block(&url, page_origin.as_ref()),
+                BlockDecision::Block { .. }
+            )
+        {
+            debug!("ContentBlocker blocked '{}'", url);
+            if let Some(meta) = self.shared.tab_meta.borrow_mut().get_mut(&tab_id) {
+                meta.blocked_count += 1;
+            }
+            load.intercept(WebResourceResponse::new(url).status_code(StatusCode::FORBIDDEN))
+                .cancel();
+            self.shared.needs_ui_update.set(true);
+            return;
+        }
+
+        // 3. Check mixed active content on HTTPS pages.
+        if !req.is_for_main_frame
+            && let Some(ref page_url) = page_origin
+            && matches!(
+                self.shared
+                    .profile
+                    .url_guard
+                    .check_subresource(page_url, &url, true),
+                SubresourceDecision::BlockMixedContent { .. }
+            )
+        {
+            if let Some(meta) = self.shared.tab_meta.borrow_mut().get_mut(&tab_id) {
+                meta.had_mixed_content = true;
+                meta.security_badge = self
+                    .shared
+                    .profile
+                    .url_guard
+                    .classify_security_state(page_url, true);
+            }
+            self.shared.needs_ui_update.set(true);
+        }
+
+        // 4. Touch encrypted cache lookup stats for GET HTTP(S) resources (non-intrusive).
+        if req.method == http::Method::GET && matches!(url.scheme(), "http" | "https") {
+            let _ = self.shared.profile.cache.get(&url);
+        }
+    }
+
+    fn request_permission(&self, webview: WebView, request: PermissionRequest) {
+        let is_private = webview.is_private() || self.shared.profile.is_incognito;
+        let kind = servo_permission_to_kind(request.feature());
+        let Some(url) = webview.url() else {
+            request.deny();
+            return;
+        };
+
+        let Some(kind) = kind else {
+            // Features without a mapped Astralis permission policy default to deny for safety.
+            request.deny();
+            return;
+        };
+
+        match self
+            .shared
+            .profile
+            .permissions
+            .check_url_permission(&url, kind, is_private)
+        {
+            PermissionDecision::Allow => request.allow(),
+            PermissionDecision::Deny => request.deny(),
+            PermissionDecision::Prompt => {
+                if self.shared.is_headless {
+                    // Never hang headless runs waiting on an interactive permission dialog.
+                    request.deny();
+                } else {
+                    self.shared
+                        .pending_permissions
+                        .borrow_mut()
+                        .push(PendingPermissionPrompt {
+                            webview_id: webview.id(),
+                            origin: url.origin().ascii_serialization(),
+                            kind,
+                            is_private,
+                            request: Some(request),
+                        });
+                    self.shared.needs_ui_update.set(true);
+                }
+            }
+        }
+    }
+
+    fn show_embedder_control(&self, webview: WebView, embedder_control: EmbedderControl) {
+        let is_simple_dialog = matches!(embedder_control, EmbedderControl::SimpleDialog(_));
+        self.shared
+            .embedder_controls
+            .borrow_mut()
+            .entry(webview.id())
+            .or_default()
+            .push(embedder_control);
+
+        // Per W3C WebDriver spec, opening a user prompt interrupts pending script execution.
+        if is_simple_dialog
+            && let Some(sender) = self.shared.script_interrupt_sender.borrow().as_ref()
+        {
+            let _ = sender.send(Ok(JSValue::Null));
+        }
+
+        self.shared.needs_ui_update.set(true);
+    }
+
+    fn hide_embedder_control(&self, webview: WebView, control_id: EmbedderControlId) {
+        let mut map = self.shared.embedder_controls.borrow_mut();
+        if let Some(controls) = map.get_mut(&webview.id()) {
+            controls.retain(|c| c.id() != control_id);
+        }
+        map.retain(|_, v| !v.is_empty());
+        self.shared.needs_ui_update.set(true);
+    }
+
+    fn request_create_new(&self, parent_webview: WebView, request: servo::CreateNewWebViewRequest) {
+        let is_private = parent_webview.is_private() || self.shared.profile.is_incognito;
+        let webview = request
+            .builder(self.shared.default_rendering_context.clone())
+            .private(is_private)
+            .hidpi_scale_factor(self.shared.hidpi_scale.get())
+            .delegate(parent_webview.delegate())
+            .build();
+        let id = webview.id();
+        if is_private {
+            self.shared.rpc_ctx.register_private_webview(id);
+        }
+        let blank = Url::parse("about:blank").expect("valid URL");
+        let badge = self
+            .shared
+            .profile
+            .url_guard
+            .classify_security_state(&blank, false);
+        self.shared
+            .tab_meta
+            .borrow_mut()
+            .insert(id, TabMetadata::new(id, blank, is_private, badge));
+        self.shared.tabs.borrow_mut().push(webview);
+        self.shared.active_tab_id.set(Some(id));
+        self.shared.sync_tab_snapshot();
+        self.shared.needs_ui_update.set(true);
+    }
+}
+
+/// Core Servo-powered browser engine shared by both headed desktop GUI and headless/WebDriver modes.
+pub struct BrowserEngine {
+    pub servo: Servo,
+    pub profile: Arc<BrowserProfile>,
+    pub default_preferences: Preferences,
+    user_content_normal: Rc<UserContentManager>,
+    user_content_private: Rc<UserContentManager>,
+    injected_scripts_normal: RefCell<Vec<Rc<UserScript>>>,
+    injected_styles_normal: RefCell<Vec<Rc<UserStyleSheet>>>,
+    injected_scripts_private: RefCell<Vec<Rc<UserScript>>>,
+    injected_styles_private: RefCell<Vec<Rc<UserStyleSheet>>>,
+    custom_stylesheets: Vec<Rc<UserStyleSheet>>,
+    delegate: Rc<AstralisWebViewDelegate>,
+    pub(crate) shared: Rc<EngineShared>,
+    /// Ephemeral directories handed to Servo so Servo itself never persists plaintext caches/cookies.
+    _servo_ephemeral_storage: TempDir,
+    _servo_ephemeral_cache: TempDir,
+}
+
+impl BrowserEngine {
+    /// Boots a new Servo instance wired to `profile`, custom protocols, extensions, and security guards.
+    pub fn new(
+        cli: &CliArgs,
+        profile: Arc<BrowserProfile>,
+        event_loop_waker: Box<dyn EventLoopWaker>,
+        default_rendering_context: Rc<dyn RenderingContext>,
+        is_headless: bool,
+    ) -> Result<Rc<Self>> {
+        crate::init_crypto();
+
+        let servo_ephemeral_storage =
+            TempDir::new().context("failed to create ephemeral Servo storage dir")?;
+        let servo_ephemeral_cache =
+            TempDir::new().context("failed to create ephemeral Servo cache dir")?;
+
+        let opts = cli.build_servo_opts(
+            servo_ephemeral_storage.path(),
+            servo_ephemeral_cache.path(),
+        );
+        let preferences = cli.build_servo_preferences()?;
+
+        let rpc_ctx = Arc::new(RpcContext::new());
+        let protocol_registry = build_protocol_registry(Arc::clone(&profile), Arc::clone(&rpc_ctx));
+
+        let servo = ServoBuilder::default()
+            .opts(opts)
+            .preferences(preferences.clone())
+            .protocol_registry(protocol_registry)
+            .event_loop_waker(event_loop_waker)
+            .build();
+
+        servo.set_delegate(Rc::new(AstralisServoDelegate {
+            profile: Arc::clone(&profile),
+        }));
+
+        let tab_snapshot = Arc::new(SharedTabSnapshot::default());
+        profile
+            .extensions
+            .set_host_delegate(Arc::new(AstralisExtensionHostDelegate {
+                snapshot: Arc::clone(&tab_snapshot),
+            }));
+
+        let user_content_normal = Rc::new(UserContentManager::new(&servo));
+        let user_content_private = Rc::new(UserContentManager::new(&servo));
+
+        let bridge_script = Rc::new(webauthn_bridge_script());
+        user_content_normal.add_script(bridge_script.clone());
+        user_content_private.add_script(bridge_script);
+
+        let mut custom_stylesheets = Vec::new();
+        for css_path in &cli.user_stylesheet {
+            let source = fs::read_to_string(css_path).with_context(|| {
+                format!("failed to read user stylesheet '{}'", css_path.display())
+            })?;
+            let url = Url::from_file_path(
+                fs::canonicalize(css_path).unwrap_or_else(|_| css_path.clone()),
+            )
+            .unwrap_or_else(|_| Url::parse("about:blank").expect("valid URL"));
+            let sheet = Rc::new(UserStyleSheet::new(source, url));
+            user_content_normal.add_stylesheet(sheet.clone());
+            user_content_private.add_stylesheet(sheet.clone());
+            custom_stylesheets.push(sheet);
+        }
+
+        let initial_size = default_rendering_context.size2d().to_i32();
+        let initial_geometry = ScreenGeometry {
+            size: initial_size,
+            available_size: initial_size,
+            window_rect: DeviceIntRect::from_origin_and_size(Point2D::zero(), initial_size),
+        };
+
+        let shared = Rc::new(EngineShared {
+            profile: Arc::clone(&profile),
+            rpc_ctx,
+            tab_snapshot,
+            is_headless,
+            tabs: RefCell::new(Vec::new()),
+            active_tab_id: Cell::new(None),
+            tab_meta: RefCell::new(HashMap::new()),
+            embedder_controls: RefCell::new(HashMap::new()),
+            pending_permissions: RefCell::new(Vec::new()),
+            webdriver_load_senders: RefCell::new(HashMap::new()),
+            pending_webdriver_events: RefCell::new(HashMap::new()),
+            script_interrupt_sender: RefCell::new(None),
+            screen_geometry: Cell::new(initial_geometry),
+            hidpi_scale: Cell::new(Scale::new(1.0)),
+            default_rendering_context,
+            needs_repaint: Cell::new(false),
+            needs_ui_update: Cell::new(true),
+            exit_requested: Cell::new(false),
+            trusted_navigation_urls: RefCell::new(HashSet::new()),
+            upgraded_hosts_in_flight: RefCell::new(HashSet::new()),
+            deferred_navigations: RefCell::new(Vec::new()),
+            deferred_closes: RefCell::new(Vec::new()),
+            last_memory_report: Arc::new(Mutex::new(None)),
+        });
+
+        let delegate = Rc::new(AstralisWebViewDelegate {
+            shared: Rc::clone(&shared),
+        });
+
+        let engine = Rc::new(Self {
+            servo,
+            profile,
+            default_preferences: preferences,
+            user_content_normal,
+            user_content_private,
+            injected_scripts_normal: RefCell::new(Vec::new()),
+            injected_styles_normal: RefCell::new(Vec::new()),
+            injected_scripts_private: RefCell::new(Vec::new()),
+            injected_styles_private: RefCell::new(Vec::new()),
+            custom_stylesheets,
+            delegate,
+            shared,
+            _servo_ephemeral_storage: servo_ephemeral_storage,
+            _servo_ephemeral_cache: servo_ephemeral_cache,
+        });
+
+        engine.refresh_extension_user_contents();
+        engine.restore_cookies_from_encrypted_store();
+
+        Ok(engine)
+    }
+
+    /// Rebuilds extension content scripts & stylesheets on both normal and private
+    /// [`UserContentManager`]s so enabled/disabled/incognito changes take effect on reload.
+    pub fn refresh_extension_user_contents(&self) {
+        for old in self.injected_scripts_normal.borrow_mut().drain(..) {
+            self.user_content_normal.remove_script(old);
+        }
+        for old in self.injected_styles_normal.borrow_mut().drain(..) {
+            self.user_content_normal.remove_stylesheet(old);
+        }
+        for old in self.injected_scripts_private.borrow_mut().drain(..) {
+            self.user_content_private.remove_script(old);
+        }
+        for old in self.injected_styles_private.borrow_mut().drain(..) {
+            self.user_content_private.remove_stylesheet(old);
+        }
+
+        // Probe with an `<all_urls>` representative URL and guard execution per-page via JS URL check.
+        // We iterate all installed extensions and wrap each content script with its match conditions
+        // by generating URL-gated injections using `astralis-extensions` manifests.
+        let extensions = self.profile.extensions.list_extensions();
+        for summary in extensions {
+            if !summary.enabled {
+                continue;
+            }
+            let Ok(manifest) = self.profile.extensions.get_manifest(&summary.id) else {
+                continue;
+            };
+            // Gather injections using a probe URL matching `<all_urls>` or the script's first match pattern.
+            let mut probe_urls = Vec::new();
+            for cs in &manifest.content_scripts {
+                for pat in &cs.matches {
+                    if let Some(probe) = probe_url_for_pattern(pat) {
+                        probe_urls.push(probe);
+                        break;
+                    }
+                }
+            }
+            if probe_urls.is_empty() {
+                continue;
+            }
+
+            let mut seen_normal = HashSet::new();
+            let mut seen_private = HashSet::new();
+
+            for probe in &probe_urls {
+                for inj in self.profile.extensions.injections_for_url(probe, false) {
+                    if inj.extension_id != summary.id {
+                        continue;
+                    }
+                    let key = format!("{}:{:?}:{:?}", inj.extension_id, inj.script_files, inj.css_files);
+                    if !seen_normal.insert(key) {
+                        continue;
+                    }
+                    if !inj.js.is_empty() {
+                        let script = Rc::new(UserScript::new(inj.js.clone(), None));
+                        self.user_content_normal.add_script(script.clone());
+                        self.injected_scripts_normal.borrow_mut().push(script);
+                    }
+                    for (idx, css) in inj.css.iter().enumerate() {
+                        let css_url = Url::parse(&format!(
+                            "chrome-extension://{}/style-{idx}.css",
+                            inj.extension_id
+                        ))
+                        .unwrap_or_else(|_| Url::parse("about:blank").expect("valid URL"));
+                        let sheet = Rc::new(UserStyleSheet::new(css.clone(), css_url));
+                        self.user_content_normal.add_stylesheet(sheet.clone());
+                        self.injected_styles_normal.borrow_mut().push(sheet);
+                    }
+                }
+
+                for inj in self.profile.extensions.injections_for_url(probe, true) {
+                    if inj.extension_id != summary.id {
+                        continue;
+                    }
+                    let key = format!("{}:{:?}:{:?}", inj.extension_id, inj.script_files, inj.css_files);
+                    if !seen_private.insert(key) {
+                        continue;
+                    }
+                    if !inj.js.is_empty() {
+                        let script = Rc::new(UserScript::new(inj.js.clone(), None));
+                        self.user_content_private.add_script(script.clone());
+                        self.injected_scripts_private.borrow_mut().push(script);
+                    }
+                    for (idx, css) in inj.css.iter().enumerate() {
+                        let css_url = Url::parse(&format!(
+                            "chrome-extension://{}/style-priv-{idx}.css",
+                            inj.extension_id
+                        ))
+                        .unwrap_or_else(|_| Url::parse("about:blank").expect("valid URL"));
+                        let sheet = Rc::new(UserStyleSheet::new(css.clone(), css_url));
+                        self.user_content_private.add_stylesheet(sheet.clone());
+                        self.injected_styles_private.borrow_mut().push(sheet);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Creates a new browser tab (`WebView`) using Servo's per-WebView `private(is_private)`
+    /// isolation and appropriate `UserContentManager`.
+    pub fn create_tab(&self, url: Url, is_private: bool) -> WebView {
+        self.create_tab_with_context(
+            url,
+            is_private,
+            self.shared.default_rendering_context.clone(),
+        )
+    }
+
+    /// Creates a new tab bound to a specific [`RenderingContext`].
+    pub fn create_tab_with_context(
+        &self,
+        url: Url,
+        is_private: bool,
+        rendering_context: Rc<dyn RenderingContext>,
+    ) -> WebView {
+        let effective_private = is_private || self.profile.is_incognito;
+        self.shared
+            .trusted_navigation_urls
+            .borrow_mut()
+            .insert(url.as_str().to_string());
+
+        let ucm = if effective_private {
+            self.user_content_private.clone()
+        } else {
+            self.user_content_normal.clone()
+        };
+
+        let webview = WebViewBuilder::new(&self.servo, rendering_context)
+            .url(url.clone())
+            .private(effective_private)
+            .hidpi_scale_factor(self.shared.hidpi_scale.get())
+            .user_content_manager(ucm)
+            .delegate(self.delegate.clone())
+            .build();
+
+        let id = webview.id();
+        if effective_private {
+            self.shared.rpc_ctx.register_private_webview(id);
+        }
+
+        let badge = self
+            .profile
+            .url_guard
+            .classify_security_state(&url, false);
+        self.shared
+            .tab_meta
+            .borrow_mut()
+            .insert(id, TabMetadata::new(id, url, effective_private, badge));
+
+        self.shared.tabs.borrow_mut().push(webview.clone());
+        self.activate_tab(id);
+        self.apply_theme_to_webview(&webview);
+        self.shared.sync_tab_snapshot();
+        webview
+    }
+
+    /// Activates the tab with `id`, showing it and hiding inactive tabs.
+    pub fn activate_tab(&self, id: WebViewId) {
+        self.shared.active_tab_id.set(Some(id));
+        for wv in self.shared.tabs.borrow().iter() {
+            if wv.id() == id {
+                wv.show();
+                wv.set_focused(true);
+            } else {
+                wv.hide();
+                wv.set_focused(false);
+            }
+        }
+        self.shared.needs_repaint.set(true);
+        self.shared.needs_ui_update.set(true);
+        self.shared.sync_tab_snapshot();
+    }
+
+    /// Activates tab by zero-based index.
+    pub fn activate_tab_by_index(&self, index: usize) {
+        let maybe_id = self.shared.tabs.borrow().get(index).map(WebView::id);
+        if let Some(id) = maybe_id {
+            self.activate_tab(id);
+        }
+    }
+
+    /// Navigates `webview` to `url`, marking it as embedder-trusted.
+    pub fn navigate_webview(&self, webview: &WebView, url: Url) {
+        self.shared
+            .trusted_navigation_urls
+            .borrow_mut()
+            .insert(url.as_str().to_string());
+        self.shared.upgraded_hosts_in_flight.borrow_mut().clear();
+        webview.load(url);
+    }
+
+    /// Navigates the currently active tab to `url`.
+    pub fn navigate_active(&self, url: Url) {
+        if let Some(wv) = self.active_webview() {
+            self.navigate_webview(&wv, url);
+        }
+    }
+
+    /// Closes a tab by [`WebViewId`]. Automatically purges private data when the last
+    /// private tab closes.
+    pub fn close_tab(&self, id: WebViewId) {
+        let was_private = self
+            .shared
+            .tab_meta
+            .borrow()
+            .get(&id)
+            .map(|m| m.is_private)
+            .unwrap_or(false);
+
+        self.shared.tabs.borrow_mut().retain(|wv| wv.id() != id);
+        self.shared.tab_meta.borrow_mut().remove(&id);
+        self.shared.embedder_controls.borrow_mut().remove(&id);
+        self.shared.webdriver_load_senders.borrow_mut().remove(&id);
+        self.shared
+            .pending_permissions
+            .borrow_mut()
+            .retain(|p| p.webview_id != id);
+        self.shared.rpc_ctx.unregister_private_webview(id);
+
+        if self.shared.active_tab_id.get() == Some(id) {
+            let next_active = self.shared.tabs.borrow().last().map(WebView::id);
+            if let Some(next_id) = next_active {
+                self.activate_tab(next_id);
+            } else {
+                self.shared.active_tab_id.set(None);
+            }
+        }
+
+        if was_private {
+            let any_private_left = self
+                .shared
+                .tab_meta
+                .borrow()
+                .values()
+                .any(|m| m.is_private);
+            if !any_private_left {
+                self.purge_private_browsing_data();
+            }
+        }
+
+        self.shared.needs_ui_update.set(true);
+        self.shared.needs_repaint.set(true);
+        self.shared.sync_tab_snapshot();
+    }
+
+    /// Closes every open private (incognito) tab and wipes all Servo & profile private data.
+    pub fn close_all_private_tabs(&self) {
+        let private_ids: Vec<WebViewId> = self
+            .shared
+            .tab_meta
+            .borrow()
+            .iter()
+            .filter_map(|(&id, meta)| meta.is_private.then_some(id))
+            .collect();
+
+        for id in private_ids {
+            self.shared.tabs.borrow_mut().retain(|wv| wv.id() != id);
+            self.shared.tab_meta.borrow_mut().remove(&id);
+            self.shared.embedder_controls.borrow_mut().remove(&id);
+            self.shared.rpc_ctx.unregister_private_webview(id);
+        }
+
+        if self
+            .shared
+            .active_tab_id
+            .get()
+            .is_some_and(|aid| !self.shared.tab_meta.borrow().contains_key(&aid))
+        {
+            let next = self.shared.tabs.borrow().last().map(WebView::id);
+            if let Some(next_id) = next {
+                self.activate_tab(next_id);
+            } else {
+                self.shared.active_tab_id.set(None);
+            }
+        }
+
+        self.purge_private_browsing_data();
+        self.shared.needs_ui_update.set(true);
+        self.shared.sync_tab_snapshot();
+    }
+
+    /// Clears all Servo private cookies/storage and Astralis profile incognito state.
+    pub fn purge_private_browsing_data(&self) {
+        self.servo.site_data_manager().clear_private_data();
+        self.profile.clear_incognito();
+    }
+
+    /// Returns a cloned handle to the currently active [`WebView`], if any.
+    pub fn active_webview(&self) -> Option<WebView> {
+        let active = self.shared.active_tab_id.get()?;
+        self.webview_by_id(active)
+    }
+
+    /// Looks up an open [`WebView`] by [`WebViewId`].
+    pub fn webview_by_id(&self, id: WebViewId) -> Option<WebView> {
+        self.shared
+            .tabs
+            .borrow()
+            .iter()
+            .find(|wv| wv.id() == id)
+            .cloned()
+    }
+
+    /// Returns snapshots of all open tabs in creation order.
+    pub fn tabs_metadata(&self) -> Vec<TabMetadata> {
+        let tabs = self.shared.tabs.borrow();
+        let meta = self.shared.tab_meta.borrow();
+        tabs.iter()
+            .filter_map(|wv| meta.get(&wv.id()).cloned())
+            .collect()
+    }
+
+    /// Returns all open [`WebViewId`]s in creation order.
+    pub fn all_webview_ids(&self) -> Vec<WebViewId> {
+        self.shared.tabs.borrow().iter().map(WebView::id).collect()
+    }
+
+    /// Returns the currently active tab's [`TabMetadata`], if any.
+    pub fn active_tab_metadata(&self) -> Option<TabMetadata> {
+        let active = self.shared.active_tab_id.get()?;
+        self.shared.tab_meta.borrow().get(&active).cloned()
+    }
+
+    /// Returns whether the currently active tab is private/incognito.
+    pub fn is_active_tab_private(&self) -> bool {
+        self.profile.is_incognito
+            || self
+                .active_tab_metadata()
+                .is_some_and(|m| m.is_private)
+    }
+
+    /// Updates zoom for the active tab, clamping to `[0.25, 4.0]`.
+    pub fn set_active_zoom(&self, zoom: f32) {
+        let clamped = zoom.clamp(0.25, 4.0);
+        if let Some(wv) = self.active_webview() {
+            wv.set_page_zoom(clamped);
+            if let Some(meta) = self.shared.tab_meta.borrow_mut().get_mut(&wv.id()) {
+                meta.page_zoom = clamped;
+            }
+            self.shared.needs_ui_update.set(true);
+            self.shared.needs_repaint.set(true);
+        }
+    }
+
+    /// Notifies all WebViews of the active Astralis theme's Light/Dark color-scheme preference.
+    pub fn notify_all_webviews_theme(&self) {
+        for wv in self.shared.tabs.borrow().iter() {
+            self.apply_theme_to_webview(wv);
+        }
+    }
+
+    fn apply_theme_to_webview(&self, webview: &WebView) {
+        let servo_theme = match self.profile.themes.read().active_theme().variant {
+            astralis_theme::ThemeVariant::Light => ServoTheme::Light,
+            astralis_theme::ThemeVariant::Dark => ServoTheme::Dark,
+        };
+        webview.notify_theme_change(servo_theme);
+    }
+
+    /// Updates window geometry & HiDPI scale factor used by Servo layout & WebDriver.
+    pub fn update_screen_geometry(
+        &self,
+        geometry: ScreenGeometry,
+        hidpi_scale: Scale<f32, DeviceIndependentPixel, DevicePixel>,
+    ) {
+        self.shared.screen_geometry.set(geometry);
+        self.shared.hidpi_scale.set(hidpi_scale);
+        for wv in self.shared.tabs.borrow().iter() {
+            wv.set_hidpi_scale_factor(hidpi_scale);
+        }
+    }
+
+    /// Spins Servo's event loop and flushes deferred navigations, closures, and extension tab actions.
+    pub fn spin_event_loop(&self) {
+        self.servo.spin_event_loop();
+
+        // Execute deferred navigations (e.g., HTTPS-First upgrades or blocked interstitials).
+        let navs: Vec<_> = self.shared.deferred_navigations.borrow_mut().drain(..).collect();
+        for (wv_id, url) in navs {
+            if let Some(wv) = self.webview_by_id(wv_id) {
+                self.navigate_webview(&wv, url);
+            }
+        }
+
+        // Execute deferred tab closes.
+        let closes: Vec<_> = self.shared.deferred_closes.borrow_mut().drain(..).collect();
+        for wv_id in closes {
+            self.close_tab(wv_id);
+        }
+
+        // Execute extension `chrome.tabs.*` mutations queued from networking threads.
+        let ext_actions: Vec<_> = self
+            .shared
+            .tab_snapshot
+            .pending_tab_actions
+            .lock()
+            .drain(..)
+            .collect();
+        for action in ext_actions {
+            match action {
+                ExtensionTabAction::Create(url, is_priv) => {
+                    self.create_tab(url, is_priv);
+                }
+                ExtensionTabAction::Update(wv_id, url) => {
+                    if let Some(wv) = self.webview_by_id(wv_id) {
+                        self.navigate_webview(&wv, url);
+                    }
+                }
+                ExtensionTabAction::Remove(ids) => {
+                    for id in ids {
+                        self.close_tab(id);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Synchronizes all normal-session cookies from Servo's [`SiteDataManager`] into
+    /// Astralis's AEAD-encrypted [`EncryptedCookieStore`].
+    pub fn sync_cookies_to_encrypted_store(&self) {
+        if self.profile.is_incognito {
+            return;
+        }
+        let sdm = self.servo.site_data_manager();
+        let sites = sdm.site_data(StorageType::Cookies);
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+
+        for site in sites {
+            let domain = site.name();
+            if domain.is_empty() {
+                continue;
+            }
+            for scheme in ["https", "http"] {
+                let Ok(probe_url) = Url::parse(&format!("{scheme}://{domain}/")) else {
+                    continue;
+                };
+                let cookies = sdm.cookies_for_url(probe_url, CookieSource::HTTP);
+                for c in cookies {
+                    let stored = cookie_to_stored(&c, &domain, now);
+                    self.profile.cookies.set_cookie(stored);
+                }
+            }
+        }
+        if let Err(err) = self.profile.cookies.save() {
+            warn!("Failed to persist encrypted cookies: {err}");
+        }
+    }
+
+    /// Restores persisted non-expired cookies from Astralis's [`EncryptedCookieStore`] into
+    /// Servo's public [`SiteDataManager`] at startup.
+    pub fn restore_cookies_from_encrypted_store(&self) {
+        if self.profile.is_incognito {
+            return;
+        }
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let sdm = self.servo.site_data_manager();
+        let mut restored = 0usize;
+
+        for stored in self.profile.cookies.all_cookies() {
+            if stored.is_expired(now) {
+                continue;
+            }
+            let scheme = if stored.secure { "https" } else { "http" };
+            let Ok(url) = Url::parse(&format!("{scheme}://{}{}", stored.domain, stored.path))
+            else {
+                continue;
+            };
+            let servo_cookie = stored_to_cookie(&stored);
+            sdm.set_cookie_for_url(url, servo_cookie, None);
+            restored += 1;
+        }
+        if restored > 0 {
+            info!("Restored {restored} encrypted cookies into Servo");
+        }
+    }
+
+    /// Clears all cookies from both Servo and the encrypted cookie store.
+    pub fn clear_all_cookies(&self) {
+        self.servo.site_data_manager().clear_cookies(None);
+        self.profile.cookies.clear_all();
+        let _ = self.profile.cookies.save();
+    }
+
+    /// Triggers Servo's asynchronous `create_memory_report` and stores a formatted summary.
+    pub fn request_memory_report(&self) {
+        let slot = Arc::clone(&self.shared.last_memory_report);
+        *slot.lock() = Some("Collecting Servo memory report...".to_string());
+        if let Ok(callback) = GenericCallback::new(move |res: Result<MemoryReportResult, _>| {
+            let text = match res {
+                Ok(report) => format_memory_report(&report),
+                Err(err) => format!("Memory report failed: {err:?}"),
+            };
+            *slot.lock() = Some(text);
+        }) {
+            self.servo.create_memory_report(callback);
+        }
+    }
+
+    /// Returns the most recently collected Servo memory report text, if any.
+    pub fn latest_memory_report(&self) -> Option<String> {
+        self.shared.last_memory_report.lock().clone()
+    }
+
+    /// Returns whether any WebView requested repainting since the last check.
+    pub fn take_needs_repaint(&self) -> bool {
+        self.shared.needs_repaint.replace(false)
+    }
+
+    /// Returns whether chrome UI state changed since the last check.
+    pub fn take_needs_ui_update(&self) -> bool {
+        self.shared.needs_ui_update.replace(false)
+    }
+
+    /// Marks the application for graceful exit.
+    pub fn request_exit(&self) {
+        self.shared.exit_requested.set(true);
+    }
+
+    /// Returns `true` if exit has been requested.
+    pub fn is_exit_requested(&self) -> bool {
+        self.shared.exit_requested.get()
+    }
+
+    // --- Embedder Control & WebDriver Prompt Helpers ---
+
+    /// Returns the WebDriver prompt type of the newest active embedder control for `webview_id`.
+    pub fn current_user_prompt_type(&self, webview_id: WebViewId) -> Option<WebDriverUserPrompt> {
+        let map = self.shared.embedder_controls.borrow();
+        match map.get(&webview_id)?.last()? {
+            EmbedderControl::SimpleDialog(SimpleDialog::Alert(..)) => {
+                Some(WebDriverUserPrompt::Alert)
+            }
+            EmbedderControl::SimpleDialog(SimpleDialog::Confirm(..)) => {
+                Some(WebDriverUserPrompt::Confirm)
+            }
+            EmbedderControl::SimpleDialog(SimpleDialog::Prompt(..)) => {
+                Some(WebDriverUserPrompt::Prompt)
+            }
+            EmbedderControl::FilePicker(..) => Some(WebDriverUserPrompt::File),
+            _ => None,
+        }
+    }
+
+    /// Responds to the newest `SimpleDialog` on `webview_id` per WebDriver semantics.
+    pub fn respond_to_active_simple_dialog(
+        &self,
+        webview_id: WebViewId,
+        action: WebDriverUserPromptAction,
+    ) -> Option<String> {
+        let mut map = self.shared.embedder_controls.borrow_mut();
+        let controls = map.get_mut(&webview_id)?;
+        let Some(EmbedderControl::SimpleDialog(dialog)) = controls.last() else {
+            return None;
+        };
+        let message = dialog.message().to_owned();
+        if action == WebDriverUserPromptAction::Ignore {
+            return Some(message);
+        }
+        let Some(EmbedderControl::SimpleDialog(dialog)) = controls.pop() else {
+            return None;
+        };
+        match action {
+            WebDriverUserPromptAction::Accept => dialog.confirm(),
+            WebDriverUserPromptAction::Dismiss => dialog.dismiss(),
+            WebDriverUserPromptAction::Ignore => unreachable!(),
+        }
+        Some(message)
+    }
+
+    /// Returns the message text of the newest active `SimpleDialog` on `webview_id`.
+    pub fn newest_dialog_message(&self, webview_id: WebViewId) -> Option<String> {
+        let map = self.shared.embedder_controls.borrow();
+        match map.get(&webview_id)?.last()? {
+            EmbedderControl::SimpleDialog(dialog) => Some(dialog.message().to_owned()),
+            _ => None,
+        }
+    }
+
+    /// Sets the text input value of the newest active `PromptDialog` on `webview_id`.
+    pub fn set_newest_prompt_text(&self, webview_id: WebViewId, text: &str) {
+        let mut map = self.shared.embedder_controls.borrow_mut();
+        if let Some(controls) = map.get_mut(&webview_id)
+            && let Some(EmbedderControl::SimpleDialog(SimpleDialog::Prompt(prompt))) =
+                controls.last_mut()
+        {
+            prompt.set_current_value(text);
+        }
+    }
+
+    /// Dismisses any pending embedder controls for `webview_id` (e.g., before navigation).
+    pub fn dismiss_controls_for_webview(&self, webview_id: WebViewId) {
+        self.shared.embedder_controls.borrow_mut().remove(&webview_id);
+    }
+
+    /// Registers a WebDriver load-status sender for `webview_id`.
+    pub fn set_webdriver_load_sender(
+        &self,
+        webview_id: WebViewId,
+        sender: GenericSender<WebDriverLoadStatusMessage>,
+    ) {
+        self.shared
+            .webdriver_load_senders
+            .borrow_mut()
+            .insert(webview_id, sender);
+    }
+
+    /// Removes a WebDriver load-status sender for `webview_id`.
+    pub fn remove_webdriver_load_sender(&self, webview_id: WebViewId) {
+        self.shared
+            .webdriver_load_senders
+            .borrow_mut()
+            .remove(&webview_id);
+    }
+
+    /// Records a pending WebDriver input event completion channel.
+    pub fn track_webdriver_input_event(
+        &self,
+        event_id: InputEventId,
+        webview_id: WebViewId,
+        sender: Sender<()>,
+    ) {
+        self.shared
+            .pending_webdriver_events
+            .borrow_mut()
+            .insert(event_id, (webview_id, sender));
+    }
+
+    /// Sets or clears the WebDriver script-evaluation interrupt sender.
+    pub fn set_script_interrupt_sender(&self, sender: Option<GenericSender<WebDriverJSResult>>) {
+        *self.shared.script_interrupt_sender.borrow_mut() = sender;
+    }
+
+    /// Returns the custom stylesheets loaded from CLI `--user-stylesheet`.
+    pub fn custom_stylesheets(&self) -> &[Rc<UserStyleSheet>] {
+        &self.custom_stylesheets
+    }
+
+    /// Performs clean shutdown: syncs cookies, clears private browsing data, and flushes profile.
+    pub fn shutdown(&self) {
+        self.sync_cookies_to_encrypted_store();
+        self.purge_private_browsing_data();
+        self.shared.tabs.borrow_mut().clear();
+        self.profile.shutdown();
+    }
+}
+
+fn build_blocked_url(blocked: &Url, reason: &str) -> Option<Url> {
+    let mut url = Url::parse("astralis://blocked").ok()?;
+    url.query_pairs_mut()
+        .append_pair("url", blocked.as_str())
+        .append_pair("reason", reason);
+    Some(url)
+}
+
+fn probe_url_for_pattern(pattern: &str) -> Option<Url> {
+    if pattern == "<all_urls>" {
+        return Url::parse("https://example.com/").ok();
+    }
+    let candidate = pattern
+        .replace("*://", "https://")
+        .replace("*.", "sub.")
+        .replace('*', "path");
+    Url::parse(&candidate)
+        .ok()
+        .or_else(|| Url::parse("https://example.com/").ok())
+}
+
+fn destination_to_resource_type(destination: &impl std::fmt::Debug, is_main_frame: bool) -> ResourceType {
+    if is_main_frame {
+        return ResourceType::MainFrame;
+    }
+    match format!("{destination:?}").as_str() {
+        "Document" => ResourceType::MainFrame,
+        "IFrame" | "Frame" => ResourceType::SubFrame,
+        "Style" => ResourceType::Stylesheet,
+        "Script" | "Worker" | "SharedWorker" | "ServiceWorker" => ResourceType::Script,
+        "Image" => ResourceType::Image,
+        "Font" => ResourceType::Font,
+        "Object" | "Embed" => ResourceType::Object,
+        "Audio" | "Video" | "Track" => ResourceType::Media,
+        "None" => ResourceType::Xmlhttprequest,
+        _ => ResourceType::Other,
+    }
+}
+
+fn servo_permission_to_kind(feature: PermissionFeature) -> Option<PermissionKind> {
+    match feature {
+        PermissionFeature::Geolocation => Some(PermissionKind::Geolocation),
+        PermissionFeature::Notifications | PermissionFeature::Push => {
+            Some(PermissionKind::Notifications)
+        }
+        PermissionFeature::Camera => Some(PermissionKind::Camera),
+        PermissionFeature::Microphone => Some(PermissionKind::Microphone),
+        PermissionFeature::Bluetooth => Some(PermissionKind::Bluetooth),
+        _ => None,
+    }
+}
+
+fn cookie_to_stored(cookie: &Cookie<'static>, fallback_domain: &str, now_unix: i64) -> StoredCookie {
+    let raw_domain = cookie.domain().unwrap_or(fallback_domain);
+    let domain = raw_domain.trim_start_matches('.').to_ascii_lowercase();
+    let host_only = cookie.domain().is_none();
+    let same_site = match cookie.same_site() {
+        Some(SameSite::Strict) => SameSitePolicy::Strict,
+        Some(SameSite::None) => SameSitePolicy::None,
+        Some(SameSite::Lax) | None => SameSitePolicy::Lax,
+    };
+    let expires_unix = cookie.expires_datetime().map(|dt| dt.unix_timestamp());
+
+    StoredCookie {
+        name: cookie.name().to_string(),
+        value: cookie.value().to_string(),
+        domain,
+        path: cookie.path().unwrap_or("/").to_string(),
+        expires_unix,
+        secure: cookie.secure().unwrap_or(false),
+        http_only: cookie.http_only().unwrap_or(false),
+        same_site,
+        host_only,
+        created_unix: now_unix,
+        last_access_unix: now_unix,
+    }
+}
+
+fn stored_to_cookie(stored: &StoredCookie) -> Cookie<'static> {
+    let mut builder = Cookie::build((stored.name.clone(), stored.value.clone()))
+        .path(stored.path.clone())
+        .secure(stored.secure)
+        .http_only(stored.http_only)
+        .same_site(match stored.same_site {
+            SameSitePolicy::Strict => SameSite::Strict,
+            SameSitePolicy::Lax => SameSite::Lax,
+            SameSitePolicy::None => SameSite::None,
+        });
+    if !stored.host_only {
+        builder = builder.domain(stored.domain.clone());
+    }
+    if let Some(exp) = stored.expires_unix
+        && let Ok(dt) = OffsetDateTime::from_unix_timestamp(exp)
+    {
+        builder = builder.expires(Expiration::DateTime(dt));
+    }
+    builder.build()
+}
+
+fn format_memory_report(report: &MemoryReportResult) -> String {
+    let mut lines = Vec::new();
+    for proc_rep in &report.results {
+        let role = if proc_rep.is_main_process {
+            "Main Process"
+        } else {
+            "Content Process"
+        };
+        let total_bytes: usize = proc_rep.reports.iter().map(|r| r.size).sum();
+        lines.push(format!(
+            "{role} (PID {}): {:.2} MiB across {} entries",
+            proc_rep.pid,
+            total_bytes as f64 / (1024.0 * 1024.0),
+            proc_rep.reports.len(),
+        ));
+        let mut sorted: Vec<_> = proc_rep.reports.iter().collect();
+        sorted.sort_by_key(|r| std::cmp::Reverse(r.size));
+        for entry in sorted.into_iter().take(6) {
+            lines.push(format!(
+                "  - {}: {:.2} MiB",
+                entry.path.join("/"),
+                entry.size as f64 / (1024.0 * 1024.0),
+            ));
+        }
+    }
+    if lines.is_empty() {
+        "No memory reports returned.".to_string()
+    } else {
+        lines.join("\n")
+    }
+}
+
+/// Computes a default [`DeviceIntRect`] for a viewport of `(width, height)`.
+pub fn make_screen_geometry(width: u32, height: u32) -> ScreenGeometry {
+    let size = Size2D::new(width as i32, height as i32);
+    ScreenGeometry {
+        size,
+        available_size: size,
+        window_rect: DeviceIntRect::from_origin_and_size(DeviceIntPoint::zero(), size),
+    }
+}

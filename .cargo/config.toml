@@ -1,0 +1,15 @@
+[target.x86_64-pc-windows-msvc]
+linker = "lld-link.exe"
+
+[target.aarch64-pc-windows-msvc]
+linker = "lld-link.exe"
+
+[env]
+MACOSX_DEPLOYMENT_TARGET = "13.0"
+RUSTC_BOOTSTRAP = "crown,script,script_webcrypto,script_webgpu,script_bindings,style_tests,mozjs,mozjs_sys"
+SERVO_STYLE_THREAD_STACK_SIZE_KB = "8192"
+AARCH64_UNKNOWN_LINUX_GNU_JEMALLOC_SYS_WITH_LG_PAGE = "16"
+CC_x86_64_pc_windows_msvc = "clang-cl.exe"
+CXX_x86_64_pc_windows_msvc = "clang-cl.exe"
+CC_aarch64_pc_windows_msvc = "clang-cl.exe"
+CXX_aarch64_pc_windows_msvc = "clang-cl.exe"

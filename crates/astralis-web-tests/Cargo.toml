@@ -1,0 +1,50 @@
+[package]
+name = "astralis-web-tests"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Headless Servo Web-Spec Conformance and Astralis Integration Test Suite"
+
+[dependencies]
+servo = { workspace = true, default-features = false, features = [
+    "aws-lc-rs",
+    "background_hang_monitor",
+    "bluetooth",
+    "bundled",
+    "default_web_features",
+    "devtools",
+    "geolocation",
+    "js_jit",
+    "multiprocess",
+] }
+url = { workspace = true }
+http = { workspace = true }
+cookie = { workspace = true }
+headers = { workspace = true }
+tokio = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+http-body-util = { workspace = true }
+bytes = { workspace = true }
+tungstenite = { workspace = true }
+async-tungstenite = { workspace = true }
+futures-util = { workspace = true }
+rustls = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+base64 = { workspace = true }
+dpi = { workspace = true }
+euclid = { workspace = true }
+
+[dev-dependencies]
+astralis-storage = { workspace = true }
+astralis-vault = { workspace = true }
+astralis-security = { workspace = true }
+astralis-theme = { workspace = true }
+astralis-extensions = { workspace = true }
+tempfile = { workspace = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+servo = { workspace = true, features = ["no-wgl"] }

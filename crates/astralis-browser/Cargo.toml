@@ -1,0 +1,94 @@
+[package]
+name = "astralis-browser"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Astralis — lightweight, secure, themeable Servo-powered web browser"
+
+[lib]
+name = "astralis_browser"
+path = "src/lib.rs"
+
+[[bin]]
+name = "astralis"
+path = "src/main.rs"
+
+[features]
+default = [
+    "default_web_features",
+    "bundled",
+    "devtools",
+    "js_jit",
+    "multiprocess",
+    "jemalloc",
+]
+default_web_features = ["servo/default_web_features"]
+bundled = ["servo/bundled"]
+devtools = ["servo/devtools"]
+js_jit = ["servo/js_jit"]
+multiprocess = ["servo/multiprocess"]
+jemalloc = ["servo-allocator/use-jemalloc"]
+media-gstreamer = ["servo/media-gstreamer"]
+
+[dependencies]
+# Internal Astralis workspace crates
+astralis-extensions = { workspace = true }
+astralis-security = { workspace = true }
+astralis-storage = { workspace = true }
+astralis-theme = { workspace = true }
+astralis-updater = { workspace = true }
+astralis-vault = { workspace = true }
+
+# Servo engine
+servo = { workspace = true, default-features = false, features = [
+    "aws-lc-rs",
+    "background_hang_monitor",
+    "bluetooth",
+    "geolocation",
+] }
+servo-allocator = { workspace = true }
+servo-base = { path = "../../servo/components/shared/base" }
+webdriver_server = { workspace = true }
+
+# Desktop UI & graphics
+dpi = { workspace = true }
+egui = { workspace = true }
+egui-winit = { workspace = true }
+egui_glow = { workspace = true }
+euclid = { workspace = true }
+glow = { workspace = true }
+keyboard-types = { workspace = true }
+raw-window-handle = { workspace = true }
+winit = { workspace = true }
+
+# Networking, CLI, persistence & utilities
+anyhow = { workspace = true }
+base64 = { workspace = true }
+clap = { workspace = true }
+cookie = { workspace = true }
+crossbeam-channel = { workspace = true }
+dirs = { workspace = true }
+env_logger = { workspace = true }
+headers = { workspace = true }
+hex = { workspace = true }
+http = { workspace = true }
+image = { workspace = true }
+log = { workspace = true }
+mime_guess = { workspace = true }
+parking_lot = { workspace = true }
+rustls = { workspace = true }
+semver = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+time = { workspace = true }
+tokio = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
+zeroize = { workspace = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+servo = { workspace = true, features = ["no-wgl"] }

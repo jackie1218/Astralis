@@ -1,0 +1,1 @@
+Astralis MV3 web-accessible resource payload.

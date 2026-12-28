@@ -1,0 +1,1476 @@
+//! Custom Servo [`ProtocolHandler`] implementations and JS bridges for Astralis.
+//!
+//! Registers:
+//! - `astralis://` (`newtab`, `about`, `settings`, `passwords`, `extensions`, `themes`,
+//!   `security`, `incognito`, `blocked`) dynamically themed via [`ThemeManager::to_css_variables`].
+//! - `chrome-extension://`, `moz-extension://`, and `astralis-extension://` serving package files
+//!   from [`ExtensionRegistry::resolve_extension_resource`] with MIME types, CSP headers, and
+//!   `web_accessible_resources` origin checks.
+//! - `astralis-rpc://` fetchable JSON RPC bridge backing extension `chrome.*` APIs and WebAuthn
+//!   passkey operations (`navigator.credentials.create` / `get`) with origin & permission validation.
+
+use std::collections::HashSet;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use astralis_security::{PermissionDecision, PermissionKind, is_secure_context_url};
+use astralis_vault::{
+    AssertPasskeyRequest, CreatePasskeyRequest, PasskeyAlgorithm, validate_origin_for_rp_id,
+};
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
+use http::header::{self, HeaderName, HeaderValue};
+use http::StatusCode;
+use parking_lot::RwLock;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use servo::protocol_handler::{
+    DoneChannel, FetchContext, HttpStatus, ProtocolHandler, ProtocolRegistry, Request,
+    ResourceFetchTiming, Response, ResponseBody,
+};
+use servo::{UserScript, WebViewId};
+use url::Url;
+
+use crate::profile::BrowserProfile;
+
+/// Custom HTTP request header carrying base64url-encoded JSON RPC payloads.
+pub const RPC_PAYLOAD_HEADER: &str = "x-astralis-rpc-payload";
+
+/// Shared runtime context consulted by custom protocol handlers on Servo's networking threads.
+#[derive(Default)]
+pub struct RpcContext {
+    private_webviews: RwLock<HashSet<WebViewId>>,
+}
+
+impl RpcContext {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register_private_webview(&self, id: WebViewId) {
+        self.private_webviews.write().insert(id);
+    }
+
+    pub fn unregister_private_webview(&self, id: WebViewId) {
+        self.private_webviews.write().remove(&id);
+    }
+
+    pub fn is_webview_private(&self, id: Option<WebViewId>) -> bool {
+        id.is_some_and(|wv| self.private_webviews.read().contains(&wv))
+    }
+}
+
+/// Builds a Servo [`ProtocolRegistry`] containing all custom Astralis schemes.
+pub fn build_protocol_registry(
+    profile: Arc<BrowserProfile>,
+    rpc_ctx: Arc<RpcContext>,
+) -> ProtocolRegistry {
+    let mut registry = ProtocolRegistry::default();
+
+    let _ = registry.register(
+        "astralis",
+        AstralisProtocolHandler {
+            profile: Arc::clone(&profile),
+            rpc_ctx: Arc::clone(&rpc_ctx),
+        },
+    );
+
+    for scheme in ["chrome-extension", "moz-extension", "astralis-extension"] {
+        let _ = registry.register(
+            scheme,
+            ExtensionProtocolHandler {
+                scheme: scheme.to_string(),
+                profile: Arc::clone(&profile),
+                rpc_ctx: Arc::clone(&rpc_ctx),
+            },
+        );
+    }
+
+    let _ = registry.register(
+        "astralis-rpc",
+        AstralisRpcProtocolHandler { profile, rpc_ctx },
+    );
+
+    registry
+}
+
+/// Protocol handler for `astralis://` built-in browser pages.
+struct AstralisProtocolHandler {
+    profile: Arc<BrowserProfile>,
+    rpc_ctx: Arc<RpcContext>,
+}
+
+impl ProtocolHandler for AstralisProtocolHandler {
+    fn is_fetchable(&self) -> bool {
+        true
+    }
+
+    fn is_secure(&self) -> bool {
+        true
+    }
+
+    fn load<'a>(
+        &'a self,
+        request: &'a mut Request,
+        _done_chan: &mut DoneChannel,
+        _context: &FetchContext,
+    ) -> Pin<Box<dyn Future<Output = Response> + Send + 'a>> {
+        let url = request.current_url();
+        let page = extract_internal_page_name(url.as_url());
+        let is_incognito = self.profile.is_incognito
+            || self.rpc_ctx.is_webview_private(request.target_webview_id)
+            || page.eq_ignore_ascii_case("incognito");
+
+        let html = render_internal_page(&self.profile, &page, url.as_url().query(), is_incognito);
+        let mut response = Response::new(url, ResourceFetchTiming::new(request.timing_type()));
+        response.status = HttpStatus::from(StatusCode::OK);
+        response.headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/html; charset=utf-8"),
+        );
+        response.headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(
+                "default-src 'self' astralis: astralis-rpc:; style-src 'unsafe-inline'; script-src 'unsafe-inline'",
+            ),
+        );
+        *response.body.lock() = ResponseBody::Done(html.into_bytes());
+        Box::pin(std::future::ready(response))
+    }
+}
+
+/// Protocol handler for `chrome-extension://`, `moz-extension://`, and `astralis-extension://`.
+struct ExtensionProtocolHandler {
+    scheme: String,
+    profile: Arc<BrowserProfile>,
+    rpc_ctx: Arc<RpcContext>,
+}
+
+impl ProtocolHandler for ExtensionProtocolHandler {
+    fn is_fetchable(&self) -> bool {
+        true
+    }
+
+    fn is_secure(&self) -> bool {
+        true
+    }
+
+    fn load<'a>(
+        &'a self,
+        request: &'a mut Request,
+        _done_chan: &mut DoneChannel,
+        _context: &FetchContext,
+    ) -> Pin<Box<dyn Future<Output = Response> + Send + 'a>> {
+        let servo_url = request.current_url();
+        let parsed = servo_url.as_url().clone();
+        let timing = ResourceFetchTiming::new(request.timing_type());
+
+        let Some(ext_id) = parsed.host_str().map(str::to_string) else {
+            return Box::pin(std::future::ready(text_error_response(
+                servo_url,
+                timing,
+                StatusCode::BAD_REQUEST,
+                "Missing extension ID in extension URL",
+            )));
+        };
+
+        let path = parsed.path().trim_start_matches('/');
+
+        // Support direct shim fallback POST/GET to `<scheme>://<ext_id>/__astralis_api__`.
+        if path == "__astralis_api__" {
+            let is_incognito = self.profile.is_incognito
+                || self.rpc_ctx.is_webview_private(request.target_webview_id);
+            let resp = handle_extension_rpc_request(
+                &self.profile,
+                request,
+                Some(&ext_id),
+                is_incognito,
+            );
+            return Box::pin(std::future::ready(resp));
+        }
+
+        // Determine requester origin for `web_accessible_resources` validation.
+        let requester_origin = extract_requester_origin(request);
+
+        // `astralis-extensions` accepts `chrome-extension` and `astralis-extension`;
+        // map `moz-extension` through `chrome-extension` so Firefox-style URLs work seamlessly.
+        let resolver_scheme = if self.scheme.eq_ignore_ascii_case("moz-extension") {
+            "chrome-extension"
+        } else {
+            self.scheme.as_str()
+        };
+
+        match self.profile.extensions.resolve_extension_resource(
+            resolver_scheme,
+            &ext_id,
+            path,
+            requester_origin.as_ref(),
+        ) {
+            Ok(resource) => {
+                let mut response = Response::new(servo_url, timing);
+                response.status = HttpStatus::from(StatusCode::OK);
+                if let Ok(ct) = HeaderValue::from_str(&resource.mime_type) {
+                    response.headers.insert(header::CONTENT_TYPE, ct);
+                }
+                if let Ok(csp) = HeaderValue::from_str(&resource.csp) {
+                    response.headers.insert(header::CONTENT_SECURITY_POLICY, csp);
+                }
+                response.headers.insert(
+                    header::ACCESS_CONTROL_ALLOW_ORIGIN,
+                    HeaderValue::from_static("*"),
+                );
+                *response.body.lock() = ResponseBody::Done(resource.bytes);
+                Box::pin(std::future::ready(response))
+            }
+            Err(err) => {
+                let status = match err {
+                    astralis_extensions::ExtensionError::NotFound(_)
+                    | astralis_extensions::ExtensionError::ResourceNotFound(_) => {
+                        StatusCode::NOT_FOUND
+                    }
+                    astralis_extensions::ExtensionError::AccessDenied(_)
+                    | astralis_extensions::ExtensionError::IncognitoNotAllowed(_) => {
+                        StatusCode::FORBIDDEN
+                    }
+                    _ => StatusCode::BAD_REQUEST,
+                };
+                Box::pin(std::future::ready(text_error_response(
+                    servo_url,
+                    timing,
+                    status,
+                    &err.to_string(),
+                )))
+            }
+        }
+    }
+}
+
+/// Protocol handler for `astralis-rpc://` handling internal extension APIs and WebAuthn passkeys.
+struct AstralisRpcProtocolHandler {
+    profile: Arc<BrowserProfile>,
+    rpc_ctx: Arc<RpcContext>,
+}
+
+impl ProtocolHandler for AstralisRpcProtocolHandler {
+    fn is_fetchable(&self) -> bool {
+        true
+    }
+
+    fn is_secure(&self) -> bool {
+        true
+    }
+
+    fn load<'a>(
+        &'a self,
+        request: &'a mut Request,
+        _done_chan: &mut DoneChannel,
+        _context: &FetchContext,
+    ) -> Pin<Box<dyn Future<Output = Response> + Send + 'a>> {
+        let servo_url = request.current_url();
+        let parsed = servo_url.as_url().clone();
+        let timing = ResourceFetchTiming::new(request.timing_type());
+
+        // Handle CORS preflight transparently so custom header RPC calls succeed from pages/extensions.
+        if request.method == http::Method::OPTIONS {
+            let mut response = Response::new(servo_url, timing);
+            response.status = HttpStatus::from(StatusCode::NO_CONTENT);
+            insert_cors_headers(&mut response);
+            *response.body.lock() = ResponseBody::Done(Vec::new());
+            return Box::pin(std::future::ready(response));
+        }
+
+        let is_incognito = self.profile.is_incognito
+            || self.rpc_ctx.is_webview_private(request.target_webview_id);
+
+        let route = format!(
+            "{}{}",
+            parsed.host_str().unwrap_or_default(),
+            parsed.path().trim_end_matches('/')
+        );
+
+        let response = match route.as_str() {
+            "health" => json_response(
+                servo_url,
+                timing,
+                StatusCode::OK,
+                &json!({
+                    "ok": true,
+                    "browser": "Astralis",
+                    "version": crate::VERSION,
+                    "incognito": is_incognito,
+                }),
+            ),
+            "extension/api" => {
+                handle_extension_rpc_request(&self.profile, request, None, is_incognito)
+            }
+            "webauthn/create" => {
+                handle_webauthn_create(&self.profile, request, is_incognito)
+            }
+            "webauthn/get" => {
+                handle_webauthn_get(&self.profile, request, is_incognito)
+            }
+            _ => json_response(
+                servo_url,
+                timing,
+                StatusCode::NOT_FOUND,
+                &json!({ "ok": false, "error": format!("unknown RPC endpoint '{route}'") }),
+            ),
+        };
+
+        Box::pin(std::future::ready(response))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExtensionRpcPayload {
+    extension_id: String,
+    method: String,
+    #[serde(default)]
+    params: Value,
+}
+
+fn handle_extension_rpc_request(
+    profile: &BrowserProfile,
+    request: &Request,
+    forced_ext_id: Option<&str>,
+    is_incognito: bool,
+) -> Response {
+    let servo_url = request.current_url();
+    let timing = ResourceFetchTiming::new(request.timing_type());
+
+    let Some(payload_val) = extract_rpc_json_payload(request) else {
+        return json_response(
+            servo_url,
+            timing,
+            StatusCode::BAD_REQUEST,
+            &json!({ "ok": false, "error": "missing or invalid RPC payload" }),
+        );
+    };
+
+    let parsed: ExtensionRpcPayload = match serde_json::from_value(payload_val) {
+        Ok(p) => p,
+        Err(err) => {
+            return json_response(
+                servo_url,
+                timing,
+                StatusCode::BAD_REQUEST,
+                &json!({ "ok": false, "error": format!("invalid extension RPC payload: {err}") }),
+            );
+        }
+    };
+
+    let ext_id = forced_ext_id.unwrap_or(&parsed.extension_id);
+    if let Some(forced) = forced_ext_id
+        && !parsed.extension_id.is_empty()
+        && parsed.extension_id != forced
+    {
+        return json_response(
+            servo_url,
+            timing,
+            StatusCode::FORBIDDEN,
+            &json!({ "ok": false, "error": "extension ID mismatch with request origin" }),
+        );
+    }
+
+    // If the request carries an explicit extension origin header, verify it matches `ext_id`.
+    if let Some(origin) = extract_requester_origin(request)
+        && matches!(
+            origin.scheme(),
+            "chrome-extension" | "moz-extension" | "astralis-extension"
+        )
+        && origin.host_str() != Some(ext_id)
+    {
+        return json_response(
+            servo_url,
+            timing,
+            StatusCode::FORBIDDEN,
+            &json!({ "ok": false, "error": "origin mismatch for extension API call" }),
+        );
+    }
+
+    match profile
+        .extensions
+        .handle_api_call(ext_id, &parsed.method, parsed.params, is_incognito)
+    {
+        Ok(result) => json_response(
+            servo_url,
+            timing,
+            StatusCode::OK,
+            &json!({ "ok": true, "result": result }),
+        ),
+        Err(err) => json_response(
+            servo_url,
+            timing,
+            StatusCode::FORBIDDEN,
+            &json!({ "ok": false, "error": err.to_string() }),
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WebAuthnCreatePayload {
+    rp_id: String,
+    #[serde(default)]
+    rp_name: String,
+    origin: String,
+    user_id_b64url: String,
+    user_name: String,
+    #[serde(default)]
+    user_display_name: String,
+    challenge_b64url: String,
+    #[serde(default)]
+    pub_key_cred_params: Vec<i64>,
+    #[serde(default = "default_true")]
+    discoverable: bool,
+    #[serde(default)]
+    cross_origin: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WebAuthnGetPayload {
+    rp_id: String,
+    origin: String,
+    challenge_b64url: String,
+    #[serde(default)]
+    allow_credentials: Vec<String>,
+    #[serde(default)]
+    cross_origin: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn handle_webauthn_create(
+    profile: &BrowserProfile,
+    request: &Request,
+    is_incognito: bool,
+) -> Response {
+    let servo_url = request.current_url();
+    let timing = ResourceFetchTiming::new(request.timing_type());
+
+    let Some(payload_val) = extract_rpc_json_payload(request) else {
+        return json_response(
+            servo_url,
+            timing,
+            StatusCode::BAD_REQUEST,
+            &json!({ "ok": false, "error": "missing WebAuthn create payload" }),
+        );
+    };
+    let input: WebAuthnCreatePayload = match serde_json::from_value(payload_val) {
+        Ok(v) => v,
+        Err(err) => {
+            return json_response(
+                servo_url,
+                timing,
+                StatusCode::BAD_REQUEST,
+                &json!({ "ok": false, "error": format!("invalid WebAuthn create payload: {err}") }),
+            );
+        }
+    };
+
+    // Enforce origin authenticity against request headers if present + Secure Context + RP ID match.
+    let origin_url = match validate_webauthn_origin(profile, request, &input.origin, &input.rp_id, is_incognito) {
+        Ok(u) => u,
+        Err(err_msg) => {
+            return json_response(
+                servo_url,
+                timing,
+                StatusCode::FORBIDDEN,
+                &json!({ "ok": false, "error": err_msg }),
+            );
+        }
+    };
+
+    let challenge = match decode_b64url_flexible(&input.challenge_b64url) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            return json_response(
+                servo_url,
+                timing,
+                StatusCode::BAD_REQUEST,
+                &json!({ "ok": false, "error": format!("invalid challenge encoding: {err}") }),
+            );
+        }
+    };
+    let user_id = match decode_b64url_flexible(&input.user_id_b64url) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            return json_response(
+                servo_url,
+                timing,
+                StatusCode::BAD_REQUEST,
+                &json!({ "ok": false, "error": format!("invalid user.id encoding: {err}") }),
+            );
+        }
+    };
+
+    // Pick first supported COSE algorithm requested by RP, defaulting to ES256 (-7).
+    let algorithm = input
+        .pub_key_cred_params
+        .iter()
+        .find_map(|&alg| PasskeyAlgorithm::from_cose_alg_id(alg))
+        .unwrap_or(PasskeyAlgorithm::Es256);
+
+    let req = CreatePasskeyRequest {
+        rp_id: input.rp_id,
+        rp_name: if input.rp_name.is_empty() {
+            origin_url.host_str().unwrap_or("localhost").to_string()
+        } else {
+            input.rp_name
+        },
+        origin: input.origin,
+        user_id,
+        user_name: input.user_name.clone(),
+        user_display_name: if input.user_display_name.is_empty() {
+            input.user_name
+        } else {
+            input.user_display_name
+        },
+        challenge,
+        algorithm,
+        discoverable: input.discoverable,
+        backup_eligible: !is_incognito,
+        cross_origin: input.cross_origin,
+    };
+
+    let created = {
+        let mut vault = profile.vault.write();
+        vault.create_passkey(req)
+    };
+
+    match created {
+        Ok((_entry, resp)) => {
+            if !is_incognito {
+                let _ = profile.save_vault();
+            }
+            json_response(
+                servo_url,
+                timing,
+                StatusCode::OK,
+                &json!({ "ok": true, "credential": resp }),
+            )
+        }
+        Err(err) => json_response(
+            servo_url,
+            timing,
+            StatusCode::BAD_REQUEST,
+            &json!({ "ok": false, "error": err.to_string() }),
+        ),
+    }
+}
+
+fn handle_webauthn_get(
+    profile: &BrowserProfile,
+    request: &Request,
+    is_incognito: bool,
+) -> Response {
+    let servo_url = request.current_url();
+    let timing = ResourceFetchTiming::new(request.timing_type());
+
+    let Some(payload_val) = extract_rpc_json_payload(request) else {
+        return json_response(
+            servo_url,
+            timing,
+            StatusCode::BAD_REQUEST,
+            &json!({ "ok": false, "error": "missing WebAuthn get payload" }),
+        );
+    };
+    let input: WebAuthnGetPayload = match serde_json::from_value(payload_val) {
+        Ok(v) => v,
+        Err(err) => {
+            return json_response(
+                servo_url,
+                timing,
+                StatusCode::BAD_REQUEST,
+                &json!({ "ok": false, "error": format!("invalid WebAuthn get payload: {err}") }),
+            );
+        }
+    };
+
+    if let Err(err_msg) =
+        validate_webauthn_origin(profile, request, &input.origin, &input.rp_id, is_incognito)
+    {
+        return json_response(
+            servo_url,
+            timing,
+            StatusCode::FORBIDDEN,
+            &json!({ "ok": false, "error": err_msg }),
+        );
+    }
+
+    let challenge = match decode_b64url_flexible(&input.challenge_b64url) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            return json_response(
+                servo_url,
+                timing,
+                StatusCode::BAD_REQUEST,
+                &json!({ "ok": false, "error": format!("invalid challenge encoding: {err}") }),
+            );
+        }
+    };
+
+    // Select matching credential ID from allowCredentials or discoverable passkeys for rp_id.
+    let selected_cred_id = {
+        let vault = profile.vault.read();
+        let candidates = vault.find_passkeys_for_rp(&input.rp_id);
+        if input.allow_credentials.is_empty() {
+            candidates
+                .into_iter()
+                .find(|p| p.discoverable)
+                .map(|p| p.credential_id_b64.clone())
+        } else {
+            candidates
+                .into_iter()
+                .find(|p| {
+                    input.allow_credentials.iter().any(|allowed| {
+                        allowed == &p.credential_id_b64
+                            || normalize_b64_to_b64url(allowed)
+                                == normalize_b64_to_b64url(&p.credential_id_b64)
+                    })
+                })
+                .map(|p| p.credential_id_b64.clone())
+        }
+    };
+
+    let Some(cred_id) = selected_cred_id else {
+        return json_response(
+            servo_url,
+            timing,
+            StatusCode::NOT_FOUND,
+            &json!({ "ok": false, "error": format!("no matching passkey found for rpId '{}'", input.rp_id) }),
+        );
+    };
+
+    let req = AssertPasskeyRequest {
+        rp_id: input.rp_id,
+        origin: input.origin,
+        challenge,
+        cross_origin: input.cross_origin,
+    };
+
+    let assertion = {
+        let mut vault = profile.vault.write();
+        vault.assert_passkey(&cred_id, req)
+    };
+
+    match assertion {
+        Ok(resp) => {
+            if !is_incognito {
+                let _ = profile.save_vault();
+            }
+            json_response(
+                servo_url,
+                timing,
+                StatusCode::OK,
+                &json!({ "ok": true, "assertion": resp }),
+            )
+        }
+        Err(err) => json_response(
+            servo_url,
+            timing,
+            StatusCode::BAD_REQUEST,
+            &json!({ "ok": false, "error": err.to_string() }),
+        ),
+    }
+}
+
+fn validate_webauthn_origin(
+    profile: &BrowserProfile,
+    request: &Request,
+    claimed_origin: &str,
+    rp_id: &str,
+    is_incognito: bool,
+) -> std::result::Result<Url, String> {
+    let origin_url = Url::parse(claimed_origin)
+        .map_err(|e| format!("invalid origin '{claimed_origin}': {e}"))?;
+
+    // If the browser provided an Origin/Referer header on the fetch request, ensure it matches.
+    if let Some(header_origin) = extract_requester_origin(request)
+        && header_origin.origin() != origin_url.origin()
+    {
+        return Err(format!(
+            "origin mismatch: header '{}' does not match claimed '{}'",
+            header_origin.origin().ascii_serialization(),
+            origin_url.origin().ascii_serialization()
+        ));
+    }
+
+    if !is_secure_context_url(&origin_url) {
+        return Err("WebAuthn requires a Secure Context (HTTPS or localhost)".to_string());
+    }
+
+    validate_origin_for_rp_id(claimed_origin, rp_id).map_err(|e| e.to_string())?;
+
+    if profile
+        .permissions
+        .check_url_permission(&origin_url, PermissionKind::Passkeys, is_incognito)
+        == PermissionDecision::Deny
+    {
+        return Err("Passkey access is denied for this origin".to_string());
+    }
+
+    Ok(origin_url)
+}
+
+fn extract_requester_origin(request: &Request) -> Option<Url> {
+    if let Some(val) = request.headers.get(header::ORIGIN)
+        && let Ok(s) = val.to_str()
+        && let Ok(url) = Url::parse(s)
+    {
+        return Some(url);
+    }
+    if let Some(val) = request.headers.get(header::REFERER)
+        && let Ok(s) = val.to_str()
+        && let Ok(url) = Url::parse(s)
+    {
+        return Some(url);
+    }
+    None
+}
+
+fn extract_rpc_json_payload(request: &Request) -> Option<Value> {
+    // 1. Check `X-Astralis-Rpc-Payload` header (base64url JSON or raw JSON).
+    if let Some(hdr) = request
+        .headers
+        .get(HeaderName::from_static(RPC_PAYLOAD_HEADER))
+        && let Ok(raw) = hdr.to_str()
+    {
+        if let Ok(decoded) = decode_b64url_flexible(raw)
+            && let Ok(val) = serde_json::from_slice::<Value>(&decoded)
+        {
+            return Some(val);
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(raw) {
+            return Some(val);
+        }
+    }
+
+    // 2. Check `?payload=<base64url-json>` query parameter.
+    let url = request.current_url();
+    for (k, v) in url.as_url().query_pairs() {
+        if k == "payload" {
+            if let Ok(decoded) = decode_b64url_flexible(&v)
+                && let Ok(val) = serde_json::from_slice::<Value>(&decoded)
+            {
+                return Some(val);
+            }
+            if let Ok(val) = serde_json::from_str::<Value>(&v) {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
+fn decode_b64url_flexible(input: &str) -> std::result::Result<Vec<u8>, base64::DecodeError> {
+    let trimmed = input.trim();
+    URL_SAFE_NO_PAD
+        .decode(trimmed)
+        .or_else(|_| URL_SAFE.decode(trimmed))
+        .or_else(|_| STANDARD.decode(trimmed))
+}
+
+fn normalize_b64_to_b64url(input: &str) -> String {
+    decode_b64url_flexible(input)
+        .map(|bytes| URL_SAFE_NO_PAD.encode(bytes))
+        .unwrap_or_else(|_| input.to_string())
+}
+
+fn insert_cors_headers(response: &mut Response) {
+    response.headers.insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static("*"),
+    );
+    response.headers.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET, POST, OPTIONS"),
+    );
+    response.headers.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static("Content-Type, X-Astralis-Rpc-Payload"),
+    );
+}
+
+fn json_response(
+    url: servo::ServoUrl,
+    timing: ResourceFetchTiming,
+    status: StatusCode,
+    payload: &Value,
+) -> Response {
+    let mut response = Response::new(url, timing);
+    response.status = HttpStatus::from(status);
+    response.headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    insert_cors_headers(&mut response);
+    let body = serde_json::to_vec(payload).unwrap_or_else(|_| b"{}".to_vec());
+    *response.body.lock() = ResponseBody::Done(body);
+    response
+}
+
+fn text_error_response(
+    url: servo::ServoUrl,
+    timing: ResourceFetchTiming,
+    status: StatusCode,
+    message: &str,
+) -> Response {
+    let mut response = Response::new(url, timing);
+    response.status = HttpStatus::from(status);
+    response.headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    *response.body.lock() = ResponseBody::Done(message.as_bytes().to_vec());
+    response
+}
+
+/// Extracts the canonical internal page slug from `astralis://newtab` or `astralis:newtab`.
+pub fn extract_internal_page_name(url: &Url) -> String {
+    if let Some(host) = url.host_str()
+        && !host.is_empty()
+    {
+        return host.to_ascii_lowercase();
+    }
+    let path = url.path().trim_matches('/');
+    if path.is_empty() {
+        "newtab".to_string()
+    } else {
+        path.to_ascii_lowercase()
+    }
+}
+
+/// Generates HTML for `astralis://` internal pages, styled dynamically with active theme CSS variables.
+pub fn render_internal_page(
+    profile: &BrowserProfile,
+    page: &str,
+    query: Option<&str>,
+    is_incognito: bool,
+) -> String {
+    let css_vars = profile.themes.read().to_css_variables(is_incognito);
+    let active_theme_name = profile.themes.read().active_theme().name.clone();
+    let version = crate::VERSION;
+
+    let (title, body_html) = match page {
+        "about" => {
+            let cache_stats = profile.cache.stats();
+            let vault_pw_count = profile.vault.read().passwords().len();
+            let vault_pk_count = profile.vault.read().passkeys().len();
+            let ext_count = profile.extensions.list_extensions().len();
+            (
+                "About Astralis".to_string(),
+                format!(
+                    r#"<section class="hero">
+  <span class="pill">Servo Engine · Rust</span>
+  <h1>Astralis Browser <span class="muted">v{version}</span></h1>
+  <p>A lightweight, secure, themeable web browser powered by Servo with end-to-end encrypted storage, built-in FIDO2 passkeys, and Manifest v2/v3 extensions.</p>
+</section>
+<section class="grid">
+  <div class="card"><h3>Profile &amp; Keyring</h3><p>Profile: <code>{}</code><br>Keyring: <code>{}</code><br>Mode: <strong>{}</strong></p></div>
+  <div class="card"><h3>Active Theme</h3><p><strong>{}</strong><br>Custom directory: <code>{}</code></p></div>
+  <div class="card"><h3>Encrypted Vault</h3><p>{} passwords · {} passkeys<br>Format: <code>.avault</code> v1 (Argon2id + XChaCha20-Poly1305)</p></div>
+  <div class="card"><h3>Security &amp; Extensions</h3><p>HTTPS Policy: <code>{:?}</code><br>Trackers blocked: <strong>{}</strong><br>Installed extensions: <strong>{}</strong><br>Encrypted cache: {} entries ({} B)</p></div>
+</section>"#,
+                    escape_html(&profile.profile_name),
+                    escape_html(&profile.keyring_backend),
+                    if is_incognito { "Incognito (Ephemeral)" } else { "Persistent Encrypted" },
+                    escape_html(&active_theme_name),
+                    escape_html(&profile.config_dir.join("themes").display().to_string()),
+                    vault_pw_count,
+                    vault_pk_count,
+                    profile.https_policy.mode(),
+                    profile.content_blocker.blocked_count(),
+                    ext_count,
+                    cache_stats.entry_count,
+                    cache_stats.total_encrypted_bytes,
+                ),
+            )
+        }
+        "incognito" => (
+            "Private Browsing — Astralis".to_string(),
+            r#"<section class="hero incognito-hero">
+  <span class="pill">Private Session Active</span>
+  <h1>You're browsing privately</h1>
+  <p>Astralis isolates this tab in an ephemeral Servo browsing context. Cookies, localStorage, history, cache, and temporary data are encrypted in memory and automatically purged when all private tabs close.</p>
+</section>
+<section class="grid">
+  <div class="card"><h3>Not Saved</h3><p>Browsing history, cookies, site storage, form inputs, and cached files never touch disk.</p></div>
+  <div class="card"><h3>Isolated Extensions</h3><p>Extensions are disabled in private tabs by default unless explicitly opted in.</p></div>
+  <div class="card"><h3>HTTPS-First Active</h3><p>Connections automatically upgrade to HTTPS and known trackers are blocked.</p></div>
+</section>"#.to_string(),
+        ),
+        "settings" => {
+            let cache_stats = profile.cache.stats();
+            (
+                "Settings — Astralis".to_string(),
+                format!(
+                    r#"<section class="hero">
+  <h1>Astralis Settings</h1>
+  <p>Use the right-hand browser sidebar (<kbd>Ctrl+Shift+P</kbd> Passwords, <kbd>Ctrl+Shift+E</kbd> Extensions, <kbd>Ctrl+,</kbd> Settings) for live interactive controls.</p>
+</section>
+<section class="grid">
+  <div class="card"><h3>Appearance</h3><p>Active theme: <strong>{}</strong><br><a href="astralis://themes">Browse installed themes →</a></p></div>
+  <div class="card"><h3>Passwords &amp; Passkeys</h3><p>{} logins · {} passkeys stored.<br><a href="astralis://passwords">View vault summary →</a></p></div>
+  <div class="card"><h3>Extensions (MV2 / MV3)</h3><p>{} installed extensions.<br><a href="astralis://extensions">Inspect extensions →</a></p></div>
+  <div class="card"><h3>Security &amp; Storage</h3><p>HTTPS mode: <code>{:?}</code><br>Encrypted cache: {} entries ({} bytes)<br><a href="astralis://security">Security dashboard →</a></p></div>
+</section>"#,
+                    escape_html(&active_theme_name),
+                    profile.vault.read().passwords().len(),
+                    profile.vault.read().passkeys().len(),
+                    profile.extensions.list_extensions().len(),
+                    profile.https_policy.mode(),
+                    cache_stats.entry_count,
+                    cache_stats.total_encrypted_bytes,
+                ),
+            )
+        }
+        "passwords" => {
+            let vault = profile.vault.read();
+            let mut pw_rows = String::new();
+            for p in vault.passwords() {
+                pw_rows.push_str(&format!(
+                    "<tr><td>{}</td><td><code>{}</code></td><td>{}</td></tr>",
+                    escape_html(&p.title),
+                    escape_html(&p.origin),
+                    escape_html(&p.username),
+                ));
+            }
+            if pw_rows.is_empty() {
+                pw_rows.push_str(
+                    r#"<tr><td colspan="3" class="muted">No saved passwords yet. Open the Passwords drawer (Ctrl+Shift+P) or run <code>astralis --import-passwords &lt;file&gt;</code>.</td></tr>"#,
+                );
+            }
+            let mut pk_rows = String::new();
+            for pk in vault.passkeys() {
+                pk_rows.push_str(&format!(
+                    "<tr><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                    escape_html(&pk.rp_id),
+                    escape_html(&pk.user_name),
+                    pk.algorithm,
+                    pk.sign_count,
+                ));
+            }
+            if pk_rows.is_empty() {
+                pk_rows.push_str(
+                    r#"<tr><td colspan="4" class="muted">No saved passkeys yet. Websites using WebAuthn automatically connect to Astralis's built-in FIDO2 authenticator.</td></tr>"#,
+                );
+            }
+            (
+                "Passwords & Passkeys — Astralis".to_string(),
+                format!(
+                    r#"<section class="hero">
+  <h1>Passwords &amp; Passkeys</h1>
+  <p>Encrypted at rest with Argon2id + XChaCha20-Poly1305 (<code>.avault</code> v1). Manage, autofill, or import credentials from the Passwords drawer.</p>
+</section>
+<div class="card">
+  <h3>Saved Logins ({})</h3>
+  <table><thead><tr><th>Title</th><th>Origin</th><th>Username</th></tr></thead><tbody>{}</tbody></table>
+</div>
+<div class="card" style="margin-top:16px">
+  <h3>WebAuthn / FIDO2 Passkeys ({})</h3>
+  <table><thead><tr><th>Relying Party</th><th>User</th><th>Algorithm</th><th>Sign Count</th></tr></thead><tbody>{}</tbody></table>
+</div>"#,
+                    vault.passwords().len(),
+                    pw_rows,
+                    vault.passkeys().len(),
+                    pk_rows,
+                ),
+            )
+        }
+        "extensions" => {
+            let list = profile.extensions.list_extensions();
+            let mut rows = String::new();
+            for ext in &list {
+                rows.push_str(&format!(
+                    "<tr><td><strong>{}</strong><br><span class=\"muted\"><code>{}</code></span></td><td><span class=\"pill\">MV{}</span></td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                    escape_html(&ext.name),
+                    escape_html(&ext.id),
+                    ext.manifest_version.as_u32(),
+                    escape_html(&ext.version),
+                    if ext.enabled { "Enabled" } else { "Disabled" },
+                    if ext.allow_in_incognito { "Allowed" } else { "Blocked" },
+                ));
+            }
+            if rows.is_empty() {
+                rows.push_str(
+                    r#"<tr><td colspan="5" class="muted">No extensions installed. Load an unpacked directory, <code>.zip</code>, or <code>.crx</code> via the Extensions drawer or <code>--load-extension</code>.</td></tr>"#,
+                );
+            }
+            (
+                "Extensions — Astralis".to_string(),
+                format!(
+                    r#"<section class="hero">
+  <h1>Extensions (Manifest v2 &amp; v3)</h1>
+  <p>Supports content scripts, <code>declarativeNetRequest</code>, MV2 <code>webRequest</code>, isolated storage, and <code>chrome.*</code> / <code>browser.*</code> APIs.</p>
+</section>
+<div class="card">
+  <table><thead><tr><th>Extension</th><th>Manifest</th><th>Version</th><th>State</th><th>Incognito</th></tr></thead><tbody>{}</tbody></table>
+</div>"#,
+                    rows,
+                ),
+            )
+        }
+        "themes" => {
+            let mgr = profile.themes.read();
+            let active_id = mgr.active_id().to_string();
+            let mut cards = String::new();
+            for theme in mgr.list_themes() {
+                let badge = if theme.id == active_id {
+                    r#"<span class="pill">Active</span>"#
+                } else {
+                    ""
+                };
+                cards.push_str(&format!(
+                    r#"<div class="card">
+  <div class="row"><h3>{}</h3>{badge}</div>
+  <p class="muted">ID: <code>{}</code> · {:?}</p>
+  <div class="swatches">
+    <span class="swatch" style="background:{}"></span>
+    <span class="swatch" style="background:{}"></span>
+    <span class="swatch" style="background:{}"></span>
+    <span class="swatch" style="background:{}"></span>
+  </div>
+</div>"#,
+                    escape_html(&theme.name),
+                    escape_html(&theme.id),
+                    theme.variant,
+                    theme.palette.window_bg.to_css(),
+                    theme.palette.toolbar_bg.to_css(),
+                    theme.palette.accent.to_css(),
+                    theme.palette.incognito_accent.to_css(),
+                ));
+            }
+            (
+                "Themes — Astralis".to_string(),
+                format!(
+                    r#"<section class="hero">
+  <h1>Themes</h1>
+  <p>Place custom TOML or JSON themes in <code>{}</code> and switch live from the Themes drawer.</p>
+</section>
+<section class="grid">{}</section>"#,
+                    escape_html(&profile.config_dir.join("themes").display().to_string()),
+                    cards,
+                ),
+            )
+        }
+        "security" => {
+            let stats = profile.cache.stats();
+            (
+                "Security & Privacy — Astralis".to_string(),
+                format!(
+                    r#"<section class="hero">
+  <h1>Security &amp; Privacy</h1>
+  <p>Every local cache entry, temporary file, cookie, and vault secret is AEAD-encrypted with XChaCha20-Poly1305.</p>
+</section>
+<section class="grid">
+  <div class="card"><h3>HTTPS Protection</h3><p>Active mode: <strong>{:?}</strong><br>Persistent HTTP exceptions: {}</p></div>
+  <div class="card"><h3>Content Blocker</h3><p>Status: <strong>{}</strong><br>Filter rules: {}<br>Requests blocked: <strong>{}</strong></p></div>
+  <div class="card"><h3>Encrypted Storage</h3><p>Cache entries: {} ({} encrypted bytes)<br>Cookies stored: {}<br>Temp files: encrypted &amp; wiped on exit</p></div>
+</section>"#,
+                    profile.https_policy.mode(),
+                    profile.https_policy.persistent_exceptions().len(),
+                    if profile.content_blocker.is_enabled() { "Enabled" } else { "Paused" },
+                    profile.content_blocker.rule_count(),
+                    profile.content_blocker.blocked_count(),
+                    stats.entry_count,
+                    stats.total_encrypted_bytes,
+                    profile.cookies.len(),
+                ),
+            )
+        }
+        "blocked" => {
+            let mut blocked_url = String::from("(unknown URL)");
+            let mut reason = String::from("Navigation blocked by Astralis security policy.");
+            if let Some(q) = query {
+                for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {
+                    match k.as_ref() {
+                        "url" => blocked_url = v.into_owned(),
+                        "reason" => reason = v.into_owned(),
+                        _ => {}
+                    }
+                }
+            }
+            (
+                "Blocked Navigation — Astralis".to_string(),
+                format!(
+                    r#"<section class="hero danger-hero">
+  <span class="pill danger-pill">Security Shield</span>
+  <h1>Connection Blocked</h1>
+  <p>{}</p>
+  <p class="muted">Target URL: <code>{}</code></p>
+  <p><a href="astralis://newtab">Return to New Tab</a> · <a href="astralis://security">Security Settings</a></p>
+</section>"#,
+                    escape_html(&reason),
+                    escape_html(&blocked_url),
+                ),
+            )
+        }
+        _ => {
+            // Default: `astralis://newtab`
+            let bookmarks = profile.list_bookmarks();
+            let mut bm_html = String::new();
+            for bm in bookmarks.iter().take(8) {
+                bm_html.push_str(&format!(
+                    r#"<a class="tile" href="{}"><strong>{}</strong><span class="muted">{}</span></a>"#,
+                    escape_html(&bm.url),
+                    escape_html(&bm.title),
+                    escape_html(&bm.url),
+                ));
+            }
+            if bm_html.is_empty() {
+                bm_html.push_str(
+                    r#"<a class="tile" href="astralis://about"><strong>About Astralis</strong><span class="muted">astralis://about</span></a>
+<a class="tile" href="astralis://passwords"><strong>Passwords &amp; Passkeys</strong><span class="muted">astralis://passwords</span></a>
+<a class="tile" href="astralis://extensions"><strong>Extensions</strong><span class="muted">astralis://extensions</span></a>
+<a class="tile" href="astralis://themes"><strong>Themes</strong><span class="muted">astralis://themes</span></a>
+<a class="tile" href="astralis://security"><strong>Security</strong><span class="muted">astralis://security</span></a>
+<a class="tile" href="astralis://settings"><strong>Settings</strong><span class="muted">astralis://settings</span></a>"#,
+                );
+            }
+            (
+                "New Tab — Astralis".to_string(),
+                format!(
+                    r#"<section class="hero">
+  <span class="pill">Astralis v{version} · {}</span>
+  <h1>Astralis</h1>
+  <p>Fast, encrypted, Servo-powered browsing. Type a URL or search query in the address bar (<kbd>Ctrl+L</kbd>).</p>
+</section>
+<section class="tiles">{}</section>
+<footer class="footer muted">HTTPS-First: {:?} · Trackers blocked: {} · Theme: {}</footer>"#,
+                    if is_incognito { "Incognito" } else { "Protected" },
+                    bm_html,
+                    profile.https_policy.mode(),
+                    profile.content_blocker.blocked_count(),
+                    escape_html(&active_theme_name),
+                ),
+            )
+        }
+    };
+
+    format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{}</title>
+<style>
+{css_vars}
+* {{ box-sizing: border-box; }}
+body {{
+  margin: 0;
+  padding: 40px 24px;
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  background: var(--astralis-window-bg, #11131a);
+  color: var(--astralis-text-primary, #eef1f8);
+  line-height: 1.5;
+}}
+main {{ max-width: 960px; margin: 0 auto; }}
+.hero {{ margin-bottom: 28px; }}
+.hero h1 {{ margin: 10px 0 8px; font-size: 2rem; letter-spacing: -0.02em; }}
+.hero p {{ margin: 0; color: var(--astralis-text-secondary, #b5bfd4); max-width: 68ch; }}
+.pill {{
+  display: inline-block;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 0.78rem;
+  font-weight: 600;
+  background: var(--astralis-accent, #6366f1);
+  color: #ffffff;
+}}
+.danger-pill {{ background: var(--astralis-danger, #ef4444); }}
+.grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; }}
+.tiles {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; }}
+.card, .tile {{
+  background: var(--astralis-panel-bg, #1a1e2a);
+  border: 1px solid var(--astralis-border, #2b3245);
+  border-radius: var(--astralis-corner-radius, 10px);
+  padding: 16px;
+}}
+.tile {{
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  text-decoration: none;
+  color: inherit;
+}}
+.tile:hover {{ border-color: var(--astralis-accent, #6366f1); }}
+.card h3 {{ margin: 0 0 8px; font-size: 1rem; }}
+.muted {{ color: var(--astralis-text-muted, #8b95ad); font-size: 0.9rem; }}
+.row {{ display: flex; justify-content: space-between; align-items: center; gap: 8px; }}
+.swatches {{ display: flex; gap: 8px; margin-top: 8px; }}
+.swatch {{ width: 24px; height: 24px; border-radius: 6px; border: 1px solid var(--astralis-border, #2b3245); }}
+a {{ color: var(--astralis-accent, #6366f1); }}
+code, kbd {{
+  background: var(--astralis-input-bg, #141824);
+  border: 1px solid var(--astralis-border, #2b3245);
+  border-radius: 5px;
+  padding: 1px 6px;
+  font-size: 0.85em;
+}}
+table {{ width: 100%; border-collapse: collapse; font-size: 0.92rem; }}
+th, td {{ text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--astralis-border, #2b3245); }}
+th {{ color: var(--astralis-text-secondary, #b5bfd4); font-weight: 600; }}
+.footer {{ margin-top: 32px; text-align: center; }}
+</style>
+</head>
+<body>
+<main>
+{body_html}
+</main>
+</body>
+</html>"#,
+        escape_html(&title),
+    )
+}
+
+fn escape_html(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Returns the Astralis [`UserScript`] injected into pages to provide:
+/// 1. `globalThis.__astralisExtSend` RPC transport for MV2/MV3 extensions.
+/// 2. WebAuthn / FIDO2 passkey support (`navigator.credentials.create` & `navigator.credentials.get`)
+///    backed by `astralis-vault`'s ES256 / Ed25519 software authenticator over `astralis-rpc://`.
+pub fn webauthn_bridge_script() -> UserScript {
+    const SCRIPT: &str = r#"(function() {
+  "use strict";
+  if (globalThis.__astralisBridgeInstalled) return;
+  globalThis.__astralisBridgeInstalled = true;
+
+  function toBase64Url(input) {
+    let bytes;
+    if (input instanceof ArrayBuffer) {
+      bytes = new Uint8Array(input);
+    } else if (ArrayBuffer.isView(input)) {
+      bytes = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+    } else if (typeof input === "string") {
+      bytes = new TextEncoder().encode(input);
+    } else {
+      bytes = new Uint8Array(0);
+    }
+    let bin = "";
+    for (let i = 0; i < bytes.length; i++) {
+      bin += String.fromCharCode(bytes[i]);
+    }
+    return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  }
+
+  function fromBase64Url(b64url) {
+    const padded = b64url.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((b64url.length + 3) % 4);
+    const bin = atob(padded);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      out[i] = bin.charCodeAt(i);
+    }
+    return out.buffer;
+  }
+
+  async function callRpc(endpoint, payloadObj) {
+    const encoded = toBase64Url(JSON.stringify(payloadObj));
+    const url = encoded.length < 1800
+      ? "astralis-rpc://" + endpoint + "?payload=" + encodeURIComponent(encoded)
+      : "astralis-rpc://" + endpoint;
+    const resp = await fetch(url, {
+      method: "POST",
+      headers: { "X-Astralis-Rpc-Payload": encoded }
+    });
+    const data = await resp.json();
+    if (!resp.ok || !data || data.ok === false) {
+      throw new Error((data && data.error) || ("Astralis RPC error HTTP " + resp.status));
+    }
+    return data;
+  }
+
+  globalThis.__astralisExtSend = async function(extensionId, method, params) {
+    const data = await callRpc("extension/api", { extensionId, method, params });
+    return data.result;
+  };
+
+  if (typeof navigator !== "undefined") {
+    const origCredentials = navigator.credentials || {};
+    const origCreate = typeof origCredentials.create === "function"
+      ? origCredentials.create.bind(origCredentials)
+      : null;
+    const origGet = typeof origCredentials.get === "function"
+      ? origCredentials.get.bind(origCredentials)
+      : null;
+
+    if (typeof globalThis.PublicKeyCredential === "undefined") {
+      globalThis.PublicKeyCredential = function PublicKeyCredential() {};
+    }
+    globalThis.PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable = function() {
+      return Promise.resolve(true);
+    };
+    globalThis.PublicKeyCredential.isConditionalMediationAvailable = function() {
+      return Promise.resolve(true);
+    };
+
+    const bridge = {
+      async create(options) {
+        if (!options || !options.publicKey) {
+          if (origCreate) return origCreate(options);
+          throw new TypeError("Unsupported credential creation options");
+        }
+        const pk = options.publicKey;
+        const rpId = (pk.rp && pk.rp.id) || location.hostname;
+        const rpName = (pk.rp && pk.rp.name) || rpId;
+        const algs = Array.isArray(pk.pubKeyCredParams)
+          ? pk.pubKeyCredParams.map(function(p) { return p.alg; }).filter(function(a) { return typeof a === "number"; })
+          : [-7, -8];
+        const data = await callRpc("webauthn/create", {
+          rpId: rpId,
+          rpName: rpName,
+          origin: location.origin,
+          userIdB64url: toBase64Url(pk.user && pk.user.id),
+          userName: (pk.user && pk.user.name) || "",
+          userDisplayName: (pk.user && pk.user.displayName) || "",
+          challengeB64url: toBase64Url(pk.challenge),
+          pubKeyCredParams: algs,
+          discoverable: true,
+          crossOrigin: window.top !== window.self
+        });
+        const c = data.credential;
+        const pubKeyBuf = fromBase64Url(c.public_key_spki_b64url);
+        const authDataBuf = fromBase64Url(c.authenticator_data_b64url);
+        return {
+          id: c.id,
+          rawId: fromBase64Url(c.raw_id_b64url),
+          type: c.type || "public-key",
+          authenticatorAttachment: "platform",
+          response: {
+            clientDataJSON: fromBase64Url(c.client_data_json_b64url),
+            attestationObject: fromBase64Url(c.attestation_object_b64url),
+            getAuthenticatorData: function() { return authDataBuf; },
+            getPublicKey: function() { return pubKeyBuf; },
+            getPublicKeyAlgorithm: function() { return c.public_key_algorithm; },
+            getTransports: function() { return (c.transports || ["internal"]).slice(); }
+          },
+          getClientExtensionResults: function() { return {}; }
+        };
+      },
+      async get(options) {
+        if (!options || !options.publicKey) {
+          if (origGet) return origGet(options);
+          throw new TypeError("Unsupported credential request options");
+        }
+        const pk = options.publicKey;
+        const rpId = pk.rpId || location.hostname;
+        const allowCredentials = Array.isArray(pk.allowCredentials)
+          ? pk.allowCredentials.map(function(c) { return toBase64Url(c.id); })
+          : [];
+        const data = await callRpc("webauthn/get", {
+          rpId: rpId,
+          origin: location.origin,
+          challengeB64url: toBase64Url(pk.challenge),
+          allowCredentials: allowCredentials,
+          crossOrigin: window.top !== window.self
+        });
+        const a = data.assertion;
+        return {
+          id: a.id,
+          rawId: fromBase64Url(a.raw_id_b64url),
+          type: a.type || "public-key",
+          authenticatorAttachment: "platform",
+          response: {
+            clientDataJSON: fromBase64Url(a.client_data_json_b64url),
+            authenticatorData: fromBase64Url(a.authenticator_data_b64url),
+            signature: fromBase64Url(a.signature_b64url),
+            userHandle: fromBase64Url(a.user_handle_b64url)
+          },
+          getClientExtensionResults: function() { return {}; }
+        };
+      }
+    };
+
+    try {
+      Object.defineProperty(navigator, "credentials", {
+        value: bridge,
+        configurable: true,
+        enumerable: true
+      });
+    } catch (_err) {
+      if (navigator.credentials) {
+        navigator.credentials.create = bridge.create;
+        navigator.credentials.get = bridge.get;
+      }
+    }
+  }
+})();"#;
+    UserScript::new(SCRIPT.to_string(), None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_all_internal_pages_with_theme_css() {
+        let profile = BrowserProfile::new_ephemeral().unwrap();
+        for slug in [
+            "newtab",
+            "about",
+            "settings",
+            "passwords",
+            "extensions",
+            "themes",
+            "security",
+            "incognito",
+            "blocked",
+        ] {
+            let html = render_internal_page(
+                &profile,
+                slug,
+                Some("url=http%3A%2F%2Fexample.com&reason=Blocked"),
+                slug == "incognito",
+            );
+            assert!(html.contains("<!doctype html>"), "missing doctype for {slug}");
+            assert!(
+                html.contains("--astralis-window-bg"),
+                "missing theme CSS vars for {slug}"
+            );
+        }
+    }
+
+    #[test]
+    fn escapes_xss_in_blocked_page() {
+        let profile = BrowserProfile::new_ephemeral().unwrap();
+        let html = render_internal_page(
+            &profile,
+            "blocked",
+            Some("url=http%3A%2F%2Fevil.test&reason=%3Cscript%3Ealert(1)%3C%2Fscript%3E"),
+            false,
+        );
+        assert!(!html.contains("<script>alert(1)</script>"));
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    }
+
+    #[test]
+    fn extracts_internal_page_slug() {
+        assert_eq!(
+            extract_internal_page_name(&Url::parse("astralis://newtab").unwrap()),
+            "newtab"
+        );
+        assert_eq!(
+            extract_internal_page_name(&Url::parse("astralis:settings").unwrap()),
+            "settings"
+        );
+    }
+}

@@ -1,0 +1,8 @@
+/* Astralis Sample MV2 injected stylesheet */
+:root[data-astralis-mv2="active"] {
+  --astralis-mv2-css: "injected";
+}
+
+.astralis-mv2-highlight {
+  outline: 2px solid #2e7d32;
+}

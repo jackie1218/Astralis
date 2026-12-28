@@ -1,0 +1,8 @@
+/* Astralis Sample MV3 injected stylesheet */
+:root[data-astralis-mv3="active"] {
+  --astralis-mv3-css: "injected";
+}
+
+.astralis-mv3-banner {
+  border-left: 4px solid #1565c0;
+}

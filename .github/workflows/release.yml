@@ -1,0 +1,378 @@
+name: Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional explicit release tag (e.g., v0.2.0). Leave empty to auto-resolve from Cargo.toml and git tags."
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  RUST_BACKTRACE: 1
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare-tag:
+    name: Prepare Release Tag
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.resolve_tag.outputs.tag }}
+      is_prerelease: ${{ steps.resolve_tag.outputs.is_prerelease }}
+    steps:
+      - name: Checkout repository with full git tags
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          submodules: false
+
+      - name: Resolve and push release tag
+        id: resolve_tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          git fetch --tags --force
+
+          RESOLVED_TAG="$(python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+          import sys
+          import tomllib
+
+          input_tag = os.environ.get("INPUT_TAG", "").strip()
+          ref_type = os.environ.get("REF_TYPE", "").strip()
+          ref_name = os.environ.get("REF_NAME", "").strip()
+
+          semver_tag_re = re.compile(r"^v(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?$")
+
+          if input_tag:
+              if not semver_tag_re.match(input_tag):
+                  sys.exit(f"Invalid tag input '{input_tag}': expected vX.Y.Z or vX.Y.Z-<prerelease>")
+              print(input_tag)
+              sys.exit(0)
+
+          if ref_type == "tag":
+              if not semver_tag_re.match(ref_name):
+                  sys.exit(f"Invalid git tag '{ref_name}': expected vX.Y.Z or vX.Y.Z-<prerelease>")
+              print(ref_name)
+              sys.exit(0)
+
+          # Check if HEAD already has a v* release tag; reuse it if present.
+          head_tags = subprocess.check_output(
+              ["git", "tag", "--points-at", "HEAD", "--list", "v*", "--sort=-v:refname"],
+              text=True,
+          ).splitlines()
+          for t in head_tags:
+              t = t.strip()
+              if semver_tag_re.match(t):
+                  print(t)
+                  sys.exit(0)
+
+          # Read workspace version from Cargo.toml.
+          with open("Cargo.toml", "rb") as f:
+              cargo = tomllib.load(f)
+          version = cargo["workspace"]["package"]["version"].strip()
+          base_match = re.match(r"^(\d+)\.(\d+)\.(\d+)$", version)
+          if not base_match:
+              sys.exit(f"Unsupported workspace version '{version}' in Cargo.toml")
+          major, minor, patch = map(int, base_match.groups())
+
+          all_tags = set(
+              t.strip()
+              for t in subprocess.check_output(["git", "tag", "--list", "v*"], text=True).splitlines()
+              if t.strip()
+          )
+
+          candidate = f"v{major}.{minor}.{patch}"
+          if candidate not in all_tags:
+              print(candidate)
+              sys.exit(0)
+
+          # Auto-increment patch version within the same v<major>.<minor>.* line.
+          prefix_re = re.compile(rf"^v{major}\.{minor}\.(\d+)$")
+          max_patch = patch
+          for t in all_tags:
+              m = prefix_re.match(t)
+              if m:
+                  max_patch = max(max_patch, int(m.group(1)))
+          print(f"v{major}.{minor}.{max_patch + 1}")
+          PY
+          )"
+
+          echo "Resolved release tag: $RESOLVED_TAG"
+
+          if ! git rev-parse -q --verify "refs/tags/${RESOLVED_TAG}" >/dev/null 2>&1; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "$RESOLVED_TAG" -m "Release $RESOLVED_TAG"
+            git push origin "$RESOLVED_TAG"
+            echo "Created and pushed annotated tag $RESOLVED_TAG"
+          else
+            echo "Tag $RESOLVED_TAG already exists; reusing it"
+          fi
+
+          if [[ "$RESOLVED_TAG" == *-* ]]; then
+            IS_PRERELEASE="true"
+          else
+            IS_PRERELEASE="false"
+          fi
+
+          echo "tag=${RESOLVED_TAG}" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
+
+  build-release:
+    name: Build Release (${{ matrix.target_slug }})
+    needs:
+      - prepare-tag
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target_slug: linux-x86_64
+            archive_ext: tar.gz
+            bin_name: astralis
+          - os: macos-15
+            target_slug: macos-aarch64
+            archive_ext: tar.gz
+            bin_name: astralis
+          - os: windows-2022
+            target_slug: windows-x86_64
+            archive_ext: zip
+            bin_name: astralis.exe
+    env:
+      RELEASE_TAG: ${{ needs.prepare-tag.outputs.tag }}
+    steps:
+      - name: Free disk space (Ubuntu)
+        if: runner.os == 'Linux'
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: false
+          large-packages: false
+          swap-storage: false
+
+      - name: Checkout repository (with shallow Servo submodule)
+        uses: actions/checkout@v6
+        with:
+          submodules: true
+          fetch-depth: 1
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang llvm-dev libclang-dev cmake gperf m4 lld pkg-config \
+            libdbus-1-dev libudev-dev libunwind-dev liblzma-dev \
+            libfreetype6-dev libharfbuzz-dev libglib2.0-dev \
+            libegl1-mesa-dev libgles2-mesa-dev libgl1-mesa-dri \
+            libx11-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxmu-dev xorg-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            fonts-liberation fonts-dejavu-core
+          LIBCLANG_FILE="$(find /usr/lib -name 'libclang.so*' 2>/dev/null | head -n 1 || true)"
+          if [[ -n "$LIBCLANG_FILE" ]]; then
+            echo "LIBCLANG_PATH=$(dirname "$LIBCLANG_FILE")" >> "$GITHUB_ENV"
+          fi
+          echo "RUSTFLAGS=-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
+
+      - name: Install macOS build dependencies
+        if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALL_CLEANUP: 1
+        run: |
+          for pkg in cmake pkg-config; do
+            if ! command -v "$pkg" >/dev/null 2>&1; then
+              brew install "$pkg"
+            fi
+          done
+
+      - name: Install LLVM 20.1 (Windows)
+        if: runner.os == 'Windows'
+        uses: KyleMayes/install-llvm-action@v2
+        with:
+          version: "20.1"
+          directory: C:\llvm
+
+      - name: Configure Windows build environment
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $llvmBin = "C:\llvm\bin"
+          "LIBCLANG_PATH=$llvmBin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "CARGO_TARGET_DIR=C:\t" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "PYTHON3=python" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "RUSTUP_WINDOWS_PATH_ADD_BIN=1" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: astralis-release-${{ matrix.target_slug }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref_type == 'tag' }}
+
+      - name: Build Astralis browser (release)
+        shell: bash
+        run: |
+          export ASTRALIS_RELEASE_VERSION="${RELEASE_TAG#v}"
+          echo "Building Astralis version ${ASTRALIS_RELEASE_VERSION} (tag ${RELEASE_TAG})"
+          cargo build --release -p astralis-browser
+
+      - name: Package release archive (Linux / macOS)
+        if: runner.os != 'Windows'
+        run: |
+          set -euo pipefail
+          ARCHIVE_NAME="astralis-${RELEASE_TAG}-${{ matrix.target_slug }}.${{ matrix.archive_ext }}"
+          mkdir -p dist out
+          cp target/release/astralis dist/astralis
+          chmod 0755 dist/astralis
+          cp LICENSE dist/LICENSE
+          cp README.md dist/README.md
+          ./dist/astralis --version
+          tar -C dist -czf "out/${ARCHIVE_NAME}" astralis LICENSE README.md
+          ls -lh "out/${ARCHIVE_NAME}"
+
+      - name: Package release archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $releaseDir = "$env:CARGO_TARGET_DIR\release"
+          $archiveName = "astralis-$env:RELEASE_TAG-${{ matrix.target_slug }}.${{ matrix.archive_ext }}"
+
+          New-Item -ItemType Directory -Force -Path dist, out | Out-Null
+          Copy-Item "$releaseDir\astralis.exe" dist\astralis.exe -Force
+          Copy-Item LICENSE dist\LICENSE -Force
+          Copy-Item README.md dist\README.md -Force
+
+          # Copy ANGLE runtime DLLs built by mozangle (required for no-wgl rendering).
+          foreach ($dll in @("libEGL.dll", "libGLESv2.dll")) {
+            $found = Get-ChildItem -Path "$releaseDir\build" -Recurse -Filter $dll -ErrorAction SilentlyContinue |
+              Where-Object { $_.DirectoryName -match "mozangle-.*\\out" } |
+              Select-Object -First 1
+            if (-not $found) {
+              $found = Get-ChildItem -Path "$releaseDir\build" -Recurse -Filter $dll -ErrorAction SilentlyContinue |
+                Select-Object -First 1
+            }
+            if ($found) {
+              Copy-Item -Path $found.FullName -Destination "dist\$dll" -Force
+              Write-Host "Packaged $dll from $($found.FullName)"
+            } else {
+              Write-Error "Required ANGLE runtime DLL '$dll' not found under $releaseDir\build"
+              exit 1
+            }
+          }
+
+          # Copy MSVC redistributable DLLs if present so the portable ZIP runs cleanly on fresh Windows systems.
+          $searchDirs = @()
+          if ($env:VCToolsRedistDir) {
+            $crtDirs = Get-ChildItem -Path "$env:VCToolsRedistDir\x64" -Directory -Filter "Microsoft.VC*.CRT" -ErrorAction SilentlyContinue
+            foreach ($d in $crtDirs) { $searchDirs += $d.FullName }
+          }
+          $vsRedist = Get-ChildItem -Path "C:\Program Files\Microsoft Visual Studio\2022\*\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT" -Directory -ErrorAction SilentlyContinue
+          foreach ($d in $vsRedist) { $searchDirs += $d.FullName }
+          $searchDirs += "C:\Windows\System32"
+
+          foreach ($crtDll in @("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll")) {
+            foreach ($dir in $searchDirs) {
+              $candidate = Join-Path $dir $crtDll
+              if (Test-Path $candidate) {
+                Copy-Item -Path $candidate -Destination "dist\$crtDll" -Force
+                Write-Host "Packaged $crtDll from $candidate"
+                break
+              }
+            }
+          }
+
+          & dist\astralis.exe --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Compress-Archive -Path "dist\*" -DestinationPath "out\$archiveName" -Force
+          Get-Item "out\$archiveName"
+
+      - name: Upload packaged release asset
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-asset-${{ matrix.target_slug }}
+          path: out/astralis-*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-release:
+    name: Publish GitHub Release
+    needs:
+      - prepare-tag
+      - build-release
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RELEASE_TAG: ${{ needs.prepare-tag.outputs.tag }}
+      IS_PRERELEASE: ${{ needs.prepare-tag.outputs.is_prerelease }}
+    steps:
+      - name: Download all platform release archives
+        uses: actions/download-artifact@v8
+        with:
+          pattern: release-asset-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Generate and verify SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd release-assets
+          ls -lh
+          sha256sum astralis-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            echo "Release $RELEASE_TAG already exists; uploading/replacing assets..."
+            gh release upload "$RELEASE_TAG" \
+              release-assets/astralis-* \
+              release-assets/SHA256SUMS.txt \
+              --repo "$GH_REPO" \
+              --clobber
+          else
+            EXTRA_FLAGS=("--latest")
+            if [[ "$IS_PRERELEASE" == "true" ]]; then
+              EXTRA_FLAGS=("--prerelease")
+            fi
+            gh release create "$RELEASE_TAG" \
+              release-assets/astralis-* \
+              release-assets/SHA256SUMS.txt \
+              --repo "$GH_REPO" \
+              --title "Astralis $RELEASE_TAG" \
+              --generate-notes \
+              "${EXTRA_FLAGS[@]}"
+          fi

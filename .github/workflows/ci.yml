@@ -1,0 +1,251 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  RUST_BACKTRACE: 1
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-core:
+    name: Core Crates (Clippy & Test)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          submodules: true
+          fetch-depth: 1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: astralis-core-linux
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Run Clippy on core crates
+        run: |
+          cargo clippy \
+            -p astralis-storage \
+            -p astralis-vault \
+            -p astralis-security \
+            -p astralis-theme \
+            -p astralis-updater \
+            -p astralis-extensions \
+            --all-targets -- -D warnings
+
+      - name: Run unit & integration tests on core crates
+        run: |
+          cargo test \
+            -p astralis-storage \
+            -p astralis-vault \
+            -p astralis-security \
+            -p astralis-theme \
+            -p astralis-updater \
+            -p astralis-extensions
+
+  build-and-test:
+    name: Build & Test (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux-x86_64
+            bin_name: astralis
+          - os: macos-15
+            platform: macos-aarch64
+            bin_name: astralis
+          - os: windows-2022
+            platform: windows-x86_64
+            bin_name: astralis.exe
+    steps:
+      - name: Free disk space (Ubuntu)
+        if: runner.os == 'Linux'
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: false
+          large-packages: false
+          swap-storage: false
+
+      - name: Checkout repository (with shallow Servo submodule)
+        uses: actions/checkout@v6
+        with:
+          submodules: true
+          fetch-depth: 1
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang llvm-dev libclang-dev cmake gperf m4 lld pkg-config \
+            libdbus-1-dev libudev-dev libunwind-dev liblzma-dev \
+            libfreetype6-dev libharfbuzz-dev libglib2.0-dev \
+            libegl1-mesa-dev libgles2-mesa-dev libgl1-mesa-dri \
+            libx11-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxmu-dev xorg-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            fonts-liberation fonts-dejavu-core
+          LIBCLANG_FILE="$(find /usr/lib -name 'libclang.so*' 2>/dev/null | head -n 1 || true)"
+          if [[ -n "$LIBCLANG_FILE" ]]; then
+            echo "LIBCLANG_PATH=$(dirname "$LIBCLANG_FILE")" >> "$GITHUB_ENV"
+          fi
+          echo "RUSTFLAGS=-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
+
+      - name: Install macOS build dependencies
+        if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALL_CLEANUP: 1
+        run: |
+          for pkg in cmake pkg-config; do
+            if ! command -v "$pkg" >/dev/null 2>&1; then
+              brew install "$pkg"
+            fi
+          done
+
+      - name: Install LLVM 20.1 (Windows)
+        if: runner.os == 'Windows'
+        uses: KyleMayes/install-llvm-action@v2
+        with:
+          version: "20.1"
+          directory: C:\llvm
+
+      - name: Configure Windows build environment
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $llvmBin = "C:\llvm\bin"
+          "LIBCLANG_PATH=$llvmBin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "CARGO_TARGET_DIR=C:\t" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "PYTHON3=python" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "RUSTUP_WINDOWS_PATH_ADD_BIN=1" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: astralis-ci-${{ matrix.platform }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build Astralis browser (release)
+        run: cargo build --release -p astralis-browser
+
+      - name: Copy Windows ANGLE runtime DLLs
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $releaseDir = "$env:CARGO_TARGET_DIR\release"
+          foreach ($dll in @("libEGL.dll", "libGLESv2.dll")) {
+            $found = Get-ChildItem -Path "$releaseDir\build" -Recurse -Filter $dll -ErrorAction SilentlyContinue |
+              Where-Object { $_.DirectoryName -match "mozangle-.*\\out" } |
+              Select-Object -First 1
+            if (-not $found) {
+              $found = Get-ChildItem -Path "$releaseDir\build" -Recurse -Filter $dll -ErrorAction SilentlyContinue |
+                Select-Object -First 1
+            }
+            if ($found) {
+              Copy-Item -Path $found.FullName -Destination "$releaseDir\$dll" -Force
+              Write-Host "Copied $dll from $($found.FullName)"
+            } else {
+              Write-Error "Required ANGLE runtime DLL '$dll' not found under $releaseDir\build"
+              exit 1
+            }
+          }
+
+      - name: Run core crate test suite
+        run: |
+          cargo test --release \
+            -p astralis-storage \
+            -p astralis-vault \
+            -p astralis-security \
+            -p astralis-theme \
+            -p astralis-updater \
+            -p astralis-extensions
+
+      - name: Smoketest & Web-Spec Conformance Suite (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          ./target/release/astralis --version
+          DOM_OUT="$(./target/release/astralis --headless --dump-dom 'data:text/html,<!doctype html><h1>Astralis CI</h1>')"
+          echo "$DOM_OUT"
+          echo "$DOM_OUT" | grep -q "Astralis CI"
+          cargo test --release -p astralis-web-tests
+
+      - name: Smoketest (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          ./target/release/astralis --version
+          if DOM_OUT="$(./target/release/astralis --headless --dump-dom 'data:text/html,<!doctype html><h1>Astralis CI</h1>')"; then
+            echo "$DOM_OUT"
+            echo "$DOM_OUT" | grep -q "Astralis CI"
+          else
+            echo "::warning::Headless DOM smoketest skipped/unsupported on this macOS virtualized runner"
+          fi
+
+      - name: Smoketest (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $exe = "$env:CARGO_TARGET_DIR\release\astralis.exe"
+          & $exe --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $domOut = & $exe --headless --dump-dom "data:text/html,<!doctype html><h1>Astralis CI</h1>" 2>&1
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host $domOut
+            if (-not ($domOut -match "Astralis CI")) {
+              Write-Error "Expected 'Astralis CI' in headless DOM dump output"
+              exit 1
+            }
+          } else {
+            Write-Host "::warning::Headless DOM smoketest exited with code $LASTEXITCODE on this Windows runner"
+          }
+
+      - name: Stage CI binary artifact (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          mkdir -p ci-artifact
+          cp target/release/astralis ci-artifact/astralis
+          chmod 0755 ci-artifact/astralis
+
+      - name: Stage CI binary artifact (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path ci-artifact | Out-Null
+          Copy-Item "$env:CARGO_TARGET_DIR\release\astralis.exe" ci-artifact\
+          Copy-Item "$env:CARGO_TARGET_DIR\release\libEGL.dll" ci-artifact\
+          Copy-Item "$env:CARGO_TARGET_DIR\release\libGLESv2.dll" ci-artifact\
+
+      - name: Upload built binary artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: astralis-ci-${{ matrix.platform }}
+          path: ci-artifact/
+          if-no-files-found: error
+          retention-days: 7

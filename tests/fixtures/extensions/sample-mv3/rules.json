@@ -1,0 +1,73 @@
+[
+  {
+    "id": 1,
+    "priority": 10,
+    "action": {
+      "type": "block"
+    },
+    "condition": {
+      "urlFilter": "/blocked-by-mv3"
+    }
+  },
+  {
+    "id": 2,
+    "priority": 20,
+    "action": {
+      "type": "allow"
+    },
+    "condition": {
+      "urlFilter": "/blocked-by-mv3/allowed"
+    }
+  },
+  {
+    "id": 3,
+    "priority": 5,
+    "action": {
+      "type": "upgradeScheme"
+    },
+    "condition": {
+      "urlFilter": "http://upgrade.example.com/"
+    }
+  },
+  {
+    "id": 4,
+    "priority": 5,
+    "action": {
+      "type": "modifyHeaders",
+      "requestHeaders": [
+        {
+          "header": "X-Astralis-Ext",
+          "operation": "set",
+          "value": "mv3-active"
+        },
+        {
+          "header": "X-Remove-Me",
+          "operation": "remove"
+        }
+      ],
+      "responseHeaders": [
+        {
+          "header": "X-Astralis-Response",
+          "operation": "set",
+          "value": "modified"
+        }
+      ]
+    },
+    "condition": {
+      "urlFilter": "/headers-test"
+    }
+  },
+  {
+    "id": 5,
+    "priority": 5,
+    "action": {
+      "type": "redirect",
+      "redirect": {
+        "url": "https://example.com/redirected-by-mv3"
+      }
+    },
+    "condition": {
+      "urlFilter": "/redirect-me"
+    }
+  }
+]

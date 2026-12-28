@@ -1,0 +1,49 @@
+{
+  "manifest_version": 2,
+  "name": "Astralis Sample MV2 Extension",
+  "version": "1.2.0",
+  "description": "Sample Manifest v2 extension exercising content scripts, CSS injection, storage, runtime, webRequest, and browser_action.",
+  "permissions": [
+    "storage",
+    "tabs",
+    "alarms",
+    "webRequest",
+    "webRequestBlocking",
+    "https://*.example.com/*",
+    "http://127.0.0.1/*",
+    "http://localhost/*"
+  ],
+  "background": {
+    "scripts": ["background.js"],
+    "persistent": false
+  },
+  "browser_action": {
+    "default_title": "Astralis MV2 Sample",
+    "default_popup": "popup.html"
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "exclude_matches": ["*://*.excluded.example/*"],
+      "js": ["content.js"],
+      "css": ["style.css"],
+      "run_at": "document_end",
+      "all_frames": false
+    }
+  ],
+  "web_accessible_resources": [
+    "style.css",
+    "popup.html"
+  ],
+  "content_security_policy": "script-src 'self'; object-src 'self'",
+  "incognito": "spanning",
+  "commands": {
+    "_execute_browser_action": {
+      "suggested_key": {
+        "default": "Ctrl+Shift+2",
+        "mac": "Command+Shift+2"
+      },
+      "description": "Open Astralis MV2 Sample popup"
+    }
+  }
+}

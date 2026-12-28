@@ -1,0 +1,160 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/astralis-storage",
+    "crates/astralis-vault",
+    "crates/astralis-security",
+    "crates/astralis-theme",
+    "crates/astralis-updater",
+    "crates/astralis-extensions",
+    "crates/astralis-browser",
+    "crates/astralis-web-tests",
+]
+default-members = [
+    "crates/astralis-storage",
+    "crates/astralis-vault",
+    "crates/astralis-security",
+    "crates/astralis-theme",
+    "crates/astralis-updater",
+    "crates/astralis-extensions",
+    "crates/astralis-browser",
+]
+exclude = ["servo"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89.0"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/jackie1218/Astralis"
+authors = ["Astralis Contributors"]
+description = "Astralis — a lightweight, secure, themeable Servo-based web browser"
+
+[workspace.dependencies]
+# Internal workspace crates
+astralis-storage = { path = "crates/astralis-storage" }
+astralis-vault = { path = "crates/astralis-vault" }
+astralis-security = { path = "crates/astralis-security" }
+astralis-theme = { path = "crates/astralis-theme" }
+astralis-updater = { path = "crates/astralis-updater" }
+astralis-extensions = { path = "crates/astralis-extensions" }
+astralis-browser = { path = "crates/astralis-browser" }
+
+# Servo engine submodule crates
+servo = { path = "servo/components/servo", default-features = false }
+servo-allocator = { path = "servo/components/allocator" }
+webdriver_server = { package = "servo-webdriver-server", path = "servo/components/webdriver_server" }
+
+# Cryptography & Security (aligned with Servo workspace versions)
+aes = { version = "0.9", features = ["zeroize"] }
+aes-gcm = { version = "0.11", features = ["zeroize"] }
+argon2 = { version = "0.6", features = ["alloc"] }
+blake3 = "1"
+cbc = { version = "0.2", features = ["alloc", "zeroize"] }
+chacha20poly1305 = { version = "0.11", features = ["rand_core", "zeroize"] }
+ciborium = "0.2.2"
+ed25519-dalek = { version = "3.0", features = ["alloc", "pkcs8", "rand_core", "zeroize"] }
+hex = "0.4"
+hkdf = "0.13"
+p256 = { version = "0.14", features = ["ecdsa", "pkcs8"] }
+pbkdf2 = { version = "0.13", features = ["hmac"] }
+pkcs8 = "0.11"
+rand = "0.10"
+sha1 = "0.11"
+sha2 = "0.11"
+zeroize = { version = "1.8", features = ["derive"] }
+
+# Keyring, Storage & Parsing
+base64 = "0.23.0"
+csv = "1"
+dirs = "7.0"
+flate2 = "1.1"
+rusqlite = { version = "0.44", features = ["bundled"] }
+semver = "1.0"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0"
+tar = "0.4"
+tempfile = "3"
+thiserror = "2.0"
+time = { version = "0.3", features = ["formatting", "parsing", "serde", "macros"] }
+toml = "0.9"
+uuid = { version = "1.23.3", features = ["v4", "serde"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+# Networking & Runtime
+anyhow = "1.0"
+async-tungstenite = { version = "0.35", features = ["tokio-rustls-webpki-roots"] }
+bytes = "1.0"
+clap = { version = "4.6", features = ["derive"] }
+cookie = "0.18"
+crossbeam-channel = "0.5"
+env_logger = "0.11"
+futures-util = "0.3"
+headers = "0.4"
+http = "1.4"
+http-body-util = "0.1"
+hyper = { version = "1.10", features = ["client", "server", "http1", "http2"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "logging", "tls12", "webpki-tokio", "aws-lc-rs"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "tokio", "server-auto"] }
+log = "0.4.32"
+mime_guess = "2.0.5"
+parking_lot = "0.12"
+regex = "1.12"
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "logging", "std", "tls12"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
+tungstenite = "0.30"
+url = { version = "2.5", features = ["serde"] }
+
+# Desktop UI & Graphics (exact Servo-aligned versions)
+dpi = "0.1"
+egui = { version = "0.38", features = ["monochrome_emoji_fonts"] }
+egui-winit = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "wayland"] }
+egui_glow = { version = "0.38", features = ["winit"] }
+euclid = "0.22"
+glow = "0.17.0"
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "webp"] }
+keyboard-types = { version = "0.8.3", features = ["serde", "webdriver"] }
+raw-window-handle = "0.6"
+winit = "0.30.13"
+
+# Keep local dev builds lean on disk & linker memory while preserving backtraces for Astralis crates
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0
+
+# Servo-required dev profile tuning (critical for Windows >4GB rlib & fast WebCrypto)
+[profile.dev.package.crypto-bigint]
+opt-level = 3
+
+[profile.dev.package.servo-script]
+codegen-units = 16
+
+[profile.dev.package.sha1]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.tikv-jemalloc-sys]
+opt-level = 1
+
+[profile.checked-release]
+inherits = "release"
+debug-assertions = true
+overflow-checks = true
+
+[profile.medium]
+inherits = "dev"
+opt-level = 2
+incremental = true
+debug = "line-tables-only"
+
+[profile.production]
+inherits = "release"
+debug-assertions = false
+lto = "thin"
+codegen-units = 1
+opt-level = "s"
+strip = true
