@@ -191,9 +191,14 @@ jobs:
             libx11-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libxmu-dev xorg-dev libxkbcommon-dev libxkbcommon-x11-dev \
             fonts-liberation fonts-dejavu-core
-          LIBCLANG_FILE="$(find /usr/lib -name 'libclang.so*' 2>/dev/null | head -n 1 || true)"
-          if [[ -n "$LIBCLANG_FILE" ]]; then
-            echo "LIBCLANG_PATH=$(dirname "$LIBCLANG_FILE")" >> "$GITHUB_ENV"
+          LIBCLANG_DIR="$(llvm-config --libdir 2>/dev/null || true)"
+          if [[ -z "$LIBCLANG_DIR" ]] || [[ ! -e "$LIBCLANG_DIR/libclang.so" && -z "$(compgen -G "$LIBCLANG_DIR/libclang.so*" || true)" ]]; then
+            LIBCLANG_FILE="$(find /usr/lib/llvm-* -name 'libclang.so*' 2>/dev/null | sort -V | tail -n 1 || true)"
+            LIBCLANG_DIR="${LIBCLANG_FILE:+$(dirname "$LIBCLANG_FILE")}"
+          fi
+          if [[ -n "$LIBCLANG_DIR" ]]; then
+            echo "LIBCLANG_PATH=$LIBCLANG_DIR" >> "$GITHUB_ENV"
+            echo "Selected LIBCLANG_PATH=$LIBCLANG_DIR"
           fi
           echo "RUSTFLAGS=-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
 
