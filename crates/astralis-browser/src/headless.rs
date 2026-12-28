@@ -365,6 +365,147 @@ mod tests {
             .expect("JS eval should succeed");
         assert_eq!(val, JSValue::String("Hello Astralis".to_string()));
 
+        // Exercise DevTools capture shim, DOM tree, Box Model, Inline Style editor,
+        // Console REPL, Find-in-Page, Storage, Performance, Micro-Benchmark, and View Source
+        // end-to-end against real Servo + SpiderMonkey.
+        use crate::ui::devtools::*;
+
+        session
+            .eval_js(&wv, devtools_capture_shim_script(), Duration::from_secs(10))
+            .expect("devtools shim should install cleanly");
+        session
+            .eval_js(
+                &wv,
+                "console.log('devtools-hello'); console.warn('devtools-warn');",
+                Duration::from_secs(10),
+            )
+            .expect("console logging should succeed");
+
+        let poll_val = session
+            .eval_js(&wv, &build_poll_runtime_script(), Duration::from_secs(10))
+            .expect("runtime poll should succeed");
+        let JSValue::String(poll_json) = poll_val else {
+            panic!("expected JSON string from runtime poll");
+        };
+        let polled = parse_runtime_poll_json(&poll_json).expect("valid runtime poll JSON");
+        assert!(
+            polled.logs.iter().any(|l| l.level == "log" && l.text.contains("devtools-hello")),
+            "expected captured console.log, got: {:?}",
+            polled.logs
+        );
+        assert!(
+            polled.logs.iter().any(|l| l.level == "warn" && l.text.contains("devtools-warn")),
+            "expected captured console.warn, got: {:?}",
+            polled.logs
+        );
+
+        // DOM Tree & Element Inspection + Live Inline Style Editor
+        let dom_val = session
+            .eval_js(&wv, &build_dom_tree_script(8, 200), Duration::from_secs(10))
+            .expect("DOM tree eval should succeed");
+        let JSValue::String(dom_json) = dom_val else {
+            panic!("expected JSON string from DOM tree");
+        };
+        let tree = parse_dom_tree_json(&dom_json).expect("valid DOM tree JSON");
+        assert_eq!(tree.tag, "html");
+
+        // Locate <h1 id="t"> path dynamically from the live DOM tree.
+        fn find_id_path(node: &DomNodeSnapshot, id: &str) -> Option<String> {
+            if node.id == id {
+                return Some(node.path.clone());
+            }
+            node.children.iter().find_map(|c| find_id_path(c, id))
+        }
+        let h1_path = find_id_path(&tree, "t").expect("DOM tree should contain #t");
+
+        session
+            .eval_js(
+                &wv,
+                &build_apply_inline_style_script(&h1_path, "padding-left", "14px"),
+                Duration::from_secs(10),
+            )
+            .expect("apply inline style should succeed");
+
+        let insp_val = session
+            .eval_js(&wv, &build_inspect_element_script(&h1_path, true), Duration::from_secs(10))
+            .expect("inspect element should succeed");
+        let JSValue::String(insp_json) = insp_val else {
+            panic!("expected JSON string from inspect element");
+        };
+        let inspected = parse_element_inspection_json(&insp_json).expect("valid inspection JSON");
+        assert_eq!(inspected.tag, "h1");
+        assert_eq!(inspected.id, "t");
+        assert!((inspected.box_model.padding.left - 14.0).abs() < 0.5);
+        assert!(!inspected.computed_styles.is_empty());
+
+        // Interactive JS REPL evaluation
+        let repl_val = session
+            .eval_js(&wv, &build_repl_eval_script("21 * 2"), Duration::from_secs(10))
+            .expect("REPL eval should succeed");
+        let JSValue::String(repl_json) = repl_val else {
+            panic!("expected JSON string from REPL");
+        };
+        let repl = parse_repl_eval_json(&repl_json).expect("valid REPL JSON");
+        assert!(repl.ok);
+        assert_eq!(repl.value, "42");
+        assert_eq!(repl.value_type, "number");
+
+        // Find-in-Page highlight, step, and clean clear
+        let find_val = session
+            .eval_js(&wv, &build_find_in_page_script("Astralis", false), Duration::from_secs(10))
+            .expect("find-in-page should succeed");
+        let found = parse_find_result(&find_val).expect("valid find result");
+        assert_eq!(found, FindMatchResult { total: 1, current: 1 });
+        let step_val = session
+            .eval_js(&wv, &build_find_step_script(1), Duration::from_secs(10))
+            .expect("find step should succeed");
+        assert_eq!(parse_find_result(&step_val), Some(FindMatchResult { total: 1, current: 1 }));
+        session
+            .eval_js(&wv, &build_find_clear_script(), Duration::from_secs(10))
+            .expect("find clear should succeed");
+        let remaining_marks = session
+            .eval_js(
+                &wv,
+                "document.querySelectorAll('mark[data-astralis-find]').length",
+                Duration::from_secs(10),
+            )
+            .expect("mark count check should succeed");
+        assert_eq!(remaining_marks, JSValue::Number(0.0));
+
+        // Storage, Performance, Micro-Benchmark, and View Source
+        let st_val = session
+            .eval_js(&wv, &build_storage_snapshot_script(), Duration::from_secs(10))
+            .expect("storage snapshot should succeed");
+        let JSValue::String(st_json) = st_val else {
+            panic!("expected storage JSON string");
+        };
+        let storage = parse_storage_snapshot_json(&st_json).expect("valid storage JSON");
+        assert_eq!(storage.document.title, "Smoke");
+
+        let perf_val = session
+            .eval_js(&wv, &build_performance_snapshot_script(), Duration::from_secs(10))
+            .expect("performance snapshot should succeed");
+        let JSValue::String(perf_json) = perf_val else {
+            panic!("expected performance JSON string");
+        };
+        let perf = parse_performance_snapshot_json(&perf_json).expect("valid performance JSON");
+        assert!(perf.element_count >= 4);
+
+        let bench_val = session
+            .eval_js(&wv, &build_micro_benchmark_script(), Duration::from_secs(10))
+            .expect("micro-benchmark should succeed");
+        let JSValue::String(bench_json) = bench_val else {
+            panic!("expected micro-benchmark JSON string");
+        };
+        let bench = parse_micro_benchmark_json(&bench_json).expect("valid micro-benchmark JSON");
+        assert_eq!(bench.nodes_tested, 250);
+
+        let src_val = session
+            .eval_js(&wv, &build_page_source_script(), Duration::from_secs(10))
+            .expect("view source script should succeed");
+        let (_, src_html) = parse_page_source_result(&src_val).expect("valid page source JSON");
+        assert!(src_html.contains("Hello Astralis"));
+
         session.shutdown();
     }
 }

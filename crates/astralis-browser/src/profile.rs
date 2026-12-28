@@ -42,6 +42,17 @@ pub const DEFAULT_CACHE_MAX_BYTES: u64 = 64 * 1024 * 1024;
 /// Maximum number of history entries retained in encrypted history storage.
 const MAX_HISTORY_ENTRIES: usize = 2000;
 
+/// Default bookmark folder shown on the horizontal Bookmarks Bar.
+pub const DEFAULT_BOOKMARK_FOLDER: &str = "Bookmarks Bar";
+
+fn default_bookmark_folder() -> String {
+    DEFAULT_BOOKMARK_FOLDER.to_string()
+}
+
+fn default_bookmark_pinned() -> bool {
+    true
+}
+
 /// A single browsing history record stored inside the encrypted history KV store.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HistoryEntry {
@@ -57,6 +68,10 @@ pub struct BookmarkEntry {
     pub title: String,
     pub url: String,
     pub created_at_unix: i64,
+    #[serde(default = "default_bookmark_folder")]
+    pub folder: String,
+    #[serde(default = "default_bookmark_pinned")]
+    pub pinned: bool,
 }
 
 /// Complete profile state shared across Servo protocols, engine delegates, and desktop UI.
@@ -581,6 +596,21 @@ impl BrowserProfile {
         let _ = self.history.set_typed("entries", &entries);
     }
 
+    /// Updates the title of the most recent history entry if it matches `url`.
+    pub fn update_latest_history_title(&self, url: &Url, title: &str, is_private_tab: bool) {
+        if self.is_incognito || is_private_tab || title.trim().is_empty() {
+            return;
+        }
+        let mut entries = self.list_history();
+        if let Some(last) = entries.last_mut()
+            && last.url == url.as_str()
+            && last.title != title
+        {
+            last.title = title.to_string();
+            let _ = self.history.set_typed("entries", &entries);
+        }
+    }
+
     /// Returns browsing history entries (oldest to newest).
     pub fn list_history(&self) -> Vec<HistoryEntry> {
         self.history
@@ -590,14 +620,55 @@ impl BrowserProfile {
             .unwrap_or_default()
     }
 
-    /// Adds a bookmark to the encrypted bookmark store.
+    /// Clears all stored browsing history entries and persists the empty store.
+    pub fn clear_history(&self) -> Result<()> {
+        let empty: Vec<HistoryEntry> = Vec::new();
+        self.history.set_typed("entries", &empty)?;
+        self.history.save()?;
+        Ok(())
+    }
+
+    /// Removes a specific history entry matching `(url, visited_at_unix)`.
+    pub fn remove_history_entry(&self, url: &str, visited_at_unix: i64) -> Result<bool> {
+        let mut entries = self.list_history();
+        let before = entries.len();
+        entries.retain(|e| !(e.url == url && e.visited_at_unix == visited_at_unix));
+        if entries.len() == before {
+            return Ok(false);
+        }
+        self.history.set_typed("entries", &entries)?;
+        self.history.save()?;
+        Ok(true)
+    }
+
+    /// Adds a bookmark to the default `"Bookmarks Bar"` folder (pinned) in the encrypted store.
     pub fn add_bookmark(&self, title: String, url: String) -> Result<BookmarkEntry> {
+        self.add_bookmark_in_folder(title, url, DEFAULT_BOOKMARK_FOLDER.to_string(), true)
+    }
+
+    /// Adds a bookmark with explicit folder and pinned state to the encrypted bookmark store.
+    pub fn add_bookmark_in_folder(
+        &self,
+        title: String,
+        url: String,
+        folder: String,
+        pinned: bool,
+    ) -> Result<BookmarkEntry> {
         let mut list = self.list_bookmarks();
+        let clean_url = url.trim().to_string();
+        let clean_title = if title.trim().is_empty() {
+            clean_url.clone()
+        } else {
+            title.trim().to_string()
+        };
+        let clean_folder = normalize_folder_name(&folder);
         let entry = BookmarkEntry {
             id: uuid::Uuid::new_v4().to_string(),
-            title,
-            url,
+            title: clean_title,
+            url: clean_url,
             created_at_unix: OffsetDateTime::now_utc().unix_timestamp(),
+            folder: clean_folder,
+            pinned,
         };
         list.push(entry.clone());
         self.bookmarks.set_typed("entries", &list)?;
@@ -612,6 +683,263 @@ impl BrowserProfile {
             .ok()
             .flatten()
             .unwrap_or_default()
+    }
+
+    /// Returns `true` if `url` matches any saved bookmark (normalized URL comparison).
+    pub fn is_bookmarked(&self, url: &str) -> bool {
+        let target = normalize_bookmark_url(url);
+        if target.is_empty() {
+            return false;
+        }
+        self.list_bookmarks()
+            .iter()
+            .any(|b| normalize_bookmark_url(&b.url) == target)
+    }
+
+    /// Finds the first saved bookmark matching `url`.
+    pub fn find_bookmark_by_url(&self, url: &str) -> Option<BookmarkEntry> {
+        let target = normalize_bookmark_url(url);
+        if target.is_empty() {
+            return None;
+        }
+        self.list_bookmarks()
+            .into_iter()
+            .find(|b| normalize_bookmark_url(&b.url) == target)
+    }
+
+    /// Toggles bookmark state for `url`: removes it if already bookmarked (returning `Ok(None)`),
+    /// or adds it pinned in `folder` (defaulting to `"Bookmarks Bar"`, returning `Ok(Some(entry))`).
+    pub fn toggle_bookmark(
+        &self,
+        title: String,
+        url: String,
+        folder: Option<String>,
+    ) -> Result<Option<BookmarkEntry>> {
+        if self.is_bookmarked(&url) {
+            self.remove_bookmark_by_url(&url)?;
+            Ok(None)
+        } else {
+            let effective_folder = folder.unwrap_or_else(|| DEFAULT_BOOKMARK_FOLDER.to_string());
+            let entry = self.add_bookmark_in_folder(title, url, effective_folder, true)?;
+            Ok(Some(entry))
+        }
+    }
+
+    /// Updates an existing bookmark's title, URL, folder, and pinned flag by ID.
+    pub fn update_bookmark(
+        &self,
+        id: &str,
+        title: String,
+        url: String,
+        folder: String,
+        pinned: bool,
+    ) -> Result<Option<BookmarkEntry>> {
+        let mut list = self.list_bookmarks();
+        let mut updated = None;
+        for entry in &mut list {
+            if entry.id == id {
+                let clean_url = url.trim().to_string();
+                entry.title = if title.trim().is_empty() {
+                    clean_url.clone()
+                } else {
+                    title.trim().to_string()
+                };
+                entry.url = clean_url;
+                entry.folder = normalize_folder_name(&folder);
+                entry.pinned = pinned;
+                updated = Some(entry.clone());
+                break;
+            }
+        }
+        if updated.is_some() {
+            self.bookmarks.set_typed("entries", &list)?;
+            self.bookmarks.save()?;
+        }
+        Ok(updated)
+    }
+
+    /// Updates only the `pinned` flag for the bookmark with `id`.
+    pub fn set_bookmark_pinned(&self, id: &str, pinned: bool) -> Result<bool> {
+        let mut list = self.list_bookmarks();
+        let mut found = false;
+        for entry in &mut list {
+            if entry.id == id {
+                entry.pinned = pinned;
+                found = true;
+                break;
+            }
+        }
+        if found {
+            self.bookmarks.set_typed("entries", &list)?;
+            self.bookmarks.save()?;
+        }
+        Ok(found)
+    }
+
+    /// Removes a bookmark by its unique ID.
+    pub fn remove_bookmark_by_id(&self, id: &str) -> Result<bool> {
+        let mut list = self.list_bookmarks();
+        let before = list.len();
+        list.retain(|b| b.id != id);
+        if list.len() == before {
+            return Ok(false);
+        }
+        self.bookmarks.set_typed("entries", &list)?;
+        self.bookmarks.save()?;
+        Ok(true)
+    }
+
+    /// Removes all bookmarks matching `url` (normalized URL comparison).
+    pub fn remove_bookmark_by_url(&self, url: &str) -> Result<bool> {
+        let target = normalize_bookmark_url(url);
+        let mut list = self.list_bookmarks();
+        let before = list.len();
+        list.retain(|b| normalize_bookmark_url(&b.url) != target);
+        if list.len() == before {
+            return Ok(false);
+        }
+        self.bookmarks.set_typed("entries", &list)?;
+        self.bookmarks.save()?;
+        Ok(true)
+    }
+
+    /// Returns a sorted, deduplicated list of bookmark folder names (with `"Bookmarks Bar"` first).
+    pub fn list_bookmark_folders(&self) -> Vec<String> {
+        let mut folders: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        folders.insert(DEFAULT_BOOKMARK_FOLDER.to_string());
+        for entry in self.list_bookmarks() {
+            let folder = normalize_folder_name(&entry.folder);
+            if !folder.is_empty() {
+                folders.insert(folder);
+            }
+        }
+        let mut out = Vec::with_capacity(folders.len());
+        if folders.remove(DEFAULT_BOOKMARK_FOLDER) {
+            out.push(DEFAULT_BOOKMARK_FOLDER.to_string());
+        }
+        out.extend(folders);
+        out
+    }
+
+    /// Exports all bookmarks in standard Netscape Bookmark File HTML format.
+    pub fn export_bookmarks_html(&self) -> String {
+        let bookmarks = self.list_bookmarks();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+
+        let mut grouped: BTreeMap<String, Vec<&BookmarkEntry>> = BTreeMap::new();
+        for bm in &bookmarks {
+            let folder = normalize_folder_name(&bm.folder);
+            grouped.entry(folder).or_default().push(bm);
+        }
+
+        let mut out = String::from(
+            "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n\
+             <!-- This is an automatically generated file.\n\
+                  It will be read and overwritten.\n\
+                  DO NOT EDIT! -->\n\
+             <META HTTP-EQUIV=\"Content-Type\" CONTENT=\"text/html; charset=UTF-8\">\n\
+             <TITLE>Bookmarks</TITLE>\n\
+             <H1>Bookmarks</H1>\n\
+             <DL><p>\n",
+        );
+
+        // Always emit Bookmarks Bar first when present.
+        if let Some(bar_items) = grouped.remove(DEFAULT_BOOKMARK_FOLDER) {
+            out.push_str(&format!(
+                "    <DT><H3 ADD_DATE=\"{now}\" LAST_MODIFIED=\"{now}\" PERSONAL_TOOLBAR_FOLDER=\"true\">{}</H3>\n    <DL><p>\n",
+                escape_html_text(DEFAULT_BOOKMARK_FOLDER),
+            ));
+            for bm in bar_items {
+                out.push_str(&format!(
+                    "        <DT><A HREF=\"{}\" ADD_DATE=\"{}\" DATA-PINNED=\"{}\">{}</A>\n",
+                    escape_html_text(&bm.url),
+                    bm.created_at_unix,
+                    bm.pinned,
+                    escape_html_text(&bm.title),
+                ));
+            }
+            out.push_str("    </DL><p>\n");
+        }
+
+        for (folder, items) in grouped {
+            if folder.is_empty() {
+                for bm in items {
+                    out.push_str(&format!(
+                        "    <DT><A HREF=\"{}\" ADD_DATE=\"{}\" DATA-PINNED=\"{}\">{}</A>\n",
+                        escape_html_text(&bm.url),
+                        bm.created_at_unix,
+                        bm.pinned,
+                        escape_html_text(&bm.title),
+                    ));
+                }
+            } else {
+                out.push_str(&format!(
+                    "    <DT><H3 ADD_DATE=\"{now}\" LAST_MODIFIED=\"{now}\">{}</H3>\n    <DL><p>\n",
+                    escape_html_text(&folder),
+                ));
+                for bm in items {
+                    out.push_str(&format!(
+                        "        <DT><A HREF=\"{}\" ADD_DATE=\"{}\" DATA-PINNED=\"{}\">{}</A>\n",
+                        escape_html_text(&bm.url),
+                        bm.created_at_unix,
+                        bm.pinned,
+                        escape_html_text(&bm.title),
+                    ));
+                }
+                out.push_str("    </DL><p>\n");
+            }
+        }
+
+        out.push_str("</DL><p>\n");
+        out
+    }
+
+    /// Imports bookmarks from standard Netscape Bookmark File HTML format.
+    ///
+    /// Preserves folder hierarchy, skips unsafe `javascript:`/`vbscript:` entries and
+    /// duplicate URLs, persists to the encrypted bookmarks store, and returns the count
+    /// of newly imported bookmarks.
+    pub fn import_bookmarks_html(&self, html: &str) -> Result<usize> {
+        let parsed = parse_netscape_bookmarks_html(html);
+        if parsed.is_empty() {
+            return Ok(0);
+        }
+
+        let mut list = self.list_bookmarks();
+        let mut seen: std::collections::HashSet<String> =
+            list.iter().map(|b| normalize_bookmark_url(&b.url)).collect();
+
+        let mut imported = 0usize;
+        for candidate in parsed {
+            let norm = normalize_bookmark_url(&candidate.url);
+            if norm.is_empty() || !seen.insert(norm) {
+                continue;
+            }
+            list.push(candidate);
+            imported += 1;
+        }
+
+        if imported > 0 {
+            self.bookmarks.set_typed("entries", &list)?;
+            self.bookmarks.save()?;
+        }
+        Ok(imported)
+    }
+
+    /// Returns the persisted Bookmarks Bar visibility preference (`None` if never explicitly set).
+    pub fn bookmarks_bar_visible(&self) -> Option<bool> {
+        self.settings
+            .get_typed::<bool>("bookmarks_bar_visible")
+            .ok()
+            .flatten()
+    }
+
+    /// Persists the Bookmarks Bar visibility preference in the encrypted settings store.
+    pub fn set_bookmarks_bar_visible(&self, visible: bool) {
+        let _ = self.settings.set_typed("bookmarks_bar_visible", &visible);
+        if !self.is_incognito {
+            let _ = self.settings.save();
+        }
     }
 
     /// Switches the active theme and persists the choice in encrypted settings.
@@ -794,6 +1122,277 @@ fn ext_storage_key_name(ext_id: &str, area: StorageArea) -> String {
     format!("ext:{ext_id}:{}", area.as_str())
 }
 
+/// Normalizes a bookmark URL for reliable equality & deduplication comparisons.
+pub fn normalize_bookmark_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    Url::parse(trimmed)
+        .map(|u| u.as_str().to_string())
+        .unwrap_or_else(|_| trimmed.to_string())
+}
+
+fn normalize_folder_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        DEFAULT_BOOKMARK_FOLDER.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn escape_html_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn unescape_html_entities(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(amp_idx) = rest.find('&') {
+        out.push_str(&rest[..amp_idx]);
+        let after_amp = &rest[amp_idx + 1..];
+        if let Some(semi_idx) = after_amp.find(';') {
+            let entity = &after_amp[..semi_idx];
+            let decoded = match entity {
+                "amp" => Some("&".to_string()),
+                "lt" => Some("<".to_string()),
+                "gt" => Some(">".to_string()),
+                "quot" => Some("\"".to_string()),
+                "apos" | "#39" | "#x27" | "#X27" => Some("'".to_string()),
+                "nbsp" => Some(" ".to_string()),
+                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                    u32::from_str_radix(&entity[2..], 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                        .map(|c| c.to_string())
+                }
+                _ if entity.starts_with('#') => entity[1..]
+                    .parse::<u32>()
+                    .ok()
+                    .and_then(char::from_u32)
+                    .map(|c| c.to_string()),
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push_str(&ch);
+                rest = &after_amp[semi_idx + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after_amp;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Extracts an HTML attribute value (case-insensitive attribute name) from an opening tag's attributes slice.
+fn extract_html_attr(attrs: &str, attr_name: &str) -> Option<String> {
+    let bytes = attrs.as_bytes();
+    let target = attr_name.to_ascii_lowercase();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'>'
+        {
+            i += 1;
+        }
+        let name = attrs[name_start..i].to_ascii_lowercase();
+
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let val = if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let quote = bytes[i];
+                i += 1;
+                let v_start = i;
+                while i < bytes.len() && bytes[i] != quote {
+                    i += 1;
+                }
+                let v = &attrs[v_start..i];
+                if i < bytes.len() && bytes[i] == quote {
+                    i += 1;
+                }
+                Some(v)
+            } else {
+                let v_start = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                    i += 1;
+                }
+                Some(&attrs[v_start..i])
+            }
+        } else {
+            None
+        };
+
+        if name == target {
+            return val.map(unescape_html_entities);
+        }
+    }
+    None
+}
+
+/// Parses standard Netscape Bookmark File HTML (Chrome/Firefox/Safari/Astralis format)
+/// into [`BookmarkEntry`] records preserving folder hierarchy and timestamps.
+pub fn parse_netscape_bookmarks_html(html: &str) -> Vec<BookmarkEntry> {
+    let mut results = Vec::new();
+    let mut folder_stack: Vec<(String, bool)> = Vec::new();
+    let mut pending_folder: Option<(String, bool)> = None;
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+
+    let mut pos = 0usize;
+    while let Some(rel_lt) = html[pos..].find('<') {
+        let lt = pos + rel_lt;
+        let Some(rel_gt) = html[lt + 1..].find('>') else {
+            break;
+        };
+        let gt = lt + 1 + rel_gt;
+        let tag_content = html[lt + 1..gt].trim();
+        pos = gt + 1;
+
+        if tag_content.is_empty() || tag_content.starts_with('!') || tag_content.starts_with('?') {
+            continue;
+        }
+
+        let is_closing = tag_content.starts_with('/');
+        let tag_body = if is_closing {
+            tag_content[1..].trim()
+        } else {
+            tag_content
+        };
+        let (raw_tag_name, attrs) = match tag_body.find(|c: char| c.is_ascii_whitespace()) {
+            Some(idx) => (&tag_body[..idx], &tag_body[idx..]),
+            None => (tag_body, ""),
+        };
+        let tag_name = raw_tag_name.to_ascii_lowercase();
+
+        match (is_closing, tag_name.as_str()) {
+            (false, "h3") => {
+                // Capture folder title until matching `</h3>` (case-insensitive).
+                let rest = &html[pos..];
+                let end_idx = find_closing_tag_ci(rest, "h3").unwrap_or(rest.len());
+                let raw_name = rest[..end_idx].trim();
+                let folder_name = unescape_html_entities(raw_name);
+                let is_toolbar = extract_html_attr(attrs, "personal_toolbar_folder")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+                    || folder_name.eq_ignore_ascii_case(DEFAULT_BOOKMARK_FOLDER);
+                if !folder_name.is_empty() {
+                    pending_folder = Some((folder_name, is_toolbar));
+                }
+            }
+            (false, "dl") => {
+                if let Some(folder) = pending_folder.take() {
+                    folder_stack.push(folder);
+                } else {
+                    // Top-level `<DL>` container before any `<H3>`.
+                    folder_stack.push((String::new(), false));
+                }
+            }
+            (true, "dl") => {
+                folder_stack.pop();
+            }
+            (false, "a") => {
+                let Some(href) = extract_html_attr(attrs, "href") else {
+                    continue;
+                };
+                let href = href.trim().to_string();
+                let lower_href = href.to_ascii_lowercase();
+                if href.is_empty()
+                    || lower_href.starts_with("javascript:")
+                    || lower_href.starts_with("vbscript:")
+                {
+                    continue;
+                }
+
+                let rest = &html[pos..];
+                let end_idx = find_closing_tag_ci(rest, "a").unwrap_or(0);
+                let title_raw = rest[..end_idx].trim();
+                let title = {
+                    let unescaped = unescape_html_entities(title_raw);
+                    if unescaped.is_empty() {
+                        href.clone()
+                    } else {
+                        unescaped
+                    }
+                };
+
+                let created_at_unix = extract_html_attr(attrs, "add_date")
+                    .and_then(|s| s.trim().parse::<i64>().ok())
+                    .unwrap_or(now);
+
+                let active_folder = folder_stack
+                    .iter()
+                    .rev()
+                    .find(|(name, _)| !name.is_empty())
+                    .cloned();
+                let (folder, in_toolbar) = match active_folder {
+                    Some((name, is_bar)) => (name, is_bar),
+                    None => (DEFAULT_BOOKMARK_FOLDER.to_string(), true),
+                };
+
+                let pinned = match extract_html_attr(attrs, "data-pinned") {
+                    Some(v) => v.eq_ignore_ascii_case("true"),
+                    None => in_toolbar || folder.eq_ignore_ascii_case(DEFAULT_BOOKMARK_FOLDER),
+                };
+
+                results.push(BookmarkEntry {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    title,
+                    url: href,
+                    created_at_unix,
+                    folder,
+                    pinned,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    results
+}
+
+fn find_closing_tag_ci(haystack: &str, tag_name: &str) -> Option<usize> {
+    let needle = format!("</{}", tag_name.to_ascii_lowercase());
+    let lower = haystack.to_ascii_lowercase();
+    let idx = lower.find(&needle)?;
+    // Ensure tag ends cleanly with whitespace or `>`.
+    let after = idx + needle.len();
+    if after < lower.len()
+        && (lower.as_bytes()[after] == b'>' || lower.as_bytes()[after].is_ascii_whitespace())
+    {
+        Some(idx)
+    } else {
+        None
+    }
+}
+
 /// Returns the default local profile directory (`<data_local_dir>/astralis/profiles/default`).
 pub fn default_profile_dir() -> PathBuf {
     dirs::data_local_dir()
@@ -940,5 +1539,184 @@ mod tests {
         let url = Url::parse("https://example.com").unwrap();
         profile.record_history(&url, "Example", false);
         assert!(profile.list_history().is_empty());
+    }
+
+    #[test]
+    fn bookmark_entry_deserializes_legacy_json_without_folder_or_pinned() {
+        let legacy_json = r#"{
+            "id": "bm-1",
+            "title": "Servo",
+            "url": "https://servo.org",
+            "created_at_unix": 1700000000
+        }"#;
+        let parsed: BookmarkEntry = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.id, "bm-1");
+        assert_eq!(parsed.title, "Servo");
+        assert_eq!(parsed.folder, DEFAULT_BOOKMARK_FOLDER);
+        assert!(parsed.pinned);
+    }
+
+    #[test]
+    fn bookmarks_crud_folders_pin_toggle_and_remove_by_url() {
+        let profile = BrowserProfile::new_ephemeral().unwrap();
+        assert!(!profile.is_bookmarked("https://rust-lang.org"));
+
+        // Toggle on -> creates pinned entry in Bookmarks Bar.
+        let created = profile
+            .toggle_bookmark("Rust".into(), "https://rust-lang.org".into(), None)
+            .unwrap()
+            .expect("should create bookmark");
+        assert_eq!(created.folder, DEFAULT_BOOKMARK_FOLDER);
+        assert!(created.pinned);
+        assert!(profile.is_bookmarked("https://rust-lang.org/"));
+
+        // Add bookmark in custom folder, unpinned.
+        let dev = profile
+            .add_bookmark_in_folder(
+                "MDN Web Docs".into(),
+                "https://developer.mozilla.org/en-US/".into(),
+                "Reference".into(),
+                false,
+            )
+            .unwrap();
+        assert_eq!(dev.folder, "Reference");
+        assert!(!dev.pinned);
+
+        // Folder listing always has Bookmarks Bar first followed by sorted custom folders.
+        assert_eq!(
+            profile.list_bookmark_folders(),
+            vec!["Bookmarks Bar".to_string(), "Reference".to_string()]
+        );
+
+        // Update bookmark title, folder, and pinned flag.
+        let updated = profile
+            .update_bookmark(
+                &dev.id,
+                "MDN".into(),
+                "https://developer.mozilla.org/".into(),
+                "Web Dev".into(),
+                true,
+            )
+            .unwrap()
+            .expect("should update");
+        assert_eq!(updated.title, "MDN");
+        assert_eq!(updated.folder, "Web Dev");
+        assert!(updated.pinned);
+
+        // Unpin via set_bookmark_pinned.
+        assert!(profile.set_bookmark_pinned(&dev.id, false).unwrap());
+        assert!(!profile.find_bookmark_by_url("https://developer.mozilla.org").unwrap().pinned);
+
+        // Toggle off removes existing bookmark.
+        let toggled_off = profile
+            .toggle_bookmark("Rust".into(), "https://rust-lang.org/".into(), None)
+            .unwrap();
+        assert!(toggled_off.is_none());
+        assert!(!profile.is_bookmarked("https://rust-lang.org"));
+
+        // Remove by URL removes remaining bookmark.
+        assert!(profile.remove_bookmark_by_url("https://developer.mozilla.org/").unwrap());
+        assert!(profile.list_bookmarks().is_empty());
+    }
+
+    #[test]
+    fn bookmarks_netscape_html_export_import_roundtrip() {
+        let src = BrowserProfile::new_ephemeral().unwrap();
+        src.add_bookmark_in_folder(
+            "Rust & Cargo".into(),
+            "https://www.rust-lang.org/?a=1&b=2".into(),
+            "Bookmarks Bar".into(),
+            true,
+        )
+        .unwrap();
+        src.add_bookmark_in_folder(
+            "Servo Engine".into(),
+            "https://servo.org/".into(),
+            "Browsers".into(),
+            false,
+        )
+        .unwrap();
+        src.add_bookmark_in_folder(
+            "Wasm <Features>".into(),
+            "https://webassembly.org/features/".into(),
+            "Browsers".into(),
+            true,
+        )
+        .unwrap();
+
+        let html = src.export_bookmarks_html();
+        assert!(html.contains("<!DOCTYPE NETSCAPE-Bookmark-file-1>"));
+        assert!(html.contains("PERSONAL_TOOLBAR_FOLDER=\"true\""));
+        assert!(html.contains("Rust &amp; Cargo"));
+        assert!(html.contains("Wasm &lt;Features&gt;"));
+
+        let dst = BrowserProfile::new_ephemeral().unwrap();
+        let count = dst.import_bookmarks_html(&html).unwrap();
+        assert_eq!(count, 3);
+
+        // Re-importing the same file should skip duplicates.
+        assert_eq!(dst.import_bookmarks_html(&html).unwrap(), 0);
+
+        let imported = dst.list_bookmarks();
+        assert_eq!(imported.len(), 3);
+        let rust = dst
+            .find_bookmark_by_url("https://www.rust-lang.org/?a=1&b=2")
+            .unwrap();
+        assert_eq!(rust.title, "Rust & Cargo");
+        assert_eq!(rust.folder, "Bookmarks Bar");
+        assert!(rust.pinned);
+
+        let servo = dst.find_bookmark_by_url("https://servo.org/").unwrap();
+        assert_eq!(servo.folder, "Browsers");
+        assert!(!servo.pinned);
+
+        let wasm = dst
+            .find_bookmark_by_url("https://webassembly.org/features/")
+            .unwrap();
+        assert_eq!(wasm.title, "Wasm <Features>");
+        assert_eq!(wasm.folder, "Browsers");
+        assert!(wasm.pinned);
+
+        // Unsafe javascript: links must be skipped on import.
+        let unsafe_html = r#"<DL><DT><A HREF="javascript:alert(1)">Evil</A><DT><A HREF="https://safe.example/">Safe</A></DL>"#;
+        assert_eq!(dst.import_bookmarks_html(unsafe_html).unwrap(), 1);
+        assert!(dst.is_bookmarked("https://safe.example/"));
+        assert!(!dst.is_bookmarked("javascript:alert(1)"));
+    }
+
+    #[test]
+    fn history_clear_remove_and_title_update() {
+        let tmp = TempDir::new().unwrap();
+        let profile = BrowserProfile::open_at(
+            tmp.path().join("hist_prof"),
+            tmp.path().join("hist_cfg"),
+        )
+        .unwrap();
+
+        let u1 = Url::parse("https://example.com/one").unwrap();
+        let u2 = Url::parse("https://example.com/two").unwrap();
+        profile.record_history(&u1, "", false);
+        profile.update_latest_history_title(&u1, "Page One", false);
+        profile.record_history(&u2, "Page Two", false);
+
+        let entries = profile.list_history();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].title, "Page One");
+        assert_eq!(entries[1].title, "Page Two");
+
+        assert!(
+            profile
+                .remove_history_entry(&entries[0].url, entries[0].visited_at_unix)
+                .unwrap()
+        );
+        assert_eq!(profile.list_history().len(), 1);
+
+        profile.clear_history().unwrap();
+        assert!(profile.list_history().is_empty());
+
+        // Verify bookmarks bar preference persistence.
+        assert_eq!(profile.bookmarks_bar_visible(), None);
+        profile.set_bookmarks_bar_visible(true);
+        assert_eq!(profile.bookmarks_bar_visible(), Some(true));
     }
 }

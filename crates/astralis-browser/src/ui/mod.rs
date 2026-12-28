@@ -3,6 +3,7 @@
 
 pub mod app;
 pub mod chrome;
+pub mod devtools;
 pub mod input;
 
 use anyhow::Result;

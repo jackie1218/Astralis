@@ -131,6 +131,10 @@ pub struct CliArgs {
     #[arg(long = "webdriver", value_name = "PORT")]
     pub webdriver: Option<u16>,
 
+    /// Start Servo's remote DevTools server listening on `127.0.0.1:<PORT>`.
+    #[arg(long = "devtools", value_name = "PORT")]
+    pub devtools: Option<u16>,
+
     /// Exit immediately on internal Servo thread failure instead of showing a crash page.
     #[arg(short = 'f', long = "hard-fail")]
     pub hard_fail: bool,
@@ -266,6 +270,11 @@ impl CliArgs {
             network_http_cache_enabled: true,
             ..Default::default()
         };
+
+        if let Some(port) = self.devtools {
+            prefs.devtools_server_enabled = true;
+            prefs.devtools_server_listen_address = format!("127.0.0.1:{port}");
+        }
 
         if self.enable_experimental_web_platform_features {
             for key in EXPERIMENTAL_PREFS {
@@ -469,5 +478,22 @@ mod tests {
         assert!(parse_window_size("1024").is_err());
         assert!(parse_window_size("abcxdef").is_err());
         assert_eq!(parse_window_size("800X600").unwrap(), (800, 600));
+    }
+
+    #[test]
+    fn parses_devtools_port_and_configures_servo_preferences() {
+        let default_args = CliArgs::try_parse_from(["astralis"]).unwrap();
+        assert_eq!(default_args.devtools, None);
+        let default_prefs = default_args.build_servo_preferences().unwrap();
+        assert!(!default_prefs.devtools_server_enabled);
+
+        let args = CliArgs::try_parse_from(["astralis", "--devtools", "6080"]).unwrap();
+        assert_eq!(args.devtools, Some(6080));
+        let prefs = args.build_servo_preferences().unwrap();
+        assert!(prefs.devtools_server_enabled);
+        assert_eq!(prefs.devtools_server_listen_address, "127.0.0.1:6080");
+
+        // Invalid port should fail cleanly.
+        assert!(CliArgs::try_parse_from(["astralis", "--devtools", "not-a-port"]).is_err());
     }
 }

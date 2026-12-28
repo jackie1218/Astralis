@@ -39,6 +39,7 @@ pub enum BrowserShortcut {
     NewTab,
     NewPrivateTab,
     CloseTab,
+    ReopenClosedTab,
     FocusOmnibox,
     Reload,
     Back,
@@ -46,6 +47,14 @@ pub enum BrowserShortcut {
     ZoomIn,
     ZoomOut,
     ZoomReset,
+    ToggleBookmark,
+    ToggleBookmarksBar,
+    ToggleBookmarksDrawer,
+    ToggleHistoryDrawer,
+    FindInPage,
+    ViewSource,
+    ToggleDevTools,
+    ToggleDevToolsConsole,
     TogglePasswordsDrawer,
     ToggleExtensionsDrawer,
     ToggleSettingsDrawer,
@@ -68,6 +77,8 @@ pub fn match_browser_shortcut(key_event: &KeyboardEvent) -> Option<BrowserShortc
     ShortcutMatcher::from_event(key_event.event.clone())
         .shortcut(CMD_OR_CONTROL, 't', || matched = Some(BrowserShortcut::NewTab))
         .shortcut(CMD_OR_CONTROL, 'T', || matched = Some(BrowserShortcut::NewTab))
+        .shortcut(cmd_shift, 't', || matched = Some(BrowserShortcut::ReopenClosedTab))
+        .shortcut(cmd_shift, 'T', || matched = Some(BrowserShortcut::ReopenClosedTab))
         .shortcut(cmd_shift, 'n', || matched = Some(BrowserShortcut::NewPrivateTab))
         .shortcut(cmd_shift, 'N', || matched = Some(BrowserShortcut::NewPrivateTab))
         .shortcut(CMD_OR_CONTROL, 'w', || matched = Some(BrowserShortcut::CloseTab))
@@ -87,6 +98,25 @@ pub fn match_browser_shortcut(key_event: &KeyboardEvent) -> Option<BrowserShortc
         .shortcut(cmd_shift, '+', || matched = Some(BrowserShortcut::ZoomIn))
         .shortcut(CMD_OR_CONTROL, '-', || matched = Some(BrowserShortcut::ZoomOut))
         .shortcut(CMD_OR_CONTROL, '0', || matched = Some(BrowserShortcut::ZoomReset))
+        .shortcut(CMD_OR_CONTROL, 'd', || matched = Some(BrowserShortcut::ToggleBookmark))
+        .shortcut(CMD_OR_CONTROL, 'D', || matched = Some(BrowserShortcut::ToggleBookmark))
+        .shortcut(cmd_shift, 'b', || matched = Some(BrowserShortcut::ToggleBookmarksBar))
+        .shortcut(cmd_shift, 'B', || matched = Some(BrowserShortcut::ToggleBookmarksBar))
+        .shortcut(cmd_shift, 'o', || matched = Some(BrowserShortcut::ToggleBookmarksDrawer))
+        .shortcut(cmd_shift, 'O', || matched = Some(BrowserShortcut::ToggleBookmarksDrawer))
+        .shortcut(CMD_OR_CONTROL, 'h', || matched = Some(BrowserShortcut::ToggleHistoryDrawer))
+        .shortcut(CMD_OR_CONTROL, 'H', || matched = Some(BrowserShortcut::ToggleHistoryDrawer))
+        .shortcut(CMD_OR_CONTROL, 'f', || matched = Some(BrowserShortcut::FindInPage))
+        .shortcut(CMD_OR_CONTROL, 'F', || matched = Some(BrowserShortcut::FindInPage))
+        .shortcut(CMD_OR_CONTROL, 'u', || matched = Some(BrowserShortcut::ViewSource))
+        .shortcut(CMD_OR_CONTROL, 'U', || matched = Some(BrowserShortcut::ViewSource))
+        .shortcut(Modifiers::empty(), Key::Named(NamedKey::F12), || {
+            matched = Some(BrowserShortcut::ToggleDevTools);
+        })
+        .shortcut(cmd_shift, 'i', || matched = Some(BrowserShortcut::ToggleDevTools))
+        .shortcut(cmd_shift, 'I', || matched = Some(BrowserShortcut::ToggleDevTools))
+        .shortcut(cmd_shift, 'j', || matched = Some(BrowserShortcut::ToggleDevToolsConsole))
+        .shortcut(cmd_shift, 'J', || matched = Some(BrowserShortcut::ToggleDevToolsConsole))
         .shortcut(cmd_shift, 'p', || {
             matched = Some(BrowserShortcut::TogglePasswordsDrawer);
         })
@@ -436,5 +466,72 @@ fn code_from_winit(key_event: &KeyEvent) -> Code {
         KeyCode::SuperRight => Code::MetaRight,
         KeyCode::Tab => Code::Tab,
         _ => Code::Unidentified,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kb(mods: Modifiers, key: Key) -> KeyboardEvent {
+        KeyboardEvent::new_without_event(
+            KeyState::Down,
+            key,
+            Code::Unidentified,
+            Location::Standard,
+            mods,
+            false,
+            false,
+        )
+    }
+
+    #[test]
+    fn matches_bookmarks_find_devtools_and_tab_shortcuts() {
+        let cmd_shift = CMD_OR_CONTROL | Modifiers::SHIFT;
+
+        assert_eq!(
+            match_browser_shortcut(&kb(CMD_OR_CONTROL, Key::Character("d".into()))),
+            Some(BrowserShortcut::ToggleBookmark)
+        );
+        assert_eq!(
+            match_browser_shortcut(&kb(cmd_shift, Key::Character("B".into()))),
+            Some(BrowserShortcut::ToggleBookmarksBar)
+        );
+        assert_eq!(
+            match_browser_shortcut(&kb(cmd_shift, Key::Character("O".into()))),
+            Some(BrowserShortcut::ToggleBookmarksDrawer)
+        );
+        assert_eq!(
+            match_browser_shortcut(&kb(CMD_OR_CONTROL, Key::Character("h".into()))),
+            Some(BrowserShortcut::ToggleHistoryDrawer)
+        );
+        assert_eq!(
+            match_browser_shortcut(&kb(CMD_OR_CONTROL, Key::Character("f".into()))),
+            Some(BrowserShortcut::FindInPage)
+        );
+        assert_eq!(
+            match_browser_shortcut(&kb(CMD_OR_CONTROL, Key::Character("u".into()))),
+            Some(BrowserShortcut::ViewSource)
+        );
+        assert_eq!(
+            match_browser_shortcut(&kb(cmd_shift, Key::Character("T".into()))),
+            Some(BrowserShortcut::ReopenClosedTab)
+        );
+        assert_eq!(
+            match_browser_shortcut(&kb(Modifiers::empty(), Key::Named(NamedKey::F12))),
+            Some(BrowserShortcut::ToggleDevTools)
+        );
+        assert_eq!(
+            match_browser_shortcut(&kb(cmd_shift, Key::Character("I".into()))),
+            Some(BrowserShortcut::ToggleDevTools)
+        );
+        assert_eq!(
+            match_browser_shortcut(&kb(cmd_shift, Key::Character("J".into()))),
+            Some(BrowserShortcut::ToggleDevToolsConsole)
+        );
+        assert_eq!(
+            match_browser_shortcut(&kb(CMD_OR_CONTROL, Key::Character("t".into()))),
+            Some(BrowserShortcut::NewTab)
+        );
     }
 }

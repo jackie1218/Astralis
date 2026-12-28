@@ -37,10 +37,20 @@ use crate::profile::BrowserProfile;
 /// Custom HTTP request header carrying base64url-encoded JSON RPC payloads.
 pub const RPC_PAYLOAD_HEADER: &str = "x-astralis-rpc-payload";
 
+/// Captured page HTML source stored temporarily for `astralis://source?id=<id>` tabs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewSourceDocument {
+    pub url: String,
+    pub html: String,
+}
+
+const MAX_VIEW_SOURCE_DOCS: usize = 24;
+
 /// Shared runtime context consulted by custom protocol handlers on Servo's networking threads.
 #[derive(Default)]
 pub struct RpcContext {
     private_webviews: RwLock<HashSet<WebViewId>>,
+    view_sources: RwLock<Vec<(String, ViewSourceDocument)>>,
 }
 
 impl RpcContext {
@@ -58,6 +68,28 @@ impl RpcContext {
 
     pub fn is_webview_private(&self, id: Option<WebViewId>) -> bool {
         id.is_some_and(|wv| self.private_webviews.read().contains(&wv))
+    }
+
+    /// Stores captured HTML source for View Source (`Ctrl/Cmd+U`) and returns its lookup ID.
+    pub fn store_view_source(&self, url: String, html: String) -> String {
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut guard = self.view_sources.write();
+        guard.push((id.clone(), ViewSourceDocument { url, html }));
+        if guard.len() > MAX_VIEW_SOURCE_DOCS {
+            let drain = guard.len() - MAX_VIEW_SOURCE_DOCS;
+            guard.drain(0..drain);
+        }
+        id
+    }
+
+    /// Retrieves a stored View Source document by ID.
+    pub fn get_view_source(&self, id: &str) -> Option<ViewSourceDocument> {
+        self.view_sources
+            .read()
+            .iter()
+            .rev()
+            .find(|(doc_id, _)| doc_id == id)
+            .map(|(_, doc)| doc.clone())
     }
 }
 
@@ -122,7 +154,13 @@ impl ProtocolHandler for AstralisProtocolHandler {
             || self.rpc_ctx.is_webview_private(request.target_webview_id)
             || page.eq_ignore_ascii_case("incognito");
 
-        let html = render_internal_page(&self.profile, &page, url.as_url().query(), is_incognito);
+        let html = render_internal_page_with_ctx(
+            &self.profile,
+            Some(&self.rpc_ctx),
+            &page,
+            url.as_url().query(),
+            is_incognito,
+        );
         let mut response = Response::new(url, ResourceFetchTiming::new(request.timing_type()));
         response.status = HttpStatus::from(StatusCode::OK);
         response.headers.insert(
@@ -853,6 +891,17 @@ pub fn render_internal_page(
     query: Option<&str>,
     is_incognito: bool,
 ) -> String {
+    render_internal_page_with_ctx(profile, None, page, query, is_incognito)
+}
+
+/// Generates HTML for `astralis://` internal pages with optional [`RpcContext`] (used by `astralis://source`).
+pub fn render_internal_page_with_ctx(
+    profile: &BrowserProfile,
+    rpc_ctx: Option<&RpcContext>,
+    page: &str,
+    query: Option<&str>,
+    is_incognito: bool,
+) -> String {
     let css_vars = profile.themes.read().to_css_variables(is_incognito);
     let active_theme_name = profile.themes.read().active_theme().name.clone();
     let version = crate::VERSION;
@@ -892,6 +941,272 @@ pub fn render_internal_page(
                 ),
             )
         }
+        "bookmarks" => {
+            let bookmarks = profile.list_bookmarks();
+            let folders = profile.list_bookmark_folders();
+            let mut folder_pills = String::from(
+                r#"<button class="filter-pill active" data-folder="__all__" type="button">All</button>"#,
+            );
+            for folder in &folders {
+                folder_pills.push_str(&format!(
+                    r#"<button class="filter-pill" data-folder="{}" type="button">{}</button>"#,
+                    escape_html(folder),
+                    escape_html(folder),
+                ));
+            }
+
+            let mut groups_html = String::new();
+            for folder in &folders {
+                let items: Vec<_> = bookmarks
+                    .iter()
+                    .filter(|b| {
+                        let f = if b.folder.trim().is_empty() {
+                            crate::profile::DEFAULT_BOOKMARK_FOLDER
+                        } else {
+                            b.folder.trim()
+                        };
+                        f == folder
+                    })
+                    .collect();
+                if items.is_empty() {
+                    continue;
+                }
+                let mut rows = String::new();
+                for bm in &items {
+                    let pin_badge = if bm.pinned {
+                        r#" <span class="badge">★ Bar</span>"#
+                    } else {
+                        ""
+                    };
+                    let date_str = format_unix_utc_date(bm.created_at_unix);
+                    rows.push_str(&format!(
+                        r#"<tr class="bm-row" data-folder="{}" data-search="{}">
+  <td><a href="{}"><strong>{}</strong></a>{pin_badge}</td>
+  <td class="muted"><code>{}</code></td>
+  <td class="muted" style="white-space:nowrap">{}</td>
+</tr>"#,
+                        escape_html(folder),
+                        escape_html(&format!("{} {} {}", bm.title, bm.url, folder).to_ascii_lowercase()),
+                        escape_html(&bm.url),
+                        escape_html(&bm.title),
+                        escape_html(&bm.url),
+                        escape_html(&date_str),
+                    ));
+                }
+                groups_html.push_str(&format!(
+                    r#"<div class="card bm-group" data-folder="{}" style="margin-bottom:16px">
+  <div class="row"><h3>📁 {}</h3><span class="muted">{} bookmark(s)</span></div>
+  <table><thead><tr><th>Title</th><th>URL</th><th>Added</th></tr></thead><tbody>{}</tbody></table>
+</div>"#,
+                    escape_html(folder),
+                    escape_html(folder),
+                    items.len(),
+                    rows,
+                ));
+            }
+
+            if groups_html.is_empty() {
+                groups_html.push_str(
+                    r#"<div class="card"><p class="muted">No bookmarks saved yet. Press <kbd>Ctrl+D</kbd> (or click the ☆ star in the address bar) to bookmark any page, or open the Bookmarks drawer (<kbd>Ctrl+Shift+O</kbd>) to import Netscape HTML bookmarks.</p></div>"#,
+                );
+            }
+
+            (
+                "Bookmarks — Astralis".to_string(),
+                format!(
+                    r#"<section class="hero">
+  <span class="pill">Encrypted Bookmarks · {} saved</span>
+  <h1>Bookmarks</h1>
+  <p>Stored encrypted in your Astralis profile. Toggle the Bookmarks Bar with <kbd>Ctrl+Shift+B</kbd> or manage folders in the Bookmarks side drawer.</p>
+</section>
+<div class="controls">
+  <input id="bm-search" class="search-input" type="search" placeholder="Search bookmarks by title, URL, or folder…">
+  <div class="pill-row">{folder_pills}</div>
+</div>
+<div id="bm-groups">{groups_html}</div>
+<script>
+(function() {{
+  var search = document.getElementById('bm-search');
+  var pills = Array.prototype.slice.call(document.querySelectorAll('.filter-pill'));
+  var activeFolder = '__all__';
+  function applyFilter() {{
+    var q = (search && search.value || '').trim().toLowerCase();
+    var groups = document.querySelectorAll('.bm-group');
+    for (var i = 0; i < groups.length; i++) {{
+      var g = groups[i];
+      var gFolder = g.getAttribute('data-folder') || '';
+      var folderOk = activeFolder === '__all__' || gFolder === activeFolder;
+      var rows = g.querySelectorAll('.bm-row');
+      var visibleInGroup = 0;
+      for (var j = 0; j < rows.length; j++) {{
+        var r = rows[j];
+        var hay = r.getAttribute('data-search') || '';
+        var show = folderOk && (!q || hay.indexOf(q) !== -1);
+        r.style.display = show ? '' : 'none';
+        if (show) visibleInGroup++;
+      }}
+      g.style.display = (folderOk && visibleInGroup > 0) ? '' : 'none';
+    }}
+  }}
+  if (search) search.addEventListener('input', applyFilter);
+  for (var k = 0; k < pills.length; k++) {{
+    pills[k].addEventListener('click', function() {{
+      activeFolder = this.getAttribute('data-folder') || '__all__';
+      for (var m = 0; m < pills.length; m++) pills[m].classList.remove('active');
+      this.classList.add('active');
+      applyFilter();
+    }});
+  }}
+}})();
+</script>"#,
+                    bookmarks.len(),
+                ),
+            )
+        }
+        "history" => {
+            let mut entries = profile.list_history();
+            entries.reverse(); // Newest first.
+
+            let mut by_day: Vec<(String, Vec<crate::profile::HistoryEntry>)> = Vec::new();
+            for entry in entries.iter().take(500) {
+                let day = format_unix_utc_date(entry.visited_at_unix);
+                if let Some((last_day, bucket)) = by_day.last_mut()
+                    && *last_day == day
+                {
+                    bucket.push(entry.clone());
+                } else {
+                    by_day.push((day, vec![entry.clone()]));
+                }
+            }
+
+            let mut sections_html = String::new();
+            for (day, bucket) in &by_day {
+                let mut rows = String::new();
+                for item in bucket {
+                    let time_str = format_unix_utc_time(item.visited_at_unix);
+                    rows.push_str(&format!(
+                        r#"<tr class="hist-row" data-search="{}">
+  <td class="muted" style="white-space:nowrap"><code>{}</code></td>
+  <td><a href="{}"><strong>{}</strong></a></td>
+  <td class="muted"><code>{}</code></td>
+</tr>"#,
+                        escape_html(&format!("{} {}", item.title, item.url).to_ascii_lowercase()),
+                        escape_html(&time_str),
+                        escape_html(&item.url),
+                        escape_html(&item.title),
+                        escape_html(&item.url),
+                    ));
+                }
+                sections_html.push_str(&format!(
+                    r#"<div class="card hist-group" style="margin-bottom:16px">
+  <div class="row"><h3>🗓 {}</h3><span class="muted">{} visit(s)</span></div>
+  <table><thead><tr><th>UTC Time</th><th>Page</th><th>URL</th></tr></thead><tbody>{}</tbody></table>
+</div>"#,
+                    escape_html(day),
+                    bucket.len(),
+                    rows,
+                ));
+            }
+
+            if sections_html.is_empty() {
+                sections_html.push_str(
+                    r#"<div class="card"><p class="muted">No browsing history recorded yet (private/incognito sessions never record history).</p></div>"#,
+                );
+            }
+
+            (
+                "History — Astralis".to_string(),
+                format!(
+                    r#"<section class="hero">
+  <span class="pill">Encrypted History · {} visits</span>
+  <h1>Browsing History</h1>
+  <p>Encrypted locally inside your Astralis profile. Open the History drawer (<kbd>Ctrl+H</kbd>) to remove individual items or clear history.</p>
+</section>
+<div class="controls">
+  <input id="hist-search" class="search-input" type="search" placeholder="Search history by title or URL…">
+</div>
+<div id="hist-groups">{sections_html}</div>
+<script>
+(function() {{
+  var search = document.getElementById('hist-search');
+  function applyFilter() {{
+    var q = (search && search.value || '').trim().toLowerCase();
+    var groups = document.querySelectorAll('.hist-group');
+    for (var i = 0; i < groups.length; i++) {{
+      var g = groups[i];
+      var rows = g.querySelectorAll('.hist-row');
+      var visible = 0;
+      for (var j = 0; j < rows.length; j++) {{
+        var r = rows[j];
+        var hay = r.getAttribute('data-search') || '';
+        var show = !q || hay.indexOf(q) !== -1;
+        r.style.display = show ? '' : 'none';
+        if (show) visible++;
+      }}
+      g.style.display = visible > 0 ? '' : 'none';
+    }}
+  }}
+  if (search) search.addEventListener('input', applyFilter);
+}})();
+</script>"#,
+                    entries.len(),
+                ),
+            )
+        }
+        "source" => {
+            let mut doc_id = None;
+            if let Some(q) = query {
+                for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {
+                    if k == "id" {
+                        doc_id = Some(v.into_owned());
+                    }
+                }
+            }
+            let maybe_doc = doc_id
+                .as_deref()
+                .and_then(|id| rpc_ctx.and_then(|ctx| ctx.get_view_source(id)));
+
+            match maybe_doc {
+                Some(doc) => {
+                    let line_count = doc.html.lines().count().max(1);
+                    let mut rows = String::new();
+                    for (idx, line) in doc.html.lines().enumerate() {
+                        rows.push_str(&format!(
+                            r#"<tr><td class="ln">{}</td><td class="src-code">{}</td></tr>"#,
+                            idx + 1,
+                            escape_html(line),
+                        ));
+                    }
+                    (
+                        format!("View Source: {}", doc.url),
+                        format!(
+                            r#"<section class="hero">
+  <span class="pill">Page Source · {} lines · {} bytes</span>
+  <h1>View Page Source</h1>
+  <p class="muted">Source URL: <a href="{}"><code>{}</code></a></p>
+</section>
+<div class="card src-wrap">
+  <table class="src-table"><tbody>{}</tbody></table>
+</div>"#,
+                            line_count,
+                            doc.html.len(),
+                            escape_html(&doc.url),
+                            escape_html(&doc.url),
+                            rows,
+                        ),
+                    )
+                }
+                None => (
+                    "View Source — Astralis".to_string(),
+                    r#"<section class="hero">
+  <span class="pill">Page Source</span>
+  <h1>Source Not Available</h1>
+  <p>Press <kbd>Ctrl+U</kbd> on any loaded web page to inspect its live HTML source.</p>
+</section>"#
+                        .to_string(),
+                ),
+            }
+        }
         "incognito" => (
             "Private Browsing — Astralis".to_string(),
             r#"<section class="hero incognito-hero">
@@ -912,14 +1227,17 @@ pub fn render_internal_page(
                 format!(
                     r#"<section class="hero">
   <h1>Astralis Settings</h1>
-  <p>Use the right-hand browser sidebar (<kbd>Ctrl+Shift+P</kbd> Passwords, <kbd>Ctrl+Shift+E</kbd> Extensions, <kbd>Ctrl+,</kbd> Settings) for live interactive controls.</p>
+  <p>Use the right-hand browser sidebar (<kbd>Ctrl+Shift+O</kbd> Bookmarks, <kbd>Ctrl+H</kbd> History, <kbd>Ctrl+Shift+P</kbd> Passwords, <kbd>Ctrl+Shift+E</kbd> Extensions, <kbd>Ctrl+,</kbd> Settings) or <kbd>F12</kbd> DevTools for live interactive controls.</p>
 </section>
 <section class="grid">
+  <div class="card"><h3>Bookmarks &amp; History</h3><p>{} bookmarks · {} history visits.<br><a href="astralis://bookmarks">Bookmarks →</a> · <a href="astralis://history">History →</a></p></div>
   <div class="card"><h3>Appearance</h3><p>Active theme: <strong>{}</strong><br><a href="astralis://themes">Browse installed themes →</a></p></div>
   <div class="card"><h3>Passwords &amp; Passkeys</h3><p>{} logins · {} passkeys stored.<br><a href="astralis://passwords">View vault summary →</a></p></div>
   <div class="card"><h3>Extensions (MV2 / MV3)</h3><p>{} installed extensions.<br><a href="astralis://extensions">Inspect extensions →</a></p></div>
   <div class="card"><h3>Security &amp; Storage</h3><p>HTTPS mode: <code>{:?}</code><br>Encrypted cache: {} entries ({} bytes)<br><a href="astralis://security">Security dashboard →</a></p></div>
 </section>"#,
+                    profile.list_bookmarks().len(),
+                    profile.list_history().len(),
                     escape_html(&active_theme_name),
                     profile.vault.read().passwords().len(),
                     profile.vault.read().passkeys().len(),
@@ -1125,12 +1443,14 @@ pub fn render_internal_page(
             }
             if bm_html.is_empty() {
                 bm_html.push_str(
-                    r#"<a class="tile" href="astralis://about"><strong>About Astralis</strong><span class="muted">astralis://about</span></a>
+                    r#"<a class="tile" href="astralis://bookmarks"><strong>Bookmarks</strong><span class="muted">astralis://bookmarks</span></a>
+<a class="tile" href="astralis://history"><strong>History</strong><span class="muted">astralis://history</span></a>
 <a class="tile" href="astralis://passwords"><strong>Passwords &amp; Passkeys</strong><span class="muted">astralis://passwords</span></a>
 <a class="tile" href="astralis://extensions"><strong>Extensions</strong><span class="muted">astralis://extensions</span></a>
 <a class="tile" href="astralis://themes"><strong>Themes</strong><span class="muted">astralis://themes</span></a>
 <a class="tile" href="astralis://security"><strong>Security</strong><span class="muted">astralis://security</span></a>
-<a class="tile" href="astralis://settings"><strong>Settings</strong><span class="muted">astralis://settings</span></a>"#,
+<a class="tile" href="astralis://settings"><strong>Settings</strong><span class="muted">astralis://settings</span></a>
+<a class="tile" href="astralis://about"><strong>About Astralis</strong><span class="muted">astralis://about</span></a>"#,
                 );
             }
             (
@@ -1139,10 +1459,10 @@ pub fn render_internal_page(
                     r#"<section class="hero">
   <span class="pill">Astralis v{version} · {}</span>
   <h1>Astralis</h1>
-  <p>Fast, encrypted, Servo-powered browsing. Type a URL or search query in the address bar (<kbd>Ctrl+L</kbd>).</p>
+  <p>Fast, encrypted, Servo-powered browsing. Type a URL or search query in the address bar (<kbd>Ctrl+L</kbd>) or open DevTools (<kbd>F12</kbd>).</p>
 </section>
 <section class="tiles">{}</section>
-<footer class="footer muted">HTTPS-First: {:?} · Trackers blocked: {} · Theme: {}</footer>"#,
+<footer class="footer muted"><a href="astralis://bookmarks">Bookmarks</a> · <a href="astralis://history">History</a> · <a href="astralis://settings">Settings</a> · HTTPS-First: {:?} · Trackers blocked: {} · Theme: {}</footer>"#,
                     if is_incognito { "Incognito" } else { "Protected" },
                     bm_html,
                     profile.https_policy.mode(),
@@ -1172,7 +1492,7 @@ body {{
   line-height: 1.5;
 }}
 main {{ max-width: 960px; margin: 0 auto; }}
-.hero {{ margin-bottom: 28px; }}
+.hero {{ margin-bottom: 24px; }}
 .hero h1 {{ margin: 10px 0 8px; font-size: 2rem; letter-spacing: -0.02em; }}
 .hero p {{ margin: 0; color: var(--astralis-text-secondary, #b5bfd4); max-width: 68ch; }}
 .pill {{
@@ -1184,7 +1504,44 @@ main {{ max-width: 960px; margin: 0 auto; }}
   background: var(--astralis-accent, #6366f1);
   color: #ffffff;
 }}
+.badge {{
+  display: inline-block;
+  padding: 1px 7px;
+  margin-left: 6px;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  background: var(--astralis-input-bg, #141824);
+  border: 1px solid var(--astralis-accent, #6366f1);
+  color: var(--astralis-accent, #6366f1);
+}}
 .danger-pill {{ background: var(--astralis-danger, #ef4444); }}
+.controls {{ display: flex; flex-direction: column; gap: 10px; margin-bottom: 20px; }}
+.search-input {{
+  width: 100%;
+  padding: 10px 14px;
+  border-radius: var(--astralis-corner-radius, 8px);
+  border: 1px solid var(--astralis-input-border, #2b3245);
+  background: var(--astralis-input-bg, #141824);
+  color: var(--astralis-text-primary, #eef1f8);
+  font-size: 0.95rem;
+}}
+.search-input:focus {{ outline: none; border-color: var(--astralis-input-focus-border, #6366f1); }}
+.pill-row {{ display: flex; flex-wrap: wrap; gap: 8px; }}
+.filter-pill {{
+  cursor: pointer;
+  padding: 5px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--astralis-border, #2b3245);
+  background: var(--astralis-panel-bg, #1a1e2a);
+  color: var(--astralis-text-secondary, #b5bfd4);
+  font-size: 0.84rem;
+}}
+.filter-pill.active {{
+  background: var(--astralis-accent, #6366f1);
+  border-color: var(--astralis-accent, #6366f1);
+  color: #ffffff;
+}}
 .grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; }}
 .tiles {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; }}
 .card, .tile {{
@@ -1217,6 +1574,17 @@ code, kbd {{
 table {{ width: 100%; border-collapse: collapse; font-size: 0.92rem; }}
 th, td {{ text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--astralis-border, #2b3245); }}
 th {{ color: var(--astralis-text-secondary, #b5bfd4); font-weight: 600; }}
+.src-wrap {{ padding: 0; overflow-x: auto; }}
+.src-table {{ font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.84rem; }}
+.src-table td {{ border-bottom: none; padding: 1px 10px; vertical-align: top; }}
+.src-table .ln {{
+  width: 52px;
+  text-align: right;
+  color: var(--astralis-text-muted, #8b95ad);
+  user-select: none;
+  border-right: 1px solid var(--astralis-border, #2b3245);
+}}
+.src-table .src-code {{ white-space: pre-wrap; word-break: break-word; }}
 .footer {{ margin-top: 32px; text-align: center; }}
 </style>
 </head>
@@ -1228,6 +1596,18 @@ th {{ color: var(--astralis-text-secondary, #b5bfd4); font-weight: 600; }}
 </html>"#,
         escape_html(&title),
     )
+}
+
+fn format_unix_utc_date(ts: i64) -> String {
+    time::OffsetDateTime::from_unix_timestamp(ts)
+        .map(|dt| format!("{:04}-{:02}-{:02}", dt.year(), u8::from(dt.month()), dt.day()))
+        .unwrap_or_else(|_| "Unknown".to_string())
+}
+
+fn format_unix_utc_time(ts: i64) -> String {
+    time::OffsetDateTime::from_unix_timestamp(ts)
+        .map(|dt| format!("{:02}:{:02}:{:02}", dt.hour(), dt.minute(), dt.second()))
+        .unwrap_or_else(|_| "--:--:--".to_string())
 }
 
 fn escape_html(raw: &str) -> String {
@@ -1427,6 +1807,9 @@ mod tests {
         for slug in [
             "newtab",
             "about",
+            "bookmarks",
+            "history",
+            "source",
             "settings",
             "passwords",
             "extensions",
@@ -1447,6 +1830,68 @@ mod tests {
                 "missing theme CSS vars for {slug}"
             );
         }
+    }
+
+    #[test]
+    fn renders_bookmarks_with_folder_grouping_and_search() {
+        let profile = BrowserProfile::new_ephemeral().unwrap();
+        profile
+            .add_bookmark_in_folder(
+                "Servo Docs".into(),
+                "https://servo.org/docs".into(),
+                "Bookmarks Bar".into(),
+                true,
+            )
+            .unwrap();
+        profile
+            .add_bookmark_in_folder(
+                "Rust Book <2024>".into(),
+                "https://doc.rust-lang.org/book/".into(),
+                "Reading".into(),
+                false,
+            )
+            .unwrap();
+
+        let html = render_internal_page(&profile, "bookmarks", None, false);
+        assert!(html.contains("id=\"bm-search\""));
+        assert!(html.contains("data-folder=\"Bookmarks Bar\""));
+        assert!(html.contains("data-folder=\"Reading\""));
+        assert!(html.contains("Servo Docs"));
+        assert!(html.contains("★ Bar"));
+        assert!(html.contains("Rust Book &lt;2024&gt;"));
+    }
+
+    #[test]
+    fn renders_history_and_view_source_safely() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let profile = BrowserProfile::open_at(
+            tmp.path().join("proto_hist"),
+            tmp.path().join("proto_cfg"),
+        )
+        .unwrap();
+        let u = Url::parse("https://webassembly.org/features/").unwrap();
+        profile.record_history(&u, "WebAssembly Features", false);
+
+        let hist_html = render_internal_page(&profile, "history", None, false);
+        assert!(hist_html.contains("id=\"hist-search\""));
+        assert!(hist_html.contains("WebAssembly Features"));
+        assert!(hist_html.contains("https://webassembly.org/features/"));
+
+        let rpc_ctx = RpcContext::new();
+        let doc_id = rpc_ctx.store_view_source(
+            "https://example.com".into(),
+            "<!doctype html>\n<html><script>alert(1)</script></html>".into(),
+        );
+        let src_html = render_internal_page_with_ctx(
+            &profile,
+            Some(&rpc_ctx),
+            "source",
+            Some(&format!("id={doc_id}")),
+            false,
+        );
+        assert!(src_html.contains("View Source: https://example.com"));
+        assert!(!src_html.contains("<script>alert(1)</script>"));
+        assert!(src_html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
     }
 
     #[test]

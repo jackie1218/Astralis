@@ -231,7 +231,7 @@ impl AstralisApp {
             offscreen_ctx.clone(),
         );
 
-        let chrome = BrowserChrome::new(&initial_url);
+        let chrome = BrowserChrome::new(&initial_url, &engine.profile);
         window.request_redraw();
 
         self.state = Some(DesktopState {
@@ -411,7 +411,7 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
         let pointer_in_webview = state
             .chrome
             .is_in_webview(state.last_mouse_logical.x, state.last_mouse_logical.y);
-        let has_modal = has_active_modal(&state.engine);
+        let has_modal = has_active_modal(&state.engine) || state.chrome.has_modal_open();
 
         let egui_consumed = if has_modal
             || !pointer_in_webview
@@ -567,6 +567,10 @@ fn execute_shortcut(state: &mut DesktopState, shortcut: BrowserShortcut) {
                 state.engine.close_tab(wv.id());
             }
         }
+        BrowserShortcut::ReopenClosedTab => {
+            state.chrome.omnibox_dirty = false;
+            state.engine.reopen_closed_tab();
+        }
         BrowserShortcut::FocusOmnibox => {
             state.chrome.focus_omnibox_requested = true;
             state.webview_focused = false;
@@ -607,6 +611,35 @@ fn execute_shortcut(state: &mut DesktopState, shortcut: BrowserShortcut) {
         }
         BrowserShortcut::ZoomReset => {
             state.engine.set_active_zoom(1.0);
+        }
+        BrowserShortcut::ToggleBookmark => {
+            state.chrome.trigger_bookmark_active(&state.engine);
+            state.webview_focused = false;
+        }
+        BrowserShortcut::ToggleBookmarksBar => {
+            state.chrome.toggle_bookmarks_bar(&state.engine.profile);
+        }
+        BrowserShortcut::ToggleBookmarksDrawer => {
+            state.chrome.toggle_drawer(DrawerTab::Bookmarks);
+        }
+        BrowserShortcut::ToggleHistoryDrawer => {
+            state.chrome.toggle_drawer(DrawerTab::History);
+        }
+        BrowserShortcut::FindInPage => {
+            state.chrome.open_find_bar();
+            state.webview_focused = false;
+        }
+        BrowserShortcut::ViewSource => {
+            state.chrome.request_view_source(&state.engine);
+        }
+        BrowserShortcut::ToggleDevTools => {
+            state.chrome.devtools.toggle();
+        }
+        BrowserShortcut::ToggleDevToolsConsole => {
+            state.chrome.devtools.open_console();
+            if state.chrome.devtools.open {
+                state.webview_focused = false;
+            }
         }
         BrowserShortcut::TogglePasswordsDrawer => {
             state.chrome.toggle_drawer(DrawerTab::Passwords);

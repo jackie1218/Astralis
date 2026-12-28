@@ -2,7 +2,7 @@
 //! encrypted cookie synchronization, and embedder control tracking for Astralis.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -24,6 +24,7 @@ use http::StatusCode;
 use http::header::{self, HeaderMap, HeaderValue};
 use log::{debug, info, warn};
 use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 use servo::profile_traits::mem::MemoryReportResult;
 use servo::user_contents::{UserScript, UserStyleSheet};
 use servo::{
@@ -43,6 +44,83 @@ use url::Url;
 use crate::cli::CliArgs;
 use crate::profile::BrowserProfile;
 use crate::protocols::{RpcContext, build_protocol_registry, webauthn_bridge_script};
+use crate::ui::devtools::devtools_capture_user_script;
+
+/// Maximum number of recently closed tabs remembered for `Ctrl/Cmd+Shift+T`.
+pub const MAX_CLOSED_TABS: usize = 32;
+/// Maximum number of engine-observed network requests kept per tab for DevTools.
+const MAX_ENGINE_NETWORK_RECORDS: usize = 500;
+
+/// A recently closed non-private tab stored for Reopen Closed Tab (`Ctrl/Cmd+Shift+T`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClosedTabEntry {
+    pub url: Url,
+    pub title: String,
+}
+
+/// Bounded LIFO stack of recently closed tabs.
+#[derive(Debug, Clone)]
+pub struct ClosedTabStack {
+    entries: Vec<ClosedTabEntry>,
+    max_entries: usize,
+}
+
+impl Default for ClosedTabStack {
+    fn default() -> Self {
+        Self::with_capacity(MAX_CLOSED_TABS)
+    }
+}
+
+impl ClosedTabStack {
+    pub fn with_capacity(max_entries: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    pub fn push(&mut self, url: Url, title: String) {
+        if url.as_str() == "about:blank" {
+            return;
+        }
+        self.entries.push(ClosedTabEntry { url, title });
+        if self.entries.len() > self.max_entries {
+            let drain = self.entries.len() - self.max_entries;
+            self.entries.drain(0..drain);
+        }
+    }
+
+    pub fn pop(&mut self) -> Option<ClosedTabEntry> {
+        self.entries.pop()
+    }
+
+    pub fn peek(&self) -> Option<&ClosedTabEntry> {
+        self.entries.last()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+/// Network request or navigation event observed directly by [`BrowserEngine`] delegates.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EngineNetworkRecord {
+    pub method: String,
+    pub url: String,
+    pub resource_type: String,
+    pub status: String,
+    pub timestamp_ms: i64,
+    pub blocked: bool,
+}
 
 /// Per-tab UI and security metadata synchronized from Servo callbacks.
 #[derive(Debug, Clone)]
@@ -326,6 +404,8 @@ pub(crate) struct EngineShared {
     pub deferred_navigations: RefCell<Vec<(WebViewId, Url)>>,
     pub deferred_closes: RefCell<Vec<WebViewId>>,
     pub last_memory_report: Arc<Mutex<Option<String>>>,
+    pub closed_tabs: RefCell<ClosedTabStack>,
+    pub network_log: RefCell<HashMap<WebViewId, VecDeque<EngineNetworkRecord>>>,
 }
 
 impl EngineShared {
@@ -335,6 +415,33 @@ impl EngineShared {
         self.tab_snapshot
             .sync_from_engine(&tabs, &meta, self.active_tab_id.get());
     }
+
+    fn record_network_event(
+        &self,
+        tab_id: WebViewId,
+        method: &str,
+        url: &Url,
+        resource_type: &str,
+        status: &str,
+        blocked: bool,
+    ) {
+        if url.scheme() == "astralis-rpc" {
+            return;
+        }
+        let mut map = self.network_log.borrow_mut();
+        let queue = map.entry(tab_id).or_default();
+        queue.push_back(EngineNetworkRecord {
+            method: method.to_string(),
+            url: url.as_str().to_string(),
+            resource_type: resource_type.to_string(),
+            status: status.to_string(),
+            timestamp_ms: OffsetDateTime::now_utc().unix_timestamp() * 1000,
+            blocked,
+        });
+        while queue.len() > MAX_ENGINE_NETWORK_RECORDS {
+            queue.pop_front();
+        }
+    }
 }
 
 struct AstralisServoDelegate {
@@ -342,6 +449,10 @@ struct AstralisServoDelegate {
 }
 
 impl ServoDelegate for AstralisServoDelegate {
+    fn notify_devtools_server_started(&self, port: u16, token: String) {
+        info!("Servo remote DevTools server listening on 127.0.0.1:{port} (token: {token})");
+    }
+
     fn notify_error(&self, error: ServoError) {
         warn!("Servo engine error: {error:?}");
     }
@@ -398,11 +509,17 @@ impl WebViewDelegate for AstralisWebViewDelegate {
 
     fn notify_page_title_changed(&self, webview: WebView, title: Option<String>) {
         let id = webview.id();
+        let is_private = webview.is_private();
         let mut meta_map = self.shared.tab_meta.borrow_mut();
         if let Some(meta) = meta_map.get_mut(&id)
             && let Some(t) = title.filter(|s| !s.trim().is_empty())
         {
-            meta.title = t;
+            meta.title = t.clone();
+            if let Some(ref url) = meta.url {
+                self.shared
+                    .profile
+                    .update_latest_history_title(url, &t, is_private);
+            }
         }
         drop(meta_map);
         self.shared.needs_ui_update.set(true);
@@ -510,6 +627,8 @@ impl WebViewDelegate for AstralisWebViewDelegate {
             url.scheme(),
             "astralis" | "about" | "chrome-extension" | "moz-extension" | "astralis-extension"
         ) {
+            self.shared
+                .record_network_event(id, "GET", &url, "document", "internal", false);
             navigation_request.allow();
             return;
         }
@@ -533,6 +652,14 @@ impl WebViewDelegate for AstralisWebViewDelegate {
                     .summary()
                     .unwrap_or_else(|| "Dangerous navigation blocked".to_string());
                 warn!("Blocking dangerous navigation to '{}': {reason}", url);
+                self.shared.record_network_event(
+                    id,
+                    "GET",
+                    &url,
+                    "document",
+                    "blocked (URL guard)",
+                    true,
+                );
                 navigation_request.deny();
                 if let Some(blocked_page) = build_blocked_url(&url, &reason) {
                     self.shared
@@ -552,6 +679,8 @@ impl WebViewDelegate for AstralisWebViewDelegate {
             .evaluate_navigation_in_context(&url, is_private)
         {
             NavigationDecision::Allow => {
+                self.shared
+                    .record_network_event(id, "GET", &url, "document", "navigation", false);
                 navigation_request.allow();
             }
             NavigationDecision::UpgradeTo(https_url) => {
@@ -562,9 +691,19 @@ impl WebViewDelegate for AstralisWebViewDelegate {
                     .borrow_mut()
                     .insert(key);
                 if already_upgrading {
+                    self.shared
+                        .record_network_event(id, "GET", &url, "document", "navigation", false);
                     navigation_request.allow();
                 } else {
                     info!("HTTPS-First upgrading '{}' -> '{}'", url, https_url);
+                    self.shared.record_network_event(
+                        id,
+                        "GET",
+                        &url,
+                        "document",
+                        "upgraded HTTPS",
+                        false,
+                    );
                     navigation_request.deny();
                     self.shared
                         .deferred_navigations
@@ -575,6 +714,14 @@ impl WebViewDelegate for AstralisWebViewDelegate {
             NavigationDecision::Block { url: blocked, reason }
             | NavigationDecision::WarnInsecure { url: blocked, reason } => {
                 warn!("HTTPS policy blocked '{}': {reason}", blocked);
+                self.shared.record_network_event(
+                    id,
+                    "GET",
+                    &blocked,
+                    "document",
+                    "blocked (HTTPS policy)",
+                    true,
+                );
                 navigation_request.deny();
                 if let Some(blocked_page) = build_blocked_url(&blocked, &reason) {
                     self.shared
@@ -592,9 +739,11 @@ impl WebViewDelegate for AstralisWebViewDelegate {
         let is_private = webview.is_private() || self.shared.profile.is_incognito;
         let tab_id = webview.id();
         let page_origin = webview.url();
+        let method_str = req.method.as_str().to_string();
 
         // 1. Evaluate MV3 DNR & MV2 webRequest rules across active extensions.
         let resource_type = destination_to_resource_type(&req.destination, req.is_for_main_frame);
+        let res_type_label = resource_type_label(resource_type);
         let mut ctx = RequestContext::new(url.clone(), resource_type)
             .with_method(req.method.as_str());
         if let Some(ref referrer) = req.referrer_url {
@@ -614,6 +763,14 @@ impl WebViewDelegate for AstralisWebViewDelegate {
                 if let Some(meta) = self.shared.tab_meta.borrow_mut().get_mut(&tab_id) {
                     meta.blocked_count += 1;
                 }
+                self.shared.record_network_event(
+                    tab_id,
+                    &method_str,
+                    &url,
+                    res_type_label,
+                    "blocked (extension DNR)",
+                    true,
+                );
                 load.intercept(WebResourceResponse::new(url).status_code(StatusCode::FORBIDDEN))
                     .cancel();
                 self.shared.needs_ui_update.set(true);
@@ -621,6 +778,14 @@ impl WebViewDelegate for AstralisWebViewDelegate {
             }
             NetworkRuleOutcome::Redirect(target) | NetworkRuleOutcome::UpgradeScheme(target) => {
                 debug!("Extension DNR redirecting '{}' -> '{}'", url, target);
+                self.shared.record_network_event(
+                    tab_id,
+                    &method_str,
+                    &url,
+                    res_type_label,
+                    "redirected (extension)",
+                    false,
+                );
                 let mut headers = HeaderMap::new();
                 if let Ok(val) = HeaderValue::from_str(target.as_str()) {
                     headers.insert(header::LOCATION, val);
@@ -648,6 +813,14 @@ impl WebViewDelegate for AstralisWebViewDelegate {
             if let Some(meta) = self.shared.tab_meta.borrow_mut().get_mut(&tab_id) {
                 meta.blocked_count += 1;
             }
+            self.shared.record_network_event(
+                tab_id,
+                &method_str,
+                &url,
+                res_type_label,
+                "blocked (tracker)",
+                true,
+            );
             load.intercept(WebResourceResponse::new(url).status_code(StatusCode::FORBIDDEN))
                 .cancel();
             self.shared.needs_ui_update.set(true);
@@ -851,6 +1024,12 @@ impl BrowserEngine {
         user_content_normal.add_script(bridge_script.clone());
         user_content_private.add_script(bridge_script);
 
+        if !is_headless {
+            let devtools_shim = Rc::new(devtools_capture_user_script());
+            user_content_normal.add_script(devtools_shim.clone());
+            user_content_private.add_script(devtools_shim);
+        }
+
         let mut custom_stylesheets = Vec::new();
         for css_path in &cli.user_stylesheet {
             let source = fs::read_to_string(css_path).with_context(|| {
@@ -897,6 +1076,8 @@ impl BrowserEngine {
             deferred_navigations: RefCell::new(Vec::new()),
             deferred_closes: RefCell::new(Vec::new()),
             last_memory_report: Arc::new(Mutex::new(None)),
+            closed_tabs: RefCell::new(ClosedTabStack::default()),
+            network_log: RefCell::new(HashMap::new()),
         });
 
         let delegate = Rc::new(AstralisWebViewDelegate {
@@ -1124,21 +1305,26 @@ impl BrowserEngine {
         }
     }
 
-    /// Closes a tab by [`WebViewId`]. Automatically purges private data when the last
-    /// private tab closes.
+    /// Closes a tab by [`WebViewId`]. Pushes non-private tabs onto the closed-tab stack for
+    /// Reopen Closed Tab (`Ctrl/Cmd+Shift+T`) and automatically purges private data when the
+    /// last private tab closes.
     pub fn close_tab(&self, id: WebViewId) {
-        let was_private = self
-            .shared
-            .tab_meta
-            .borrow()
-            .get(&id)
-            .map(|m| m.is_private)
-            .unwrap_or(false);
+        let closing_meta = self.shared.tab_meta.borrow().get(&id).cloned();
+        let was_private = closing_meta.as_ref().is_some_and(|m| m.is_private);
+
+        if !was_private
+            && !self.profile.is_incognito
+            && let Some(meta) = closing_meta
+            && let Some(url) = meta.url
+        {
+            self.shared.closed_tabs.borrow_mut().push(url, meta.title);
+        }
 
         self.shared.tabs.borrow_mut().retain(|wv| wv.id() != id);
         self.shared.tab_meta.borrow_mut().remove(&id);
         self.shared.embedder_controls.borrow_mut().remove(&id);
         self.shared.webdriver_load_senders.borrow_mut().remove(&id);
+        self.shared.network_log.borrow_mut().remove(&id);
         self.shared
             .pending_permissions
             .borrow_mut()
@@ -1169,6 +1355,78 @@ impl BrowserEngine {
         self.shared.needs_ui_update.set(true);
         self.shared.needs_repaint.set(true);
         self.shared.sync_tab_snapshot();
+    }
+
+    /// Reopens the most recently closed non-private tab (`Ctrl/Cmd+Shift+T`).
+    pub fn reopen_closed_tab(&self) -> Option<WebView> {
+        let entry = self.shared.closed_tabs.borrow_mut().pop()?;
+        Some(self.create_tab(entry.url, false))
+    }
+
+    /// Returns the number of tabs currently available in the closed-tab stack.
+    pub fn closed_tabs_count(&self) -> usize {
+        self.shared.closed_tabs.borrow().len()
+    }
+
+    /// Returns the title of the most recently closed tab, if any.
+    pub fn last_closed_tab_title(&self) -> Option<String> {
+        self.shared
+            .closed_tabs
+            .borrow()
+            .peek()
+            .map(|e| e.title.clone())
+    }
+
+    /// Duplicates the tab identified by `id` in a new tab preserving its URL and privacy mode.
+    pub fn duplicate_tab(&self, id: WebViewId) -> Option<WebView> {
+        let meta = self.shared.tab_meta.borrow().get(&id).cloned()?;
+        let url = meta
+            .url
+            .unwrap_or_else(|| Url::parse("astralis://newtab").expect("valid URL"));
+        Some(self.create_tab(url, meta.is_private))
+    }
+
+    /// Duplicates the currently active tab in a new tab.
+    pub fn duplicate_active_tab(&self) -> Option<WebView> {
+        let active_id = self.shared.active_tab_id.get()?;
+        self.duplicate_tab(active_id)
+    }
+
+    /// Returns engine-observed network events for `id` (navigations, blocks, upgrades).
+    pub fn network_log_for_tab(&self, id: WebViewId) -> Vec<EngineNetworkRecord> {
+        self.shared
+            .network_log
+            .borrow()
+            .get(&id)
+            .map(|q| q.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Clears engine-observed network events for `id`.
+    pub fn clear_network_log(&self, id: WebViewId) {
+        self.shared.network_log.borrow_mut().remove(&id);
+    }
+
+    /// Evaluates JavaScript on `webview` and marks the desktop UI dirty when the callback fires
+    /// so DevTools, Find-in-Page, and View Source repaint immediately without polling.
+    pub fn eval_js_with_ui_notify(
+        &self,
+        webview: &WebView,
+        script: String,
+        callback: impl FnOnce(std::result::Result<JSValue, servo::JavaScriptEvaluationError>) + 'static,
+    ) {
+        let shared = Rc::clone(&self.shared);
+        webview.evaluate_javascript(script, move |result| {
+            callback(result);
+            shared.needs_ui_update.set(true);
+        });
+    }
+
+    /// Stores captured HTML source for View Source (`Ctrl/Cmd+U`) and returns its `astralis://source?id=...` URL.
+    pub fn store_view_source(&self, url: String, html: String) -> Url {
+        let id = self.shared.rpc_ctx.store_view_source(url, html);
+        Url::parse(&format!("astralis://source?id={id}"))
+            .unwrap_or_else(|_| Url::parse("astralis://source").expect("valid URL"))
     }
 
     /// Closes every open private (incognito) tab and wipes all Servo & profile private data.
@@ -1710,5 +1968,53 @@ pub fn make_screen_geometry(width: u32, height: u32) -> ScreenGeometry {
         size,
         available_size: size,
         window_rect: DeviceIntRect::from_origin_and_size(DeviceIntPoint::zero(), size),
+    }
+}
+
+fn resource_type_label(rt: ResourceType) -> &'static str {
+    match rt {
+        ResourceType::MainFrame => "document",
+        ResourceType::SubFrame => "subframe",
+        ResourceType::Stylesheet => "stylesheet",
+        ResourceType::Script => "script",
+        ResourceType::Image => "image",
+        ResourceType::Font => "font",
+        ResourceType::Object => "object",
+        ResourceType::Media => "media",
+        ResourceType::Xmlhttprequest => "xhr",
+        _ => "other",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closed_tab_stack_lifo_reopen_and_capacity_limit() {
+        let mut stack = ClosedTabStack::with_capacity(2);
+        assert!(stack.is_empty());
+        assert_eq!(stack.pop(), None);
+
+        // `about:blank` should be ignored.
+        stack.push(Url::parse("about:blank").unwrap(), "Blank".into());
+        assert!(stack.is_empty());
+
+        stack.push(Url::parse("https://one.example/").unwrap(), "One".into());
+        stack.push(Url::parse("https://two.example/").unwrap(), "Two".into());
+        stack.push(Url::parse("https://three.example/").unwrap(), "Three".into());
+
+        // Capacity 2 evicts oldest ("One").
+        assert_eq!(stack.len(), 2);
+        assert_eq!(stack.peek().unwrap().title, "Three");
+
+        let first = stack.pop().unwrap();
+        assert_eq!(first.url.as_str(), "https://three.example/");
+        assert_eq!(first.title, "Three");
+
+        let second = stack.pop().unwrap();
+        assert_eq!(second.url.as_str(), "https://two.example/");
+        assert!(stack.is_empty());
+        assert_eq!(stack.pop(), None);
     }
 }

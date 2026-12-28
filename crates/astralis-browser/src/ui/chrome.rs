@@ -1,18 +1,20 @@
 //! Themeable `egui 0.38` browser chrome for Astralis.
 //!
 //! Renders:
-//! - Tab strip (normal & purple-shield incognito tabs, loading indicators, `+` & `+ Private`)
-//! - Navigation toolbar (Back, Forward, Reload/Stop, Security/TLS + tracker badge, Omnibox,
-//!   Zoom indicator, Vault/Passwords button, Extensions button, Theme quick-switcher, Settings)
-//! - Collapsible right side-drawer with 5 interactive tabs:
-//!   1. Passwords & Passkeys (search, autofill, add/delete, password generator, passkeys, import/export)
-//!   2. Extensions (MV2/MV3 badge, enable/disable, allow-in-incognito, load from path, uninstall)
-//!   3. Themes (live click-to-switch across built-ins + custom TOML/JSON themes, reload button)
-//!   4. Security & Privacy (HTTPS mode selector, content blocker toggle + stats, encrypted cache, cookies, incognito purge)
-//!   5. Updates & System (GitHub Releases update check/install, Servo memory report, profile/keyring info)
-//! - Modal dialogs for web `alert()` / `confirm()` / `prompt()` and origin permission prompts
+//! - Tab strip (normal & purple-shield incognito tabs, loading indicators, tab context menu, `+` & `+ Private`)
+//! - Navigation toolbar (Back, Forward, Reload/Stop, Home, Security/TLS + tracker badge, Omnibox,
+//!   Star bookmark button, Zoom indicator, Bookmarks, History, Vault/Passwords, Extensions, Themes,
+//!   DevTools, Settings)
+//! - Toggleable Bookmarks Bar (`Ctrl/Cmd+Shift+B`) with pinned bookmarks, middle-click / `+` new tab,
+//!   and right-click context menus
+//! - Inline Find-in-Page bar (`Ctrl/Cmd+F`) with live match counter & highlight stepping
+//! - Collapsible right side-drawer with 7 interactive tabs (Bookmarks, History, Passwords,
+//!   Extensions, Themes, Security, Updates & System)
+//! - Dockable & resizable Chrome DevTools-style Developer Toolset (`F12` / `Ctrl/Cmd+Shift+I`)
+//! - Modal dialogs for Bookmark Quick-Edit, web `alert()` / `confirm()` / `prompt()`, and permission prompts
 //! - Servo WebView FBO blit callback on `LayerId::background()`
 
+use std::fs;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -23,7 +25,7 @@ use astralis_updater::{
     current_update_target_path,
 };
 use astralis_vault::{ImportOptions, PasswordEntry, PasswordGenOptions, Vault};
-use crossbeam_channel::{Receiver, unbounded};
+use crossbeam_channel::{Receiver, Sender, unbounded};
 use dpi::PhysicalSize;
 use egui::text::{CCursor, CCursorRange};
 use egui::text_edit::TextEditState;
@@ -40,15 +42,33 @@ use servo::{
 use url::Url;
 
 use crate::engine::{BrowserEngine, TabMetadata};
+use crate::profile::{BookmarkEntry, BrowserProfile, DEFAULT_BOOKMARK_FOLDER};
+use crate::ui::devtools::{
+    DevToolsPanel, FindMatchResult, build_find_clear_script, build_find_in_page_script,
+    build_find_step_script, build_page_source_script, parse_find_result, parse_page_source_result,
+};
 
 /// Active tab inside the collapsible right side-drawer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DrawerTab {
+    Bookmarks,
+    History,
     Passwords,
     Extensions,
     Themes,
     Security,
     System,
+}
+
+/// State for the Bookmark Quick-Edit popover/modal.
+#[derive(Debug, Clone)]
+struct BookmarkEditorState {
+    id: String,
+    title: String,
+    url: String,
+    folder: String,
+    pinned: bool,
+    focus_title: bool,
 }
 
 /// Asynchronous updater background task message.
@@ -64,6 +84,41 @@ pub struct BrowserChrome {
     pub focus_omnibox_requested: bool,
     pub active_drawer: Option<DrawerTab>,
     pub webview_rect: egui::Rect,
+
+    // --- Bookmarks Bar & Quick-Edit Popover State ---
+    pub bookmarks_bar_visible: bool,
+    bookmark_editor: Option<BookmarkEditorState>,
+
+    // --- Find-in-Page Bar State ---
+    pub find_open: bool,
+    pub find_focus_requested: bool,
+    find_query: String,
+    find_last_sent_query: String,
+    find_case_sensitive: bool,
+    find_result: FindMatchResult,
+    find_tx: Sender<FindMatchResult>,
+    find_rx: Receiver<FindMatchResult>,
+
+    // --- View Source Async Channel ---
+    view_source_tx: Sender<(String, String, bool)>,
+    view_source_rx: Receiver<(String, String, bool)>,
+
+    // --- Built-in Chrome DevTools-style Panel ---
+    pub devtools: DevToolsPanel,
+
+    // --- Bookmarks Drawer State ---
+    bm_search: String,
+    bm_selected_folder: String,
+    bm_new_title: String,
+    bm_new_url: String,
+    bm_new_folder: String,
+    bm_new_pinned: bool,
+    bm_html_path: String,
+    bm_status_msg: Option<String>,
+
+    // --- History Drawer State ---
+    hist_search: String,
+    hist_status_msg: Option<String>,
 
     // --- Passwords & Passkeys Drawer State ---
     pw_search: String,
@@ -90,13 +145,42 @@ pub struct BrowserChrome {
 }
 
 impl BrowserChrome {
-    pub fn new(initial_url: &Url) -> Self {
+    pub fn new(initial_url: &Url, profile: &BrowserProfile) -> Self {
+        let (find_tx, find_rx) = unbounded();
+        let (view_source_tx, view_source_rx) = unbounded();
+        let bookmarks_bar_visible = profile
+            .bookmarks_bar_visible()
+            .unwrap_or_else(|| !profile.list_bookmarks().is_empty());
+
         Self {
             omnibox_text: initial_url.to_string(),
             omnibox_dirty: false,
             focus_omnibox_requested: false,
             active_drawer: None,
             webview_rect: egui::Rect::NOTHING,
+            bookmarks_bar_visible,
+            bookmark_editor: None,
+            find_open: false,
+            find_focus_requested: false,
+            find_query: String::new(),
+            find_last_sent_query: String::new(),
+            find_case_sensitive: false,
+            find_result: FindMatchResult::default(),
+            find_tx,
+            find_rx,
+            view_source_tx,
+            view_source_rx,
+            devtools: DevToolsPanel::new(),
+            bm_search: String::new(),
+            bm_selected_folder: String::new(),
+            bm_new_title: String::new(),
+            bm_new_url: String::new(),
+            bm_new_folder: DEFAULT_BOOKMARK_FOLDER.to_string(),
+            bm_new_pinned: true,
+            bm_html_path: String::new(),
+            bm_status_msg: None,
+            hist_search: String::new(),
+            hist_status_msg: None,
             pw_search: String::new(),
             pw_new_title: String::new(),
             pw_new_url: String::new(),
@@ -124,6 +208,92 @@ impl BrowserChrome {
         }
     }
 
+    /// Toggles the horizontal Bookmarks Bar and persists the preference in encrypted settings.
+    pub fn toggle_bookmarks_bar(&mut self, profile: &BrowserProfile) {
+        self.bookmarks_bar_visible = !self.bookmarks_bar_visible;
+        profile.set_bookmarks_bar_visible(self.bookmarks_bar_visible);
+    }
+
+    /// Opens the Bookmark Quick-Edit popover for the active tab (creating a new pinned bookmark
+    /// first if the active URL is not yet bookmarked).
+    pub fn trigger_bookmark_active(&mut self, engine: &Rc<BrowserEngine>) {
+        let Some(meta) = engine.active_tab_metadata() else {
+            return;
+        };
+        let Some(ref url) = meta.url else {
+            return;
+        };
+        let url_str = url.as_str().to_string();
+        if let Some(existing) = engine.profile.find_bookmark_by_url(&url_str) {
+            self.open_bookmark_editor(existing);
+        } else if let Ok(created) = engine
+            .profile
+            .add_bookmark(meta.title.clone(), url_str)
+        {
+            if engine.profile.bookmarks_bar_visible().is_none() {
+                self.bookmarks_bar_visible = true;
+            }
+            self.open_bookmark_editor(created);
+        }
+    }
+
+    fn open_bookmark_editor(&mut self, entry: BookmarkEntry) {
+        self.bookmark_editor = Some(BookmarkEditorState {
+            id: entry.id,
+            title: entry.title,
+            url: entry.url,
+            folder: entry.folder,
+            pinned: entry.pinned,
+            focus_title: true,
+        });
+    }
+
+    /// Opens and focuses the Find-in-Page bar (`Ctrl/Cmd+F`).
+    pub fn open_find_bar(&mut self) {
+        self.find_open = true;
+        self.find_focus_requested = true;
+    }
+
+    /// Closes the Find-in-Page bar and clears injected highlights from the active WebView.
+    pub fn close_find_bar(&mut self, engine: &Rc<BrowserEngine>) {
+        self.find_open = false;
+        self.find_result = FindMatchResult::default();
+        self.find_last_sent_query.clear();
+        if let Some(wv) = engine.active_webview() {
+            engine.eval_js_with_ui_notify(&wv, build_find_clear_script(), |_| {});
+        }
+    }
+
+    /// Captures the active page's HTML source and opens a formatted `astralis://source` tab (`Ctrl/Cmd+U`).
+    pub fn request_view_source(&self, engine: &Rc<BrowserEngine>) {
+        let Some(wv) = engine.active_webview() else {
+            return;
+        };
+        let is_private = wv.is_private();
+        let fallback_url = wv
+            .url()
+            .map(|u| u.as_str().to_string())
+            .unwrap_or_else(|| "about:blank".to_string());
+        let tx = self.view_source_tx.clone();
+        engine.eval_js_with_ui_notify(&wv, build_page_source_script(), move |res| {
+            let (url, html) = match res {
+                Ok(val) => parse_page_source_result(&val).unwrap_or_else(|| {
+                    (fallback_url, "<!-- Unable to read document source -->".to_string())
+                }),
+                Err(err) => (
+                    fallback_url,
+                    format!("<!-- Failed to extract page source: {err:?} -->"),
+                ),
+            };
+            let _ = tx.send((url, html, is_private));
+        });
+    }
+
+    /// Returns `true` when an Astralis chrome modal (such as the Bookmark editor) is currently open.
+    pub fn has_modal_open(&self) -> bool {
+        self.bookmark_editor.is_some()
+    }
+
     /// Synchronizes omnibox text with the active tab's URL unless the user is actively editing it.
     pub fn sync_from_active_tab(&mut self, active: Option<&TabMetadata>) {
         if self.omnibox_dirty {
@@ -144,7 +314,8 @@ impl BrowserChrome {
         self.webview_rect.contains(egui::pos2(x, y))
     }
 
-    /// Renders all Astralis UI chrome, dialogs, drawer, and queues the Servo FBO blit callback.
+    /// Renders all Astralis UI chrome, Bookmarks Bar, Find Bar, Side-Drawer, DevTools, dialogs,
+    /// and queues the Servo FBO blit callback.
     pub fn render(
         &mut self,
         ui: &mut Ui,
@@ -152,6 +323,14 @@ impl BrowserChrome {
         offscreen_ctx: &Rc<OffscreenRenderingContext>,
     ) {
         self.poll_updater_channel();
+        while let Ok(res) = self.find_rx.try_recv() {
+            self.find_result = res;
+        }
+        while let Ok((url, html, is_private)) = self.view_source_rx.try_recv() {
+            let src_url = engine.store_view_source(url, html);
+            self.omnibox_dirty = false;
+            engine.create_tab(src_url, is_private);
+        }
 
         let is_incognito = engine.is_active_tab_private();
         let (visuals, colors) = {
@@ -168,18 +347,37 @@ impl BrowserChrome {
         let is_doc_fullscreen = active_meta.as_ref().is_some_and(|m| m.is_fullscreen);
         self.sync_from_active_tab(active_meta.as_ref());
 
-        // 1. Top Tab Strip + Navigation Toolbar (hidden only during DOM fullscreen).
+        // 1. Top Tab Strip + Navigation Toolbar + Bookmarks Bar + Find Bar (hidden during DOM fullscreen).
         if !is_doc_fullscreen {
             self.render_tab_strip(ui, engine, &tabs, active_meta.as_ref(), colors, is_incognito);
             self.render_toolbar(ui, engine, active_meta.as_ref(), colors, is_incognito);
+            if self.bookmarks_bar_visible {
+                self.render_bookmarks_bar(ui, engine, colors);
+            }
+            if self.find_open {
+                self.render_find_bar(ui, engine, colors);
+            }
         }
 
-        // 2. Collapsible Right Side-Drawer (Passwords, Extensions, Themes, Security, System).
+        // 2. Collapsible Right Side-Drawer (Bookmarks, History, Vault, Extensions, Themes, Security, System).
         if let Some(drawer_tab) = self.active_drawer {
             self.render_side_drawer(ui, engine, drawer_tab, active_meta.as_ref(), colors, is_incognito);
         }
 
-        // 3. Remaining viewport rectangle belongs to the active Servo WebView.
+        // 3. Dockable Chrome DevTools-style Developer Toolset (Bottom or Right).
+        let mut devtools_view_source = false;
+        self.devtools.render(
+            ui,
+            engine,
+            active_meta.as_ref(),
+            colors,
+            &mut devtools_view_source,
+        );
+        if devtools_view_source {
+            self.request_view_source(engine);
+        }
+
+        // 4. Remaining viewport rectangle belongs to the active Servo WebView.
         let webview_rect = ui.available_rect_before_wrap();
         self.webview_rect = webview_rect;
 
@@ -213,7 +411,7 @@ impl BrowserChrome {
             });
         }
 
-        // 4. Status bar link-hover tooltip.
+        // 5. Status bar link-hover tooltip.
         if let Some(status_text) = active_meta
             .as_ref()
             .and_then(|m| m.status_text.as_deref())
@@ -230,7 +428,8 @@ impl BrowserChrome {
             });
         }
 
-        // 5. Web content modals (alert/confirm/prompt) and permission prompts.
+        // 6. Chrome & web content modals (Bookmark editor, alert/confirm/prompt, permissions).
+        self.render_bookmark_editor_modal(ui.ctx(), engine);
         self.render_active_dialogs(ui.ctx(), engine);
         self.render_permission_prompts(ui.ctx(), engine);
     }
@@ -310,6 +509,59 @@ impl BrowserChrome {
                                             if tab_btn.middle_clicked() {
                                                 engine.close_tab(tab.id);
                                             }
+                                            tab_btn.context_menu(|ui| {
+                                                if ui.button("Duplicate Tab").clicked() {
+                                                    self.omnibox_dirty = false;
+                                                    engine.duplicate_tab(tab.id);
+                                                    ui.close();
+                                                }
+                                                if ui.button("Reload Tab").clicked() {
+                                                    if let Some(wv) = engine.webview_by_id(tab.id) {
+                                                        wv.reload();
+                                                    }
+                                                    ui.close();
+                                                }
+                                                if ui.button("View Page Source (Ctrl/Cmd+U)").clicked() {
+                                                    if !is_active {
+                                                        engine.activate_tab(tab.id);
+                                                    }
+                                                    self.request_view_source(engine);
+                                                    ui.close();
+                                                }
+                                                if ui.button("Bookmark Tab (Ctrl/Cmd+D)").clicked() {
+                                                    if let Some(ref url) = tab.url {
+                                                        let url_str = url.as_str().to_string();
+                                                        if let Some(existing) =
+                                                            engine.profile.find_bookmark_by_url(&url_str)
+                                                        {
+                                                            self.open_bookmark_editor(existing);
+                                                        } else if let Ok(created) = engine
+                                                            .profile
+                                                            .add_bookmark(tab.title.clone(), url_str)
+                                                        {
+                                                            self.open_bookmark_editor(created);
+                                                        }
+                                                    }
+                                                    ui.close();
+                                                }
+                                                let can_reopen = engine.closed_tabs_count() > 0;
+                                                if ui
+                                                    .add_enabled(
+                                                        can_reopen,
+                                                        Button::new("Reopen Closed Tab (Ctrl/Cmd+Shift+T)"),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.omnibox_dirty = false;
+                                                    engine.reopen_closed_tab();
+                                                    ui.close();
+                                                }
+                                                ui.separator();
+                                                if ui.button("Close Tab").clicked() {
+                                                    engine.close_tab(tab.id);
+                                                    ui.close();
+                                                }
+                                            });
                                             let close = ui.add(
                                                 Button::new(RichText::new("×").size(12.0))
                                                     .frame(false),
@@ -410,6 +662,21 @@ impl BrowserChrome {
                     wv.reload();
                 }
 
+                // Home button
+                if ui
+                    .add(Button::new("⌂").min_size(Vec2::splat(24.0)))
+                    .on_hover_text("Home (New Tab)")
+                    .clicked()
+                {
+                    self.omnibox_dirty = false;
+                    let home = if is_incognito {
+                        Url::parse("astralis://incognito").expect("valid URL")
+                    } else {
+                        Url::parse("astralis://newtab").expect("valid URL")
+                    };
+                    engine.navigate_active(home);
+                }
+
                 // Security / TLS badge + blocked-tracker counter
                 let (badge_text, badge_color, badge_tip) = match active_meta.map(|m| &m.security_badge)
                 {
@@ -445,6 +712,15 @@ impl BrowserChrome {
                         .clicked()
                     {
                         self.toggle_drawer(DrawerTab::System);
+                    }
+
+                    // DevTools toggle button
+                    if ui
+                        .selectable_label(self.devtools.open, "🛠")
+                        .on_hover_text("Developer Tools (F12 / Ctrl+Shift+I)")
+                        .clicked()
+                    {
+                        self.devtools.toggle();
                     }
 
                     // Theme quick-switcher button
@@ -498,6 +774,26 @@ impl BrowserChrome {
                         self.toggle_drawer(DrawerTab::Passwords);
                     }
 
+                    // History drawer button
+                    let hist_active = self.active_drawer == Some(DrawerTab::History);
+                    if ui
+                        .selectable_label(hist_active, "🕘")
+                        .on_hover_text("History (Ctrl/Cmd+H)")
+                        .clicked()
+                    {
+                        self.toggle_drawer(DrawerTab::History);
+                    }
+
+                    // Bookmarks drawer button
+                    let bm_active = self.active_drawer == Some(DrawerTab::Bookmarks);
+                    if ui
+                        .selectable_label(bm_active, "⭐")
+                        .on_hover_text("Bookmarks (Ctrl/Cmd+Shift+O · Bar: Ctrl/Cmd+Shift+B)")
+                        .clicked()
+                    {
+                        self.toggle_drawer(DrawerTab::Bookmarks);
+                    }
+
                     // Zoom indicator (click resets to 100%)
                     let zoom = active_meta.map(|m| m.page_zoom).unwrap_or(1.0);
                     if (zoom - 1.0).abs() > 0.01
@@ -507,6 +803,29 @@ impl BrowserChrome {
                             .clicked()
                     {
                         engine.set_active_zoom(1.0);
+                    }
+
+                    // Omnibox Star Button (`★` accent when bookmarked, `☆` muted when not)
+                    let active_url_str = active_meta
+                        .and_then(|m| m.url.as_ref())
+                        .map(|u| u.as_str())
+                        .unwrap_or("");
+                    let is_starred = !active_url_str.is_empty()
+                        && engine.profile.is_bookmarked(active_url_str);
+                    let (star_glyph, star_col, star_tip) = if is_starred {
+                        ("★", colors.accent, "Edit bookmark (Ctrl/Cmd+D)")
+                    } else {
+                        ("☆", colors.text_muted, "Bookmark this page (Ctrl/Cmd+D)")
+                    };
+                    if ui
+                        .add(
+                            Button::new(RichText::new(star_glyph).size(15.0).color(star_col))
+                                .min_size(Vec2::splat(24.0)),
+                        )
+                        .on_hover_text(star_tip)
+                        .clicked()
+                    {
+                        self.trigger_bookmark_active(engine);
                     }
 
                     // Omnibox URL / Search input fills remaining horizontal space.
@@ -553,6 +872,284 @@ impl BrowserChrome {
         });
     }
 
+    fn render_bookmarks_bar(
+        &mut self,
+        ui: &mut Ui,
+        engine: &Rc<BrowserEngine>,
+        colors: astralis_theme::ChromeColors,
+    ) {
+        let frame = Frame::default()
+            .fill(colors.toolbar_bg)
+            .stroke(Stroke::new(0.5, colors.border))
+            .inner_margin(egui::Margin::symmetric(8, 3));
+
+        Panel::top("astralis_bookmarks_bar")
+            .frame(frame)
+            .show(ui, |ui| {
+                let pinned: Vec<BookmarkEntry> = engine
+                    .profile
+                    .list_bookmarks()
+                    .into_iter()
+                    .filter(|b| b.pinned)
+                    .collect();
+
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if pinned.is_empty() {
+                        ui.label(
+                            RichText::new("Bookmarks Bar — press Ctrl/Cmd+D to pin pages here")
+                                .small()
+                                .color(colors.text_muted),
+                        );
+                    } else {
+                        ScrollArea::horizontal()
+                            .id_salt("astralis_bookmarks_bar_scroll")
+                            .scroll_bar_visibility(
+                                egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                            )
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    for bm in &pinned {
+                                        let glyph = bookmark_favicon_glyph(&bm.url);
+                                        let label =
+                                            format!("{glyph} {}", truncate_text(&bm.title, 20));
+                                        let item_resp = ui
+                                            .add(
+                                                Button::new(
+                                                    RichText::new(label)
+                                                        .small()
+                                                        .color(colors.text_primary),
+                                                )
+                                                .fill(colors.panel_bg)
+                                                .stroke(Stroke::new(0.5, colors.border))
+                                                .corner_radius(CornerRadius::same(5)),
+                                            )
+                                            .on_hover_text(&bm.url);
+
+                                        if item_resp.clicked()
+                                            && let Ok(u) = Url::parse(&bm.url)
+                                        {
+                                            self.omnibox_dirty = false;
+                                            engine.navigate_active(u);
+                                        }
+                                        if item_resp.middle_clicked()
+                                            && let Ok(u) = Url::parse(&bm.url)
+                                        {
+                                            self.omnibox_dirty = false;
+                                            engine.create_tab(u, engine.is_active_tab_private());
+                                        }
+
+                                        item_resp.context_menu(|ui| {
+                                            if ui.button("Open in New Tab").clicked() {
+                                                if let Ok(u) = Url::parse(&bm.url) {
+                                                    self.omnibox_dirty = false;
+                                                    engine.create_tab(
+                                                        u,
+                                                        engine.is_active_tab_private(),
+                                                    );
+                                                }
+                                                ui.close();
+                                            }
+                                            if ui.button("Edit…").clicked() {
+                                                self.open_bookmark_editor(bm.clone());
+                                                ui.close();
+                                            }
+                                            if ui.button("Unpin from Bar").clicked() {
+                                                let _ =
+                                                    engine.profile.set_bookmark_pinned(&bm.id, false);
+                                                ui.close();
+                                            }
+                                            ui.separator();
+                                            if ui.button("Delete").clicked() {
+                                                let _ =
+                                                    engine.profile.remove_bookmark_by_id(&bm.id);
+                                                ui.close();
+                                            }
+                                        });
+
+                                        // Quick `+` open-in-new-tab mini button
+                                        if ui
+                                            .add(
+                                                Button::new(
+                                                    RichText::new("+")
+                                                        .size(10.0)
+                                                        .color(colors.text_muted),
+                                                )
+                                                .frame(false),
+                                            )
+                                            .on_hover_text("Open bookmark in new tab")
+                                            .clicked()
+                                            && let Ok(u) = Url::parse(&bm.url)
+                                        {
+                                            self.omnibox_dirty = false;
+                                            engine.create_tab(u, engine.is_active_tab_private());
+                                        }
+                                    }
+                                });
+                            });
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .small_button("★ All")
+                            .on_hover_text("Open Bookmarks Manager (astralis://bookmarks)")
+                            .clicked()
+                        {
+                            self.omnibox_dirty = false;
+                            let url = Url::parse("astralis://bookmarks").expect("valid URL");
+                            engine.navigate_active(url);
+                        }
+                        if ui
+                            .small_button("+ Pin")
+                            .on_hover_text("Bookmark current page to Bookmarks Bar (Ctrl/Cmd+D)")
+                            .clicked()
+                        {
+                            self.trigger_bookmark_active(engine);
+                        }
+                    });
+                });
+            });
+    }
+
+    fn render_find_bar(
+        &mut self,
+        ui: &mut Ui,
+        engine: &Rc<BrowserEngine>,
+        colors: astralis_theme::ChromeColors,
+    ) {
+        let frame = Frame::default()
+            .fill(colors.panel_bg)
+            .stroke(Stroke::new(1.0, colors.border))
+            .inner_margin(egui::Margin::symmetric(10, 4));
+
+        let mut close_requested = false;
+        let mut trigger_search = false;
+        let mut step_delta: i32 = 0;
+
+        Panel::top("astralis_find_bar").frame(frame).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Find:").small().strong());
+
+                let find_id = Id::unique("astralis_find_input");
+                let resp = ui.add(
+                    TextEdit::singleline(&mut self.find_query)
+                        .id(find_id)
+                        .desired_width(240.0)
+                        .hint_text("Find in page…"),
+                );
+
+                if self.find_focus_requested {
+                    self.find_focus_requested = false;
+                    resp.request_focus();
+                    if let Some(mut state) = TextEditState::load(ui.ctx(), find_id) {
+                        state.cursor.set_char_range(Some(CCursorRange::two(
+                            CCursor::new(0),
+                            CCursor::new(self.find_query.chars().count()),
+                        )));
+                        state.store(ui.ctx(), find_id);
+                    }
+                }
+
+                if resp.changed() {
+                    trigger_search = true;
+                }
+
+                let enter_pressed = ui.input(|i| i.key_pressed(Key::Enter));
+                let shift_held = ui.input(|i| i.modifiers.shift);
+                let esc_pressed = ui.input(|i| i.key_pressed(Key::Escape));
+
+                if (resp.has_focus() || resp.lost_focus()) && enter_pressed {
+                    if self.find_query != self.find_last_sent_query {
+                        trigger_search = true;
+                    } else if shift_held {
+                        step_delta = -1;
+                    } else {
+                        step_delta = 1;
+                    }
+                    resp.request_focus();
+                }
+                if esc_pressed {
+                    close_requested = true;
+                }
+
+                // Live match counter (`3 / 12`)
+                let counter_text = format!("{} / {}", self.find_result.current, self.find_result.total);
+                let counter_col = if !self.find_query.is_empty() && self.find_result.total == 0 {
+                    colors.danger
+                } else {
+                    colors.text_secondary
+                };
+                ui.label(RichText::new(counter_text).monospace().small().color(counter_col));
+
+                // Case-sensitive toggle
+                if ui
+                    .selectable_label(self.find_case_sensitive, "Aa")
+                    .on_hover_text("Match case")
+                    .clicked()
+                {
+                    self.find_case_sensitive = !self.find_case_sensitive;
+                    trigger_search = true;
+                }
+
+                if ui
+                    .button("▲")
+                    .on_hover_text("Previous match (Shift+Enter)")
+                    .clicked()
+                {
+                    step_delta = -1;
+                }
+                if ui
+                    .button("▼")
+                    .on_hover_text("Next match (Enter)")
+                    .clicked()
+                {
+                    step_delta = 1;
+                }
+
+                if ui
+                    .button("×")
+                    .on_hover_text("Close Find bar (Esc)")
+                    .clicked()
+                {
+                    close_requested = true;
+                }
+            });
+        });
+
+        if close_requested {
+            self.close_find_bar(engine);
+            return;
+        }
+
+        if trigger_search {
+            self.find_last_sent_query = self.find_query.clone();
+            if let Some(wv) = engine.active_webview() {
+                let tx = self.find_tx.clone();
+                let script = build_find_in_page_script(&self.find_query, self.find_case_sensitive);
+                engine.eval_js_with_ui_notify(&wv, script, move |res| {
+                    if let Ok(val) = res
+                        && let Some(parsed) = parse_find_result(&val)
+                    {
+                        let _ = tx.send(parsed);
+                    }
+                });
+            }
+        } else if step_delta != 0
+            && let Some(wv) = engine.active_webview()
+        {
+            let tx = self.find_tx.clone();
+            let script = build_find_step_script(step_delta);
+            engine.eval_js_with_ui_notify(&wv, script, move |res| {
+                if let Ok(val) = res
+                    && let Some(parsed) = parse_find_result(&val)
+                {
+                    let _ = tx.send(parsed);
+                }
+            });
+        }
+    }
+
     fn render_side_drawer(
         &mut self,
         ui: &mut Ui,
@@ -569,14 +1166,16 @@ impl BrowserChrome {
 
         Panel::right("astralis_drawer")
             .resizable(true)
-            .default_size(350.0)
+            .default_size(360.0)
             .min_size(280.0)
-            .max_size(520.0)
+            .max_size(540.0)
             .frame(frame)
             .show(ui, |ui| {
-                // Drawer header navigation tabs
-                ui.horizontal(|ui| {
+                // Drawer header navigation tabs (wrapped cleanly for narrow widths)
+                ui.horizontal_wrapped(|ui| {
                     for (tab, label) in [
+                        (DrawerTab::Bookmarks, "⭐ Bookmarks"),
+                        (DrawerTab::History, "🕘 History"),
                         (DrawerTab::Passwords, "🔑 Vault"),
                         (DrawerTab::Extensions, "🧩 Ext"),
                         (DrawerTab::Themes, "🎨 Theme"),
@@ -587,15 +1186,17 @@ impl BrowserChrome {
                             self.active_drawer = Some(tab);
                         }
                     }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("×").on_hover_text("Close sidebar").clicked() {
-                            self.active_drawer = None;
-                        }
-                    });
+                    if ui.button("×").on_hover_text("Close sidebar").clicked() {
+                        self.active_drawer = None;
+                    }
                 });
                 ui.separator();
 
                 ScrollArea::vertical().show(ui, |ui| match active_tab {
+                    DrawerTab::Bookmarks => {
+                        self.render_bookmarks_drawer(ui, engine, active_meta, colors);
+                    }
+                    DrawerTab::History => self.render_history_drawer(ui, engine, colors),
                     DrawerTab::Passwords => self.render_passwords_drawer(ui, engine, active_meta),
                     DrawerTab::Extensions => self.render_extensions_drawer(ui, engine),
                     DrawerTab::Themes => self.render_themes_drawer(ui, engine, colors, is_incognito),
@@ -603,6 +1204,411 @@ impl BrowserChrome {
                     DrawerTab::System => self.render_system_drawer(ui, engine),
                 });
             });
+    }
+
+    fn render_bookmarks_drawer(
+        &mut self,
+        ui: &mut Ui,
+        engine: &Rc<BrowserEngine>,
+        active_meta: Option<&TabMetadata>,
+        colors: astralis_theme::ChromeColors,
+    ) {
+        ui.horizontal(|ui| {
+            ui.heading("Bookmarks");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.small_button("Open Page").clicked() {
+                    self.omnibox_dirty = false;
+                    let url = Url::parse("astralis://bookmarks").expect("valid URL");
+                    engine.navigate_active(url);
+                }
+            });
+        });
+
+        if let Some(ref msg) = self.bm_status_msg {
+            ui.label(RichText::new(msg).small().color(colors.text_secondary));
+        }
+
+        let mut bar_vis = self.bookmarks_bar_visible;
+        if ui.checkbox(&mut bar_vis, "Show Bookmarks Bar (Ctrl/Cmd+Shift+B)").changed() {
+            self.bookmarks_bar_visible = bar_vis;
+            engine.profile.set_bookmarks_bar_visible(bar_vis);
+        }
+
+        ui.horizontal(|ui| {
+            ui.label("Search:");
+            ui.add(
+                TextEdit::singleline(&mut self.bm_search)
+                    .hint_text("Filter title, URL, folder…"),
+            );
+        });
+
+        // Folder filter pills
+        let folders = engine.profile.list_bookmark_folders();
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .selectable_label(self.bm_selected_folder.is_empty(), "All")
+                .clicked()
+            {
+                self.bm_selected_folder.clear();
+            }
+            for folder in &folders {
+                if ui
+                    .selectable_label(self.bm_selected_folder == *folder, folder)
+                    .clicked()
+                {
+                    self.bm_selected_folder = folder.clone();
+                }
+            }
+        });
+        ui.separator();
+
+        let query = self.bm_search.trim().to_ascii_lowercase();
+        let bookmarks: Vec<BookmarkEntry> = engine
+            .profile
+            .list_bookmarks()
+            .into_iter()
+            .filter(|b| {
+                if !self.bm_selected_folder.is_empty() && b.folder != self.bm_selected_folder {
+                    return false;
+                }
+                if query.is_empty() {
+                    return true;
+                }
+                b.title.to_ascii_lowercase().contains(&query)
+                    || b.url.to_ascii_lowercase().contains(&query)
+                    || b.folder.to_ascii_lowercase().contains(&query)
+            })
+            .collect();
+
+        if bookmarks.is_empty() {
+            ui.label(
+                RichText::new("No matching bookmarks.")
+                    .small()
+                    .color(colors.text_muted),
+            );
+        } else {
+            for bm in bookmarks {
+                ui.group(|ui| {
+                    ui.horizontal(|ui| {
+                        let title_btn = ui.add(
+                            Button::new(RichText::new(truncate_text(&bm.title, 26)).strong())
+                                .frame(false),
+                        );
+                        if title_btn.clicked()
+                            && let Ok(u) = Url::parse(&bm.url)
+                        {
+                            self.omnibox_dirty = false;
+                            engine.navigate_active(u);
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button("×").on_hover_text("Delete bookmark").clicked() {
+                                let _ = engine.profile.remove_bookmark_by_id(&bm.id);
+                                self.bm_status_msg = Some("Deleted bookmark.".to_string());
+                            }
+                            if ui.small_button("Edit").clicked() {
+                                self.open_bookmark_editor(bm.clone());
+                            }
+                            let pin_icon = if bm.pinned { "★" } else { "☆" };
+                            if ui
+                                .small_button(pin_icon)
+                                .on_hover_text(if bm.pinned {
+                                    "Unpin from Bookmarks Bar"
+                                } else {
+                                    "Pin to Bookmarks Bar"
+                                })
+                                .clicked()
+                            {
+                                let _ = engine.profile.set_bookmark_pinned(&bm.id, !bm.pinned);
+                            }
+                            if ui
+                                .small_button("+Tab")
+                                .on_hover_text("Open in new tab")
+                                .clicked()
+                                && let Ok(u) = Url::parse(&bm.url)
+                            {
+                                self.omnibox_dirty = false;
+                                engine.create_tab(u, engine.is_active_tab_private());
+                            }
+                        });
+                    });
+                    ui.label(
+                        RichText::new(format!("📁 {} · {}", bm.folder, truncate_text(&bm.url, 44)))
+                            .small()
+                            .color(colors.text_muted),
+                    );
+                });
+            }
+        }
+
+        ui.separator();
+        ui.collapsing("Add Bookmark", |ui| {
+            if ui.small_button("Fill from Current Page").clicked()
+                && let Some(meta) = active_meta
+            {
+                self.bm_new_title = meta.title.clone();
+                if let Some(ref u) = meta.url {
+                    self.bm_new_url = u.as_str().to_string();
+                }
+            }
+            ui.horizontal(|ui| {
+                ui.label("Title:");
+                ui.text_edit_singleline(&mut self.bm_new_title);
+            });
+            ui.horizontal(|ui| {
+                ui.label("URL:");
+                ui.text_edit_singleline(&mut self.bm_new_url);
+            });
+            ui.horizontal(|ui| {
+                ui.label("Folder:");
+                ui.text_edit_singleline(&mut self.bm_new_folder);
+            });
+            ui.checkbox(&mut self.bm_new_pinned, "Pin to Bookmarks Bar");
+            if ui.button("Save Bookmark").clicked() && !self.bm_new_url.trim().is_empty() {
+                match engine.profile.add_bookmark_in_folder(
+                    self.bm_new_title.clone(),
+                    self.bm_new_url.clone(),
+                    self.bm_new_folder.clone(),
+                    self.bm_new_pinned,
+                ) {
+                    Ok(_) => {
+                        self.bm_new_title.clear();
+                        self.bm_new_url.clear();
+                        self.bm_status_msg = Some("Bookmark saved.".to_string());
+                    }
+                    Err(err) => {
+                        self.bm_status_msg = Some(format!("Failed to save bookmark: {err}"));
+                    }
+                }
+            }
+        });
+
+        ui.separator();
+        ui.collapsing("Import / Export Netscape HTML", |ui| {
+            ui.label("HTML file path:");
+            ui.text_edit_singleline(&mut self.bm_html_path);
+            ui.horizontal(|ui| {
+                if ui.button("Import HTML").clicked() && !self.bm_html_path.trim().is_empty() {
+                    let path = PathBuf::from(self.bm_html_path.trim());
+                    match fs::read_to_string(&path)
+                        .map_err(|e| anyhow::anyhow!(e))
+                        .and_then(|html| engine.profile.import_bookmarks_html(&html))
+                    {
+                        Ok(n) => {
+                            self.bm_status_msg =
+                                Some(format!("Imported {n} bookmark(s) from '{}'.", path.display()));
+                        }
+                        Err(err) => {
+                            self.bm_status_msg = Some(format!("Import failed: {err}"));
+                        }
+                    }
+                }
+                if ui.button("Export HTML").clicked() && !self.bm_html_path.trim().is_empty() {
+                    let path = PathBuf::from(self.bm_html_path.trim());
+                    let html = engine.profile.export_bookmarks_html();
+                    match fs::write(&path, html) {
+                        Ok(()) => {
+                            self.bm_status_msg =
+                                Some(format!("Exported bookmarks to '{}'.", path.display()));
+                        }
+                        Err(err) => {
+                            self.bm_status_msg = Some(format!("Export failed: {err}"));
+                        }
+                    }
+                }
+            });
+        });
+    }
+
+    fn render_history_drawer(
+        &mut self,
+        ui: &mut Ui,
+        engine: &Rc<BrowserEngine>,
+        colors: astralis_theme::ChromeColors,
+    ) {
+        ui.horizontal(|ui| {
+            ui.heading("History");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.small_button("Open Page").clicked() {
+                    self.omnibox_dirty = false;
+                    let url = Url::parse("astralis://history").expect("valid URL");
+                    engine.navigate_active(url);
+                }
+            });
+        });
+
+        if let Some(ref msg) = self.hist_status_msg {
+            ui.label(RichText::new(msg).small().color(colors.text_secondary));
+        }
+
+        ui.horizontal(|ui| {
+            if ui.button("Clear History").clicked() {
+                match engine.profile.clear_history() {
+                    Ok(()) => self.hist_status_msg = Some("Cleared browsing history.".to_string()),
+                    Err(err) => self.hist_status_msg = Some(format!("Clear failed: {err}")),
+                }
+            }
+            let closed_count = engine.closed_tabs_count();
+            if ui
+                .add_enabled(
+                    closed_count > 0,
+                    Button::new(format!("Reopen Closed ({closed_count})")),
+                )
+                .on_hover_text("Reopen last closed tab (Ctrl/Cmd+Shift+T)")
+                .clicked()
+            {
+                self.omnibox_dirty = false;
+                engine.reopen_closed_tab();
+            }
+        });
+
+        ui.horizontal(|ui| {
+            ui.label("Search:");
+            ui.add(
+                TextEdit::singleline(&mut self.hist_search).hint_text("Filter history…"),
+            );
+        });
+        ui.separator();
+
+        let query = self.hist_search.trim().to_ascii_lowercase();
+        let mut entries = engine.profile.list_history();
+        entries.reverse(); // Newest first
+
+        let filtered: Vec<_> = entries
+            .into_iter()
+            .filter(|e| {
+                query.is_empty()
+                    || e.title.to_ascii_lowercase().contains(&query)
+                    || e.url.to_ascii_lowercase().contains(&query)
+            })
+            .take(150)
+            .collect();
+
+        if filtered.is_empty() {
+            ui.label(
+                RichText::new("No history entries match.")
+                    .small()
+                    .color(colors.text_muted),
+            );
+            return;
+        }
+
+        for entry in filtered {
+            ui.group(|ui| {
+                ui.horizontal(|ui| {
+                    let btn = ui.add(
+                        Button::new(RichText::new(truncate_text(&entry.title, 26)).strong())
+                            .frame(false),
+                    );
+                    if btn.clicked()
+                        && let Ok(u) = Url::parse(&entry.url)
+                    {
+                        self.omnibox_dirty = false;
+                        engine.navigate_active(u);
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.small_button("×").on_hover_text("Remove entry").clicked() {
+                            let _ = engine
+                                .profile
+                                .remove_history_entry(&entry.url, entry.visited_at_unix);
+                        }
+                        if ui
+                            .small_button("+Tab")
+                            .on_hover_text("Open in new tab")
+                            .clicked()
+                            && let Ok(u) = Url::parse(&entry.url)
+                        {
+                            self.omnibox_dirty = false;
+                            engine.create_tab(u, engine.is_active_tab_private());
+                        }
+                    });
+                });
+                ui.label(
+                    RichText::new(format!(
+                        "{} · {}",
+                        format_unix_timestamp(entry.visited_at_unix),
+                        truncate_text(&entry.url, 40)
+                    ))
+                    .small()
+                    .color(colors.text_muted),
+                );
+            });
+        }
+    }
+
+    fn render_bookmark_editor_modal(&mut self, ctx: &egui::Context, engine: &Rc<BrowserEngine>) {
+        let Some(mut editor) = self.bookmark_editor.take() else {
+            return;
+        };
+
+        let mut keep_open = true;
+        let mut save_clicked = false;
+        let mut remove_clicked = false;
+
+        let folders = engine.profile.list_bookmark_folders();
+
+        Modal::new(Id::unique("astralis_bookmark_editor_modal")).show(ctx, |ui| {
+            ui.set_min_width(340.0);
+            ui.heading("Edit Bookmark");
+            ui.add_space(4.0);
+
+            ui.horizontal(|ui| {
+                ui.label("Title:  ");
+                let resp = ui.add(
+                    TextEdit::singleline(&mut editor.title).desired_width(250.0),
+                );
+                if editor.focus_title {
+                    editor.focus_title = false;
+                    resp.request_focus();
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("URL:   ");
+                ui.add(TextEdit::singleline(&mut editor.url).desired_width(250.0));
+            });
+            ui.horizontal(|ui| {
+                ui.label("Folder:");
+                ui.add(TextEdit::singleline(&mut editor.folder).desired_width(250.0));
+            });
+            ui.horizontal_wrapped(|ui| {
+                for f in &folders {
+                    if ui.selectable_label(editor.folder == *f, f).clicked() {
+                        editor.folder = f.clone();
+                    }
+                }
+            });
+            ui.checkbox(&mut editor.pinned, "Show on Bookmarks Bar");
+            ui.add_space(6.0);
+
+            ui.horizontal(|ui| {
+                if ui.button("Done").clicked() || ui.input(|i| i.key_pressed(Key::Enter)) {
+                    save_clicked = true;
+                    keep_open = false;
+                }
+                if ui.button("Remove Bookmark").clicked() {
+                    remove_clicked = true;
+                    keep_open = false;
+                }
+                if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                    keep_open = false;
+                }
+            });
+        });
+
+        if remove_clicked {
+            let _ = engine.profile.remove_bookmark_by_id(&editor.id);
+        } else if save_clicked {
+            let _ = engine.profile.update_bookmark(
+                &editor.id,
+                editor.title.clone(),
+                editor.url.clone(),
+                editor.folder.clone(),
+                editor.pinned,
+            );
+        }
+
+        if keep_open {
+            self.bookmark_editor = Some(editor);
+        }
     }
 
     fn render_passwords_drawer(
@@ -1293,6 +2299,33 @@ fn truncate_text(input: &str, max_chars: usize) -> String {
     } else {
         input.to_string()
     }
+}
+
+fn bookmark_favicon_glyph(url: &str) -> &'static str {
+    if url.starts_with("astralis://") {
+        "✦"
+    } else if url.starts_with("https://") {
+        "◈"
+    } else if url.starts_with("file://") {
+        "📄"
+    } else {
+        "🌐"
+    }
+}
+
+fn format_unix_timestamp(ts: i64) -> String {
+    time::OffsetDateTime::from_unix_timestamp(ts)
+        .map(|dt| {
+            format!(
+                "{:04}-{:02}-{:02} {:02}:{:02}",
+                dt.year(),
+                u8::from(dt.month()),
+                dt.day(),
+                dt.hour(),
+                dt.minute()
+            )
+        })
+        .unwrap_or_else(|_| "Unknown".to_string())
 }
 
 /// Builds a safe, JSON-escaped JavaScript snippet that fills visible username and password
