@@ -472,47 +472,67 @@ fn apply_update_with_mode(
         .prefix(".astralis-update-staging-")
         .tempdir_in(install_dir)?;
 
-    let extracted = extract_archive(
-        &verified.archive_path,
-        staging_dir.path(),
-        verified.info.target,
-    )?;
+    let (swap_plan, updated_runtime_libs) = if verified.info.target.is_appimage() {
+        // Standalone AppImage bundles are directly executable files; stage a copy inside
+        // `install_dir` for same-filesystem atomic replacement without extraction.
+        let staged_appimage = staging_dir.path().join("astralis.AppImage");
+        fs::copy(&verified.archive_path, &staged_appimage)?;
 
-    let expected_bin_name = verified.info.target.binary_name();
-    let staged_exe = locate_binary(&extracted, expected_bin_name).ok_or_else(|| {
-        UpdaterError::BinaryNotFoundInArchive {
-            expected: expected_bin_name.to_string(),
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&staged_appimage, fs::Permissions::from_mode(0o755))?;
         }
-    })?;
 
-    let staged_runtime_libs = locate_sibling_runtime_libs(&staged_exe)?;
+        (
+            vec![(staged_appimage, target_exe.to_path_buf(), true)],
+            Vec::new(),
+        )
+    } else {
+        let extracted = extract_archive(
+            &verified.archive_path,
+            staging_dir.path(),
+            verified.info.target,
+        )?;
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&staged_exe, fs::Permissions::from_mode(0o755))?;
-        for lib in &staged_runtime_libs {
-            if fs::symlink_metadata(lib)
-                .map(|m| m.file_type().is_file())
-                .unwrap_or(false)
-            {
-                fs::set_permissions(lib, fs::Permissions::from_mode(0o755))?;
+        let expected_bin_name = verified.info.target.binary_name();
+        let staged_exe = locate_binary(&extracted, expected_bin_name).ok_or_else(|| {
+            UpdaterError::BinaryNotFoundInArchive {
+                expected: expected_bin_name.to_string(),
+            }
+        })?;
+
+        let staged_runtime_libs = locate_sibling_runtime_libs(&staged_exe)?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&staged_exe, fs::Permissions::from_mode(0o755))?;
+            for lib in &staged_runtime_libs {
+                if fs::symlink_metadata(lib)
+                    .map(|m| m.file_type().is_file())
+                    .unwrap_or(false)
+                {
+                    fs::set_permissions(lib, fs::Permissions::from_mode(0o755))?;
+                }
             }
         }
-    }
 
-    // Build swap plan: runtime libraries first, then the main executable.
-    let mut swap_plan: Vec<(PathBuf, PathBuf, bool)> = Vec::with_capacity(staged_runtime_libs.len() + 1);
-    let mut updated_runtime_libs = Vec::with_capacity(staged_runtime_libs.len());
+        // Build swap plan: runtime libraries first, then the main executable.
+        let mut swap_plan: Vec<(PathBuf, PathBuf, bool)> =
+            Vec::with_capacity(staged_runtime_libs.len() + 1);
+        let mut updated_runtime_libs = Vec::with_capacity(staged_runtime_libs.len());
 
-    for staged_lib in staged_runtime_libs {
-        if let Some(lib_name) = staged_lib.file_name() {
-            let dest_lib = install_dir.join(lib_name);
-            updated_runtime_libs.push(dest_lib.clone());
-            swap_plan.push((staged_lib, dest_lib, false));
+        for staged_lib in staged_runtime_libs {
+            if let Some(lib_name) = staged_lib.file_name() {
+                let dest_lib = install_dir.join(lib_name);
+                updated_runtime_libs.push(dest_lib.clone());
+                swap_plan.push((staged_lib, dest_lib, false));
+            }
         }
-    }
-    swap_plan.push((staged_exe, target_exe.to_path_buf(), true));
+        swap_plan.push((staged_exe, target_exe.to_path_buf(), true));
+        (swap_plan, updated_runtime_libs)
+    };
 
     let backup_exe = execute_swap_plan(&swap_plan, staging_dir.path(), mode, target_exe)?;
 
@@ -1186,6 +1206,65 @@ mod tests {
             assert_eq!(fs::read(&existing_lib).unwrap(), b"original-lib");
             assert!(!brand_new_lib.exists());
             assert!(!old_backup_path(&existing_lib).exists());
+        }
+    }
+
+    #[test]
+    fn appimage_in_place_atomic_swap_and_executable_permissions() {
+        let tmp = tempdir().unwrap();
+        let install_dir = tmp.path().join("apps");
+        fs::create_dir_all(&install_dir).unwrap();
+
+        let target_appimage = install_dir.join("Astralis-x86_64.AppImage");
+        fs::write(&target_appimage, b"old-appimage-v0.1.2").unwrap();
+
+        let new_appimage_bytes = b"\x7fELF-mock-new-appimage-v0.1.3-payload".to_vec();
+        let downloaded_path = tmp
+            .path()
+            .join("astralis-v0.1.3-linux-x86_64.AppImage");
+        fs::write(&downloaded_path, &new_appimage_bytes).unwrap();
+        let sha256 = compute_sha256_bytes(&new_appimage_bytes);
+
+        let verified = VerifiedUpdate {
+            info: UpdateInfo {
+                version: semver::Version::new(0, 1, 3),
+                tag_name: "v0.1.3".to_string(),
+                release_name: None,
+                release_notes: None,
+                html_url: String::new(),
+                published_at: None,
+                prerelease: false,
+                target: PlatformTarget::LinuxX86_64AppImage,
+                asset: ReleaseAsset {
+                    name: "astralis-v0.1.3-linux-x86_64.AppImage".to_string(),
+                    browser_download_url: String::new(),
+                    size: new_appimage_bytes.len() as u64,
+                    content_type: None,
+                },
+                checksums_asset: ReleaseAsset {
+                    name: SHA256SUMS_ASSET_NAME.to_string(),
+                    browser_download_url: String::new(),
+                    size: 0,
+                    content_type: None,
+                },
+            },
+            archive_path: downloaded_path,
+            checksums_path: tmp.path().join(SHA256SUMS_ASSET_NAME),
+            sha256,
+        };
+
+        let applied =
+            apply_update_with_mode(&verified, &target_appimage, SwapMode::AtomicUnix).unwrap();
+        assert_eq!(applied.version, semver::Version::new(0, 1, 3));
+        assert_eq!(applied.target_exe, target_appimage);
+        assert!(applied.updated_runtime_libs.is_empty());
+        assert_eq!(fs::read(&target_appimage).unwrap(), new_appimage_bytes);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&target_appimage).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755);
         }
     }
 }

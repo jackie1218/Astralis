@@ -180,29 +180,52 @@ impl BrowserProfile {
         https_mode_override: Option<HttpsMode>,
         cli_extensions: &[PathBuf],
     ) -> Result<Arc<Self>> {
-        // 1. Acquire profile MasterKey via OS keyring with encrypted file fallback.
+        // 1. Acquire profile MasterKey via OS keyring with automatic encrypted file fallback.
         let (master_key, keyring_backend) = if is_incognito {
             (MasterKey::try_generate()?, "ephemeral-memory".to_string())
         } else {
             let fallback_keyring_path = profile_dir.join("keyring.aenc");
             let helper: VaultKeyringHelper<AutoKeyring> =
                 VaultKeyringHelper::auto_with_fallback_file(&fallback_keyring_path);
-            let backend = helper.backend_name().to_string();
-            let raw_key = helper
-                .get_or_create_master_key(&profile_name)
-                .with_context(|| {
-                    format!("failed to obtain master key for profile '{profile_name}'")
-                })?;
-            (MasterKey::from_bytes(*raw_key), backend)
+            match helper.get_or_create_master_key(&profile_name) {
+                Ok(raw_key) => (
+                    MasterKey::from_bytes(*raw_key),
+                    helper.backend_name().to_string(),
+                ),
+                Err(os_err) if helper.keyring().is_using_os_keyring() => {
+                    warn!(
+                        "OS keyring '{}' failed for profile '{profile_name}' ({os_err}); \
+                         falling back to encrypted file keyring at '{}'",
+                        helper.backend_name(),
+                        fallback_keyring_path.display()
+                    );
+                    let file_helper = VaultKeyringHelper::new(
+                        astralis_vault::EncryptedFileKeyring::with_machine_key(
+                            &fallback_keyring_path,
+                        ),
+                    );
+                    let raw_key = file_helper
+                        .get_or_create_master_key(&profile_name)
+                        .with_context(|| {
+                            format!(
+                                "failed to obtain master key for profile '{profile_name}' \
+                                 (OS keyring error: {os_err})"
+                            )
+                        })?;
+                    (
+                        MasterKey::from_bytes(*raw_key),
+                        file_helper.backend_name().to_string(),
+                    )
+                }
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!("failed to obtain master key for profile '{profile_name}'")
+                    });
+                }
+            }
         };
 
-        // 2. Derive BLAKE3 domain-separated subkeys for each storage subsystem.
-        let cache_key = master_key.derive_subkey("astralis.profile.http-cache.v1");
-        let cookie_key = master_key.derive_subkey("astralis.profile.cookies.v1");
-        let bookmarks_key = master_key.derive_subkey("astralis.profile.bookmarks.v1");
-        let history_key = master_key.derive_subkey("astralis.profile.history.v1");
-        let settings_key = master_key.derive_subkey("astralis.profile.settings.v1");
-        let ext_storage_key = master_key.derive_subkey("astralis.profile.ext-storage.v1");
+        // 2. Derive BLAKE3 domain-separated vault passphrase subkey (storage subkeys are derived below).
         let vault_subkey = master_key.derive_subkey("astralis.profile.vault-passphrase.v1");
         let vault_passphrase = Zeroizing::new(hex::encode(vault_subkey.as_bytes()));
 
@@ -221,12 +244,15 @@ impl BrowserProfile {
                     None,
                 )
             } else {
+                let cache_dir = profile_dir.join("cache");
                 let cache = Arc::new(
-                    EncryptedCacheStore::open(
-                        profile_dir.join("cache"),
-                        cache_key,
-                        DEFAULT_CACHE_MAX_BYTES,
-                    )
+                    open_or_recover_store(&cache_dir, "encrypted HTTP cache", || {
+                        EncryptedCacheStore::open(
+                            &cache_dir,
+                            master_key.derive_subkey("astralis.profile.http-cache.v1"),
+                            DEFAULT_CACHE_MAX_BYTES,
+                        )
+                    })
                     .context("failed to open encrypted HTTP cache")?,
                 );
                 let temp = Arc::new(
@@ -237,42 +263,61 @@ impl BrowserProfile {
                 if let Err(err) = temp.purge_all() {
                     warn!("Failed to purge stale temp files on startup: {err}");
                 }
+                let cookies_path = profile_dir.join("cookies.aenc");
                 let cookies = Arc::new(
-                    EncryptedCookieStore::load_or_create(
-                        profile_dir.join("cookies.aenc"),
-                        cookie_key,
-                    )
+                    open_or_recover_store(&cookies_path, "encrypted cookie store", || {
+                        EncryptedCookieStore::load_or_create(
+                            &cookies_path,
+                            master_key.derive_subkey("astralis.profile.cookies.v1"),
+                        )
+                    })
                     .context("failed to open encrypted cookie store")?,
                 );
+                let bookmarks_path = profile_dir.join("bookmarks.aenc");
                 let bookmarks = Arc::new(
-                    EncryptedKvStore::load_or_create_with_context(
-                        profile_dir.join("bookmarks.aenc"),
-                        bookmarks_key,
-                        "astralis.kv.bookmarks.v1",
-                    )
+                    open_or_recover_store(&bookmarks_path, "encrypted bookmarks store", || {
+                        EncryptedKvStore::load_or_create_with_context(
+                            &bookmarks_path,
+                            master_key.derive_subkey("astralis.profile.bookmarks.v1"),
+                            "astralis.kv.bookmarks.v1",
+                        )
+                    })
                     .context("failed to open encrypted bookmarks store")?,
                 );
+                let history_path = profile_dir.join("history.aenc");
                 let history = Arc::new(
-                    EncryptedKvStore::load_or_create_with_context(
-                        profile_dir.join("history.aenc"),
-                        history_key,
-                        "astralis.kv.history.v1",
-                    )
+                    open_or_recover_store(&history_path, "encrypted history store", || {
+                        EncryptedKvStore::load_or_create_with_context(
+                            &history_path,
+                            master_key.derive_subkey("astralis.profile.history.v1"),
+                            "astralis.kv.history.v1",
+                        )
+                    })
                     .context("failed to open encrypted history store")?,
                 );
+                let settings_path = profile_dir.join("settings.aenc");
                 let settings = Arc::new(
-                    EncryptedKvStore::load_or_create_with_context(
-                        profile_dir.join("settings.aenc"),
-                        settings_key,
-                        "astralis.kv.settings.v1",
-                    )
+                    open_or_recover_store(&settings_path, "encrypted settings store", || {
+                        EncryptedKvStore::load_or_create_with_context(
+                            &settings_path,
+                            master_key.derive_subkey("astralis.profile.settings.v1"),
+                            "astralis.kv.settings.v1",
+                        )
+                    })
                     .context("failed to open encrypted settings store")?,
                 );
+                let ext_storage_path = profile_dir.join("extensions_storage.aenc");
                 let ext_storage_kv = Arc::new(
-                    EncryptedKvStore::load_or_create_with_context(
-                        profile_dir.join("extensions_storage.aenc"),
-                        ext_storage_key,
-                        "astralis.kv.extensions.v1",
+                    open_or_recover_store(
+                        &ext_storage_path,
+                        "encrypted extension storage",
+                        || {
+                            EncryptedKvStore::load_or_create_with_context(
+                                &ext_storage_path,
+                                master_key.derive_subkey("astralis.profile.ext-storage.v1"),
+                                "astralis.kv.extensions.v1",
+                            )
+                        },
                     )
                     .context("failed to open encrypted extension storage")?,
                 );
@@ -283,10 +328,18 @@ impl BrowserProfile {
                         Ok(v) => v,
                         Err(err) => {
                             warn!(
-                                "Could not open existing vault '{}': {err}; starting fresh in-memory vault",
+                                "Could not open existing vault '{}': {err}; preserving backup and initializing fresh vault",
                                 vpath.display()
                             );
-                            Vault::new()
+                            backup_unreadable_path(&vpath);
+                            let v = Vault::new();
+                            if let Err(save_err) = v.save(&vpath, &vault_passphrase) {
+                                warn!(
+                                    "Could not persist recovered vault '{}': {save_err}",
+                                    vpath.display()
+                                );
+                            }
+                            v
                         }
                     }
                 } else {
@@ -676,6 +729,67 @@ impl Drop for BrowserProfile {
     }
 }
 
+fn open_or_recover_store<T, F>(
+    path: &Path,
+    label: &str,
+    mut open_fn: F,
+) -> astralis_storage::Result<T>
+where
+    F: FnMut() -> astralis_storage::Result<T>,
+{
+    match open_fn() {
+        Ok(store) => Ok(store),
+        Err(err)
+            if path.exists()
+                && matches!(
+                    err,
+                    astralis_storage::StorageError::Crypto(_)
+                        | astralis_storage::StorageError::InvalidFormat(_)
+                        | astralis_storage::StorageError::Serialization(_)
+                ) =>
+        {
+            warn!(
+                "Could not decrypt existing {label} at '{}' ({err}); preserving backup and initializing fresh store",
+                path.display()
+            );
+            backup_unreadable_path(path);
+            open_fn()
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn backup_unreadable_path(path: &Path) {
+    if !path.exists() {
+        return;
+    }
+    let ts = OffsetDateTime::now_utc().unix_timestamp();
+    let base_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("store");
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+
+    for attempt in 0u32..100 {
+        let suffix = if attempt == 0 {
+            format!("{base_name}.backup-{ts}")
+        } else {
+            format!("{base_name}.backup-{ts}-{attempt}")
+        };
+        let candidate = parent.join(suffix);
+        if !candidate.exists() {
+            if let Err(err) = fs::rename(path, &candidate) {
+                warn!(
+                    "Failed to move unreadable store '{}' to backup '{}': {err}",
+                    path.display(),
+                    candidate.display()
+                );
+            }
+            return;
+        }
+    }
+}
+
 fn ext_storage_key_name(ext_id: &str, area: StorageArea) -> String {
     format!("ext:{ext_id}:{}", area.as_str())
 }
@@ -777,6 +891,43 @@ mod tests {
             reopened.vault.read().passwords()[0].password,
             "CorrectHorseBatteryStaple!"
         );
+    }
+
+    #[test]
+    fn recovers_cleanly_from_undecryptable_profile_stores() {
+        let tmp = TempDir::new().unwrap();
+        let profile_dir = tmp.path().join("recover_prof");
+        let config_dir = tmp.path().join("recover_cfg");
+
+        {
+            let profile = BrowserProfile::open_at(profile_dir.clone(), config_dir.clone()).unwrap();
+            profile
+                .add_bookmark("Saved".into(), "https://example.com".into())
+                .unwrap();
+            profile.set_active_theme("nord").unwrap();
+            profile.shutdown();
+        }
+
+        // Simulate a lost/healed keyring master key (e.g. after recovering from a 0-byte Linux
+        // Secret Service entry) by deleting the fallback keyring file so a brand-new key is minted.
+        let _ = fs::remove_file(profile_dir.join("keyring.aenc"));
+        // Also overwrite cookies.aenc with stale ciphertext bytes to guarantee recovery executes
+        // even on hosts where an OS keyring persisted the earlier key.
+        fs::write(profile_dir.join("cookies.aenc"), b"stale-key-ciphertext-blob").unwrap();
+
+        let recovered = BrowserProfile::open_at(profile_dir.clone(), config_dir).unwrap();
+        assert!(recovered.cookies.is_empty());
+
+        // Confirm the unreadable cookies.aenc was preserved as a timestamped backup rather than deleted.
+        let has_cookie_backup = fs::read_dir(&profile_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with("cookies.aenc.backup-"))
+            });
+        assert!(has_cookie_backup, "expected cookies.aenc.backup-* to exist");
     }
 
     #[test]

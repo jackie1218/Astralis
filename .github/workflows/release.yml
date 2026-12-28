@@ -272,6 +272,16 @@ jobs:
           tar -C dist -czf "out/${ARCHIVE_NAME}" astralis LICENSE README.md
           ls -lh "out/${ARCHIVE_NAME}"
 
+      - name: Package Linux AppImage
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          APPIMAGE_NAME="astralis-${RELEASE_TAG}-${{ matrix.target_slug }}.AppImage"
+          bash scripts/package-appimage.sh target/release/astralis "out/${APPIMAGE_NAME}" x86_64
+          DOM_OUT="$("out/${APPIMAGE_NAME}" --appimage-extract-and-run --headless --temporary-storage --dump-dom 'data:text/html,<!doctype html><h1>Astralis AppImage</h1>')"
+          echo "$DOM_OUT"
+          echo "$DOM_OUT" | grep -q "Astralis AppImage"
+
       - name: Package release archive (Windows)
         if: runner.os == 'Windows'
         shell: pwsh

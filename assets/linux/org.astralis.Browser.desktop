@@ -1,0 +1,21 @@
+[Desktop Entry]
+Type=Application
+Name=Astralis
+GenericName=Web Browser
+Comment=Lightweight, secure, themeable Servo-based web browser
+Exec=astralis %U
+Icon=astralis
+Terminal=false
+Categories=Network;WebBrowser;
+MimeType=text/html;text/xml;application/xhtml+xml;x-scheme-handler/http;x-scheme-handler/https;
+StartupNotify=true
+StartupWMClass=Astralis
+Actions=new-window;new-private-window;
+
+[Desktop Action new-window]
+Name=New Window
+Exec=astralis
+
+[Desktop Action new-private-window]
+Name=New Incognito Window
+Exec=astralis --incognito

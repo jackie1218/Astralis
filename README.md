@@ -32,7 +32,14 @@ Astralis embeds Servo via the [`servo/`](servo/) git submodule pointing to [`jac
 
 ---
 
-## Quick Start: Build & Run
+## Quick Start: Download or Build
+
+### Prebuilt Releases (Linux AppImage / `.tar.gz`, macOS, Windows)
+
+Download the latest release from [GitHub Releases](https://github.com/jackie1218/Astralis/releases/latest) (all binaries are checksummed in `SHA256SUMS.txt`):
+
+- **Linux AppImage (`astralis-<tag>-linux-x86_64.AppImage`)**: Make executable and run directly (`chmod +x astralis-*.AppImage && ./astralis-*.AppImage`). Running `--update` or clicking **Download & Install Update** inside the AppImage automatically fetches, SHA-256-verifies, and atomically replaces the AppImage file in place. You can also build an AppImage locally with `scripts/package-appimage.sh target/release/astralis out/astralis-linux-x86_64.AppImage`.
+- **Linux / macOS archive (`.tar.gz`)** & **Windows portable bundle (`.zip`)**: Extract and launch `astralis` / `astralis.exe`.
 
 ### 1. Clone with Submodule
 

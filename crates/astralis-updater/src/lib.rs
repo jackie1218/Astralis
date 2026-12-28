@@ -20,7 +20,7 @@ pub use github::{
     MAX_REDIRECTS, ReleaseAsset, UpdateCheckResult, UpdateConfig, UpdateInfo, evaluate_release,
     parse_version_tag, select_best_release, select_release_assets,
 };
-pub use platform::PlatformTarget;
+pub use platform::{PlatformTarget, current_update_target_path};
 pub use verify::{
     SHA256SUMS_ASSET_NAME, compute_sha256_bytes, compute_sha256_file, parse_sha256sums,
     verify_file_sha256,

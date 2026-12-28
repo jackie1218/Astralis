@@ -74,6 +74,35 @@ impl<T: SystemKeyring + ?Sized> SystemKeyring for Arc<T> {
     }
 }
 
+const OS_KEYRING_B64_PREFIX: &str = "av1:";
+
+/// Encodes arbitrary secret bytes into a printable ASCII string safe for all OS keyrings
+/// (including Linux Secret Service backends that enforce UTF-8 `text/plain` secrets).
+pub(crate) fn encode_os_keyring_secret(secret: &[u8]) -> Zeroizing<String> {
+    Zeroizing::new(format!(
+        "{OS_KEYRING_B64_PREFIX}{}",
+        BASE64_STANDARD.encode(secret)
+    ))
+}
+
+/// Decodes a string retrieved from an OS keyring back into raw secret bytes.
+/// Returns `Ok(None)` for empty strings so corrupt/uninitialized 0-byte entries self-heal.
+pub(crate) fn decode_os_keyring_secret(raw: Zeroizing<String>) -> Result<Option<Zeroizing<Vec<u8>>>> {
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    if let Some(b64) = raw.strip_prefix(OS_KEYRING_B64_PREFIX) {
+        let bytes = BASE64_STANDARD.decode(b64).map_err(|e| {
+            VaultError::Keyring(format!("corrupt base64 secret in OS keyring: {e}"))
+        })?;
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        return Ok(Some(Zeroizing::new(bytes)));
+    }
+    Ok(Some(Zeroizing::new(raw.as_bytes().to_vec())))
+}
+
 /// Direct OS system keyring integration:
 /// - **Linux**: Secret Service over D-Bus (`gnome-keyring`, KWallet, KeePassXC, etc.)
 /// - **Windows**: Windows Credential Manager (`CredWriteW` / `CredReadW`)
@@ -89,15 +118,15 @@ impl OsKeyring {
 
     /// Probes whether the native OS keyring daemon/service is currently reachable.
     ///
-    /// Performs a read-only lookup for a non-existent probe account; `Ok(_)` or `NoEntry`
-    /// indicates a live, accessible OS keyring backend.
+    /// Performs a read-only lookup for a non-existent probe account; `Ok(_)`, `NoEntry`, or
+    /// `BadEncoding` indicates a live, accessible OS keyring backend.
     pub fn is_available(&self) -> bool {
         #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
         {
             match keyring::Entry::new(ASTRALIS_KEYRING_SERVICE, "__astralis_availability_probe__") {
                 Ok(entry) => matches!(
-                    entry.get_secret(),
-                    Ok(_) | Err(keyring::Error::NoEntry)
+                    entry.get_password(),
+                    Ok(_) | Err(keyring::Error::NoEntry) | Err(keyring::Error::BadEncoding(_))
                 ),
                 Err(_) => false,
             }
@@ -115,8 +144,9 @@ impl SystemKeyring for OsKeyring {
         {
             let entry = keyring::Entry::new(service, account)
                 .map_err(|e| VaultError::Keyring(format!("OS keyring entry error: {e}")))?;
+            let encoded = encode_os_keyring_secret(secret);
             entry
-                .set_secret(secret)
+                .set_password(&encoded)
                 .map_err(|e| VaultError::Keyring(format!("OS keyring set_secret failed: {e}")))
         }
         #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
@@ -133,9 +163,17 @@ impl SystemKeyring for OsKeyring {
         {
             let entry = keyring::Entry::new(service, account)
                 .map_err(|e| VaultError::Keyring(format!("OS keyring entry error: {e}")))?;
-            match entry.get_secret() {
-                Ok(bytes) => Ok(Some(Zeroizing::new(bytes))),
+            match entry.get_password() {
+                Ok(pw) => decode_os_keyring_secret(Zeroizing::new(pw)),
                 Err(keyring::Error::NoEntry) => Ok(None),
+                // Backward-compatibility with any legacy raw-binary secret stored prior to av1: encoding.
+                Err(keyring::Error::BadEncoding(raw)) => {
+                    if raw.is_empty() {
+                        Ok(None)
+                    } else {
+                        Ok(Some(Zeroizing::new(raw)))
+                    }
+                },
                 Err(e) => Err(VaultError::Keyring(format!(
                     "OS keyring get_secret failed: {e}"
                 ))),
@@ -627,8 +665,14 @@ impl<K: SystemKeyring> VaultKeyringHelper<K> {
 
     /// Retrieves the 32-byte vault master key for `profile`, or generates and persists a new
     /// random 32-byte master key if none is currently stored.
+    ///
+    /// If an empty (0-byte) entry is encountered (for instance from a Secret Service daemon
+    /// that rejected a raw binary payload), it is treated as uninitialized and replaced with a
+    /// newly generated 32-byte key, followed by read-back verification.
     pub fn get_or_create_master_key(&self, profile: &str) -> Result<Zeroizing<[u8; KEY_LEN]>> {
-        if let Some(existing) = self.get_master_key(profile)? {
+        if let Some(existing) = self.get_master_key(profile)?
+            && !existing.is_empty()
+        {
             let arr: [u8; KEY_LEN] = existing.as_slice().try_into().map_err(|_| {
                 VaultError::Keyring(format!(
                     "stored vault master key for profile '{profile}' has invalid length {} (expected {KEY_LEN})",
@@ -641,6 +685,17 @@ impl<K: SystemKeyring> VaultKeyringHelper<K> {
         let mut key = Zeroizing::new([0u8; KEY_LEN]);
         rand::rng().fill_bytes(key.as_mut());
         self.store_master_key(profile, key.as_ref())?;
+
+        // Read-back verification ensures broken or locked keyring daemons don't silently
+        // persist empty/truncated keys that would fail on the next launch.
+        let read_back = self.get_master_key(profile)?;
+        if read_back.as_deref().map(Vec::as_slice) != Some(key.as_slice()) {
+            return Err(VaultError::Keyring(format!(
+                "keyring '{}' failed read-back verification after storing master key for profile '{profile}'",
+                self.keyring.backend_name()
+            )));
+        }
+
         Ok(key)
     }
 
@@ -661,3 +716,80 @@ impl<K: SystemKeyring> VaultKeyringHelper<K> {
         &self.keyring
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn os_keyring_encoding_roundtrips_binary_and_treats_empty_as_none() {
+        let mut raw = [0u8; KEY_LEN];
+        for (i, b) in raw.iter_mut().enumerate() {
+            // Includes NUL (0x00), high bytes (0x80..0xFF), invalid UTF-8 sequences.
+            *b = ((i * 37) & 0xFF) as u8;
+        }
+        raw[0] = 0x00;
+        raw[1] = 0xFF;
+        raw[2] = 0x80;
+
+        let encoded = encode_os_keyring_secret(&raw);
+        assert!(encoded.starts_with(OS_KEYRING_B64_PREFIX));
+        assert!(encoded.is_ascii());
+
+        let decoded = decode_os_keyring_secret(encoded)
+            .expect("decode should succeed")
+            .expect("non-empty secret should decode to Some");
+        assert_eq!(decoded.as_slice(), &raw);
+
+        // Empty or prefix-only payloads must be treated as absent so stale 0-byte entries self-heal.
+        assert!(decode_os_keyring_secret(Zeroizing::new(String::new())).unwrap().is_none());
+        assert!(decode_os_keyring_secret(Zeroizing::new("av1:".to_string())).unwrap().is_none());
+    }
+
+    #[test]
+    fn get_or_create_master_key_heals_existing_zero_byte_entry() {
+        let mem = MemoryKeyring::new();
+        let account = VaultKeyringHelper::<MemoryKeyring>::account_for_profile("default");
+        // Simulate a Secret Service daemon returning a 0-byte secret for an existing entry.
+        mem.set_secret(ASTRALIS_KEYRING_SERVICE, &account, &[])
+            .unwrap();
+
+        let helper = VaultKeyringHelper::new(mem);
+        let key = helper
+            .get_or_create_master_key("default")
+            .expect("0-byte stale entry should be automatically replaced");
+        assert_eq!(key.len(), KEY_LEN);
+        assert!(key.iter().any(|&b| b != 0));
+
+        // Second call returns the exact same healed key.
+        let key2 = helper.get_or_create_master_key("default").unwrap();
+        assert_eq!(*key, *key2);
+    }
+
+    struct SilentDropKeyring;
+    impl SystemKeyring for SilentDropKeyring {
+        fn set_secret(&self, _service: &str, _account: &str, _secret: &[u8]) -> Result<()> {
+            Ok(())
+        }
+        fn get_secret(&self, _service: &str, _account: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
+            Ok(Some(Zeroizing::new(Vec::new())))
+        }
+        fn delete_secret(&self, _service: &str, _account: &str) -> Result<bool> {
+            Ok(false)
+        }
+        fn backend_name(&self) -> &'static str {
+            "broken-mock-keyring"
+        }
+    }
+
+    #[test]
+    fn get_or_create_master_key_detects_silent_empty_persistence() {
+        let helper = VaultKeyringHelper::new(SilentDropKeyring);
+        let err = helper.get_or_create_master_key("default").unwrap_err();
+        assert!(
+            err.to_string().contains("failed read-back verification"),
+            "unexpected error: {err}"
+        );
+    }
+}
+

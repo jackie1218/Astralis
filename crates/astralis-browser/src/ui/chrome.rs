@@ -18,7 +18,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use astralis_security::{HttpsMode, PermissionDecision, SecurityBadge};
-use astralis_updater::{AutoUpdater, UpdateCheckResult, UpdateConfig, UpdateInfo, apply_update};
+use astralis_updater::{
+    AutoUpdater, UpdateCheckResult, UpdateConfig, UpdateInfo, apply_update,
+    current_update_target_path,
+};
 use astralis_vault::{ImportOptions, PasswordEntry, PasswordGenOptions, Vault};
 use crossbeam_channel::{Receiver, unbounded};
 use dpi::PhysicalSize;
@@ -1103,7 +1106,7 @@ impl BrowserChrome {
                 let verified = updater
                     .download_and_verify_blocking(&info, staging.path())
                     .map_err(|e| e.to_string())?;
-                let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+                let exe = current_update_target_path().map_err(|e| e.to_string())?;
                 let applied = apply_update(&verified, &exe).map_err(|e| e.to_string())?;
                 Ok(format!(
                     "Updated to v{} at {}. Restart Astralis to apply.",

@@ -833,3 +833,96 @@ where
         shutdown_tx: Some(shutdown_tx),
     }
 }
+
+#[tokio::test]
+async fn e2e_appimage_update_selects_appimage_and_swaps_in_place() {
+    let tag = "v0.2.0";
+    let tar_name = PlatformTarget::LinuxX86_64.expected_asset_name(tag);
+    let appimage_name = PlatformTarget::LinuxX86_64AppImage.expected_asset_name(tag);
+
+    let tar_bytes = build_tar_gz(&[("astralis", b"tar-binary-v0.2.0", 0o755)]);
+    let appimage_bytes = b"\x7fELF-astralis-v0.2.0-appimage".to_vec();
+
+    let tar_sha = compute_sha256_bytes(&tar_bytes);
+    let appimage_sha = compute_sha256_bytes(&appimage_bytes);
+    let checksums_txt = format!("{tar_sha}  {tar_name}\n{appimage_sha}  {appimage_name}\n");
+
+    let server = start_server_with_builder(|base| {
+        let release = GitHubRelease {
+            tag_name: tag.to_string(),
+            name: Some("Astralis v0.2.0".to_string()),
+            body: Some("Includes Linux AppImage.".to_string()),
+            draft: false,
+            prerelease: false,
+            html_url: format!("{base}/releases/tag/{tag}"),
+            published_at: None,
+            assets: vec![
+                ReleaseAsset {
+                    name: tar_name.clone(),
+                    browser_download_url: format!("{base}/download/{tar_name}"),
+                    size: tar_bytes.len() as u64,
+                    content_type: Some("application/gzip".to_string()),
+                },
+                ReleaseAsset {
+                    name: appimage_name.clone(),
+                    browser_download_url: format!("{base}/download/{appimage_name}"),
+                    size: appimage_bytes.len() as u64,
+                    content_type: Some("application/octet-stream".to_string()),
+                },
+                ReleaseAsset {
+                    name: SHA256SUMS_ASSET_NAME.to_string(),
+                    browser_download_url: format!("{base}/download/SHA256SUMS.txt"),
+                    size: checksums_txt.len() as u64,
+                    content_type: Some("text/plain".to_string()),
+                },
+            ],
+        };
+
+        let mut routes = HashMap::new();
+        routes.insert(
+            "/repos/jackie1218/Astralis/releases/latest".to_string(),
+            MockRoute::Json(serde_json::to_string(&release).unwrap()),
+        );
+        routes.insert(
+            format!("/download/{tar_name}"),
+            MockRoute::Bytes(tar_bytes.clone()),
+        );
+        routes.insert(
+            format!("/download/{appimage_name}"),
+            MockRoute::Bytes(appimage_bytes.clone()),
+        );
+        routes.insert(
+            "/download/SHA256SUMS.txt".to_string(),
+            MockRoute::Bytes(checksums_txt.as_bytes().to_vec()),
+        );
+        routes
+    })
+    .await;
+
+    let updater = AutoUpdater::with_target(
+        test_config(server.base_url(), "0.1.2", false),
+        PlatformTarget::LinuxX86_64AppImage,
+    )
+    .unwrap();
+
+    let UpdateCheckResult::UpdateAvailable(info) = updater.check_for_update().await.unwrap() else {
+        panic!("expected UpdateAvailable");
+    };
+    assert_eq!(info.asset.name, appimage_name);
+    assert_eq!(info.target, PlatformTarget::LinuxX86_64AppImage);
+
+    let staging = tempdir().unwrap();
+    let verified = updater
+        .download_and_verify(&info, staging.path())
+        .await
+        .unwrap();
+    assert_eq!(verified.sha256, appimage_sha);
+
+    let install_dir = tempdir().unwrap();
+    let installed_appimage = install_dir.path().join("Astralis.AppImage");
+    fs::write(&installed_appimage, b"old-appimage-v0.1.2").unwrap();
+
+    let applied = apply_update(&verified, &installed_appimage).unwrap();
+    assert_eq!(applied.version, semver::Version::new(0, 2, 0));
+    assert_eq!(fs::read(&installed_appimage).unwrap(), appimage_bytes);
+}

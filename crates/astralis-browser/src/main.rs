@@ -8,7 +8,10 @@ use astralis_browser::cli::{CliArgs, extract_content_process_token};
 use astralis_browser::headless::run_headless_cli;
 use astralis_browser::profile::BrowserProfile;
 use astralis_browser::ui::run_desktop;
-use astralis_updater::{AutoUpdater, UpdateCheckResult, UpdateConfig, apply_update, cleanup_old_binary};
+use astralis_updater::{
+    AutoUpdater, UpdateCheckResult, UpdateConfig, apply_update, cleanup_old_binary,
+    current_update_target_path,
+};
 use astralis_vault::ImportOptions;
 use clap::Parser;
 use log::warn;
@@ -19,7 +22,7 @@ fn main() -> ExitCode {
     astralis_browser::init_crypto();
 
     // 2. Clean up leftover `.old` updater backups from a previous self-update (notably on Windows).
-    if let Ok(exe) = env::current_exe()
+    if let Ok(exe) = current_update_target_path()
         && let Err(err) = cleanup_old_binary(&exe)
     {
         eprintln!("warning: failed to clean up previous binary backup: {err}");
@@ -94,7 +97,8 @@ fn dispatch(cli: CliArgs) -> Result<()> {
                 let staging = tempfile::TempDir::new()?;
                 let verified = updater.download_and_verify_blocking(&info, staging.path())?;
                 println!("Verified SHA-256: {}", verified.sha256);
-                let exe = env::current_exe().context("failed to determine current executable")?;
+                let exe = current_update_target_path()
+                    .context("failed to determine current executable or AppImage path")?;
                 let applied = apply_update(&verified, &exe)?;
                 println!(
                     "Updated Astralis to v{} at {}.",
