@@ -1,7 +1,7 @@
 //! Theme loading, `extends` inheritance resolution, live theme switching,
 //! CSS custom property export for `astralis://` pages, and `egui::Visuals` rendering.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use egui::style::{Selection, WidgetVisuals, Widgets};
@@ -509,7 +509,7 @@ impl ThemeManager {
             return Ok(report);
         }
 
-        let mut pending: HashMap<String, (PathBuf, RawThemeFile)> = HashMap::new();
+        let mut pending: BTreeMap<String, (PathBuf, RawThemeFile)> = BTreeMap::new();
         let mut entries: Vec<PathBuf> = std::fs::read_dir(&dir)?
             .filter_map(|e| e.ok().map(|entry| entry.path()))
             .collect();
@@ -549,13 +549,12 @@ impl ThemeManager {
         // Resolve all pending custom themes with recursive inheritance & cycle detection.
         let ids: Vec<String> = pending.keys().cloned().collect();
         for id in ids {
-            if resolved.contains_key(&id) && !pending.contains_key(&id) {
+            if !pending.contains_key(&id) {
                 continue;
             }
             let mut visiting = HashSet::new();
             match resolve_pending_theme(&id, &mut pending, &mut resolved, &mut visiting) {
-                Ok(true) => report.loaded += 1,
-                Ok(false) => {}
+                Ok(count) => report.loaded += count,
                 Err((path, err)) => {
                     report.warnings.push(ThemeLoadWarning {
                         path,
@@ -701,28 +700,28 @@ impl ThemeManager {
 
 fn resolve_pending_theme(
     id: &str,
-    pending: &mut HashMap<String, (PathBuf, RawThemeFile)>,
+    pending: &mut BTreeMap<String, (PathBuf, RawThemeFile)>,
     resolved: &mut BTreeMap<String, ThemeDefinition>,
     visiting: &mut HashSet<String>,
-) -> Result<bool, (PathBuf, ThemeError)> {
+) -> Result<usize, (PathBuf, ThemeError)> {
     let Some((path, raw)) = pending.remove(id) else {
-        return Ok(false);
+        return Ok(0);
     };
 
     if !visiting.insert(id.to_string()) {
         return Err((path, ThemeError::InheritanceCycle(id.to_string())));
     }
 
+    let mut loaded_count = 0usize;
     let base_theme = if let Some(parent_id) = raw.extends.as_deref() {
         if visiting.contains(parent_id) {
             return Err((path, ThemeError::InheritanceCycle(parent_id.to_string())));
         }
-        if !resolved.contains_key(parent_id)
-            && pending.contains_key(parent_id)
-            && let Err((_, parent_err)) =
-                resolve_pending_theme(parent_id, pending, resolved, visiting)
-        {
-            return Err((path, parent_err));
+        if !resolved.contains_key(parent_id) && pending.contains_key(parent_id) {
+            match resolve_pending_theme(parent_id, pending, resolved, visiting) {
+                Ok(parent_loaded) => loaded_count += parent_loaded,
+                Err((_, parent_err)) => return Err((path, parent_err)),
+            }
         }
         match resolved.get(parent_id) {
             Some(base) => Some(base.clone()),
@@ -737,7 +736,7 @@ fn resolve_pending_theme(
     match raw.resolve_with_base(base_theme.as_ref()) {
         Ok(theme) => {
             resolved.insert(theme.id.clone(), theme);
-            Ok(true)
+            Ok(loaded_count + 1)
         }
         Err(err) => Err((path, err)),
     }

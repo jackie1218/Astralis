@@ -614,12 +614,19 @@ impl AutoUpdater {
 }
 
 pub(crate) fn build_https_client(context_url: &str) -> Result<HttpsClient> {
-    let https = hyper_rustls::HttpsConnectorBuilder::new()
-        .with_provider_and_webpki_roots(rustls::crypto::aws_lc_rs::default_provider())
-        .map_err(|e| UpdaterError::HttpRequest {
-            url: context_url.to_string(),
-            reason: format!("TLS provider initialization failed: {e}"),
-        })?
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    let builder = match hyper_rustls::HttpsConnectorBuilder::new()
+        .with_provider_and_native_roots(provider.clone())
+    {
+        Ok(b) => b,
+        Err(_) => hyper_rustls::HttpsConnectorBuilder::new()
+            .with_provider_and_webpki_roots(provider)
+            .map_err(|e| UpdaterError::HttpRequest {
+                url: context_url.to_string(),
+                reason: format!("TLS provider initialization failed: {e}"),
+            })?,
+    };
+    let https = builder
         .https_or_http()
         .enable_http1()
         .enable_http2()

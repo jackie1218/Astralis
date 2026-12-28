@@ -28,7 +28,6 @@ rust-version = "1.89.0"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/jackie1218/Astralis"
 authors = ["Astralis Contributors"]
-description = "Astralis — a lightweight, secure, themeable Servo-based web browser"
 
 [workspace.dependencies]
 # Internal workspace crates
@@ -38,7 +37,6 @@ astralis-security = { path = "crates/astralis-security" }
 astralis-theme = { path = "crates/astralis-theme" }
 astralis-updater = { path = "crates/astralis-updater" }
 astralis-extensions = { path = "crates/astralis-extensions" }
-astralis-browser = { path = "crates/astralis-browser" }
 
 # Servo engine submodule crates
 servo = { path = "servo/components/servo", default-features = false }
@@ -47,7 +45,6 @@ webdriver_server = { package = "servo-webdriver-server", path = "servo/component
 
 # Cryptography & Security (aligned with Servo workspace versions)
 aes = { version = "0.9", features = ["zeroize"] }
-aes-gcm = { version = "0.11", features = ["zeroize"] }
 argon2 = { version = "0.6", features = ["alloc"] }
 blake3 = "1"
 cbc = { version = "0.2", features = ["alloc", "zeroize"] }
@@ -55,7 +52,6 @@ chacha20poly1305 = { version = "0.11", features = ["rand_core", "zeroize"] }
 ciborium = "0.2.2"
 ed25519-dalek = { version = "3.0", features = ["alloc", "pkcs8", "rand_core", "zeroize"] }
 hex = "0.4"
-hkdf = "0.13"
 p256 = { version = "0.14", features = ["ecdsa", "pkcs8"] }
 pbkdf2 = { version = "0.13", features = ["hmac"] }
 pkcs8 = "0.11"
@@ -94,7 +90,7 @@ headers = "0.4"
 http = "1.4"
 http-body-util = "0.1"
 hyper = { version = "1.10", features = ["client", "server", "http1", "http2"] }
-hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "logging", "tls12", "webpki-tokio", "aws-lc-rs"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "logging", "native-tokio", "tls12", "webpki-tokio", "aws-lc-rs"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "tokio", "server-auto"] }
 log = "0.4.32"
 mime_guess = "2.0.5"

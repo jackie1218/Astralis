@@ -245,6 +245,19 @@ jobs:
           echo "Building Astralis version ${ASTRALIS_RELEASE_VERSION} (tag ${RELEASE_TAG})"
           cargo build --release -p astralis-browser
 
+      - name: Run core crate test suite
+        run: cargo test --release -p astralis-storage -p astralis-vault -p astralis-security -p astralis-theme -p astralis-updater -p astralis-extensions
+
+      - name: Run Linux headless smoketest & web-spec conformance suite
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          ./target/release/astralis --version
+          DOM_OUT="$(./target/release/astralis --headless --temporary-storage --dump-dom 'data:text/html,<!doctype html><h1>Astralis Release</h1>')"
+          echo "$DOM_OUT"
+          echo "$DOM_OUT" | grep -q "Astralis Release"
+          cargo test --release -p astralis-web-tests
+
       - name: Package release archive (Linux / macOS)
         if: runner.os != 'Windows'
         run: |
