@@ -2078,3 +2078,510 @@ fn import_firefox_logins_json_reports_locked_nss_counter() {
     assert!(report.warnings.iter().all(|w| w.contains("NSS-encrypted")));
     assert_eq!(vault.passwords()[0].password, "plain-ff-password");
 }
+
+// =============================================================================
+// 6. Firefox NSS key4.db + logins.json, Multi-Secret v11, SQLite Edge Cases
+// =============================================================================
+
+#[test]
+fn firefox_nss_3des_nist_and_hmac_sha1_rfc2202_vectors() {
+    use astralis_vault::firefox_nss::{
+        des3_ede_cbc_decrypt, des3_ede_cbc_encrypt, des3_ede_decrypt_block,
+        des3_ede_encrypt_block, hmac_sha1,
+    };
+
+    // 1. Textbook FIPS 46-3 single-DES vector via 3DES EDE with K1 == K2 == K3
+    let des_k: [u8; 8] = hex::decode("133457799bbcdff1").unwrap().try_into().unwrap();
+    let mut k_single = [0u8; 24];
+    k_single[0..8].copy_from_slice(&des_k);
+    k_single[8..16].copy_from_slice(&des_k);
+    k_single[16..24].copy_from_slice(&des_k);
+    let pt_single: [u8; 8] = hex::decode("0123456789abcdef").unwrap().try_into().unwrap();
+    let ct_single = des3_ede_encrypt_block(&k_single, pt_single);
+    assert_eq!(hex::encode(ct_single), "85e813540f0ab405");
+    assert_eq!(des3_ede_decrypt_block(&k_single, ct_single), pt_single);
+
+    // 2. NIST 3-key 3DES-EDE ECB block vector (cross-verified with OpenSSL `des-ede3`)
+    let key3: [u8; 24] = hex::decode("0123456789abcdef23456789abcdef01456789abcdef0123")
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let pt_ecb: [u8; 8] = *b"The quic";
+    let ct_ecb = des3_ede_encrypt_block(&key3, pt_ecb);
+    assert_eq!(hex::encode(ct_ecb), "1ccf23869d09333e");
+    assert_eq!(des3_ede_decrypt_block(&key3, ct_ecb), pt_ecb);
+
+    // 3. 3-key 3DES-EDE-CBC multi-block PKCS#7 vector (cross-verified with OpenSSL `des-ede3-cbc`)
+    let iv: [u8; 8] = hex::decode("1234567890abcdef").unwrap().try_into().unwrap();
+    let pt_cbc = b"The quick brown fox jumped over the lazy dog!";
+    let ct_cbc = des3_ede_cbc_encrypt(&key3, &iv, pt_cbc);
+    assert_eq!(
+        hex::encode(&ct_cbc),
+        "5ba523a59a5109710da06400f058192a743dc4df1c592655e14c77fb943539c34ad7de9efd4855a2b693d83e93c29cbb"
+    );
+    let dec_cbc = des3_ede_cbc_decrypt(&key3, &iv, &ct_cbc).unwrap();
+    assert_eq!(dec_cbc.as_slice(), pt_cbc);
+
+    // Tampered ciphertext must fail PKCS#7 padding check
+    let mut bad_ct = ct_cbc.clone();
+    let last = bad_ct.len() - 1;
+    bad_ct[last] ^= 0xFF;
+    assert!(des3_ede_cbc_decrypt(&key3, &iv, &bad_ct).is_err());
+
+    // 4. RFC 2202 HMAC-SHA1 test cases 1, 2, and 6 (>64-byte key)
+    assert_eq!(
+        hex::encode(hmac_sha1(&[0x0bu8; 20], b"Hi There")),
+        "b617318655057264e28bc0b6fb378c8ef146be00"
+    );
+    assert_eq!(
+        hex::encode(hmac_sha1(b"Jefe", b"what do ya want for nothing?")),
+        "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79"
+    );
+    assert_eq!(
+        hex::encode(hmac_sha1(
+            &[0xaau8; 80],
+            b"Test Using Larger Than Block-Size Key - Hash Key First"
+        )),
+        "aa4ae5e15272d00e95705637ce8a3b55ed402112"
+    );
+}
+
+fn create_synthetic_key4_db(
+    path: &std::path::Path,
+    global_salt: &[u8],
+    item2_blob: &[u8],
+    private_rows: &[(&[u8], Vec<u8>)],
+) {
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE metaData (id TEXT, item1 BLOB, item2 BLOB);
+         CREATE TABLE nssPrivate (id INTEGER PRIMARY KEY, a11 BLOB, a102 BLOB);",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO metaData (id, item1, item2) VALUES ('password', ?1, ?2)",
+        rusqlite::params![global_salt, item2_blob],
+    )
+    .unwrap();
+    for (idx, (a102, a11)) in private_rows.iter().enumerate() {
+        conn.execute(
+            "INSERT INTO nssPrivate (id, a11, a102) VALUES (?1, ?2, ?3)",
+            rusqlite::params![(idx + 1) as i64, a11, *a102],
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn firefox_key4_pbes2_14b_and_16b_iv_3des_and_ff144_aes256_and_auto_sibling() {
+    use astralis_vault::firefox_nss::{
+        DEFAULT_NSS_SDR_KEY_ID, encode_nss_pbes2_aes256_cbc, encrypt_firefox_sdr_3des,
+        encrypt_firefox_sdr_aes256,
+    };
+
+    let global_salt = b"0123456789abcdef0123";
+    let entry_salt_check = b"check-entry-salt-32-bytes-long!!";
+    let entry_salt_3des = b"3des--entry-salt-32-bytes-long!!";
+    let entry_salt_aes = b"aes---entry-salt-32-bytes-long!!";
+
+    // Test both 14-byte NSS IV quirk AND standard 16-byte IV in PBES2 `key4.db`.
+    let iv_14 = b"14byte-nss-iv!";
+    let iv_16 = b"16byte-std-iv!!!";
+
+    let key_3des: [u8; 24] = *b"0123456789abcdef01234567";
+    let key_aes256: [u8; 32] = *b"0123456789abcdef0123456789abcdef";
+
+    let item2 = encode_nss_pbes2_aes256_cbc(
+        global_salt,
+        "",
+        entry_salt_check,
+        10,
+        iv_14,
+        b"password-check",
+    )
+    .unwrap();
+    let a11_3des = encode_nss_pbes2_aes256_cbc(
+        global_salt,
+        "",
+        entry_salt_3des,
+        10,
+        iv_14,
+        &key_3des,
+    )
+    .unwrap();
+    let a11_aes256 = encode_nss_pbes2_aes256_cbc(
+        global_salt,
+        "",
+        entry_salt_aes,
+        10,
+        iv_16,
+        &key_aes256,
+    )
+    .unwrap();
+
+    // Both keys intentionally share `DEFAULT_NSS_SDR_KEY_ID` (matching real Firefox 144+ key4.db!).
+    let dir = tempdir().unwrap();
+    let key4_path = dir.path().join("key4.db");
+    create_synthetic_key4_db(
+        &key4_path,
+        global_salt,
+        &item2,
+        &[
+            (&DEFAULT_NSS_SDR_KEY_ID, a11_3des),
+            (&DEFAULT_NSS_SDR_KEY_ID, a11_aes256),
+        ],
+    );
+
+    let enc_u_3des =
+        encrypt_firefox_sdr_3des(&DEFAULT_NSS_SDR_KEY_ID, &key_3des, b"iv3des01", b"legacy_fox");
+    let enc_p_3des = encrypt_firefox_sdr_3des(
+        &DEFAULT_NSS_SDR_KEY_ID,
+        &key_3des,
+        b"iv3des02",
+        b"pre-ff144-3des-secret!",
+    );
+    let enc_u_aes16 = encrypt_firefox_sdr_aes256(
+        &DEFAULT_NSS_SDR_KEY_ID,
+        &key_aes256,
+        b"ff144-aes-iv-16!",
+        b"modern_fox",
+    )
+    .unwrap();
+    let enc_p_aes14 = encrypt_firefox_sdr_aes256(
+        &DEFAULT_NSS_SDR_KEY_ID,
+        &key_aes256,
+        b"ff144-iv-14byt",
+        b"ff144-aes256-cbc-secret!",
+    )
+    .unwrap();
+
+    let logins_json = serde_json::json!({
+        "nextId": 3,
+        "logins": [
+            {
+                "id": 1,
+                "hostname": "https://legacy.firefox.test",
+                "encryptedUsername": enc_u_3des,
+                "encryptedPassword": enc_p_3des,
+                "timeCreated": 1700000000000i64,
+                "timePasswordChanged": 1700001000000i64
+            },
+            {
+                "id": 2,
+                "hostname": "https://ff144.firefox.test",
+                "encryptedUsername": enc_u_aes16,
+                "encryptedPassword": enc_p_aes14,
+                "timeCreated": 1760000000000i64,
+                "timePasswordChanged": 1760001000000i64
+            }
+        ]
+    });
+    let logins_path = dir.path().join("logins.json");
+    std::fs::write(&logins_path, serde_json::to_vec_pretty(&logins_json).unwrap()).unwrap();
+
+    // `import_file` with default empty options MUST auto-discover sibling `key4.db`!
+    let mut vault = Vault::new();
+    let report = import_file(&mut vault, &logins_path, &ImportOptions::default()).unwrap();
+    assert_eq!(report.format_detected, ImportFormat::FirefoxLoginsJson);
+    assert_eq!(report.imported, 2);
+    assert_eq!(report.failed, 0);
+    assert_eq!(report.locked_keyring, 0);
+
+    let by_user: HashMap<&str, &PasswordEntry> = vault
+        .passwords()
+        .iter()
+        .map(|p| (p.username.as_str(), p))
+        .collect();
+    assert_eq!(by_user["legacy_fox"].password, "pre-ff144-3des-secret!");
+    assert_eq!(by_user["legacy_fox"].origin, "https://legacy.firefox.test");
+    assert_eq!(by_user["modern_fox"].password, "ff144-aes256-cbc-secret!");
+    assert_eq!(by_user["modern_fox"].origin, "https://ff144.firefox.test");
+}
+
+#[test]
+fn firefox_key4_legacy_3des_pbe_and_primary_password_locking() {
+    use astralis_vault::FirefoxKeyStore;
+    use astralis_vault::firefox_nss::{
+        DEFAULT_NSS_SDR_KEY_ID, encode_nss_legacy_3des_pbe, encrypt_firefox_sdr_3des,
+    };
+
+    let global_salt = b"legacy-global-salt!!";
+    let primary_pw = "CorrectPrimaryPassword!42";
+    let key_3des: [u8; 24] = *b"legacy3deskeymaterial123";
+
+    let item2 = encode_nss_legacy_3des_pbe(
+        global_salt,
+        primary_pw,
+        b"legacy-check-salt-20",
+        b"password-check",
+    );
+    let a11 = encode_nss_legacy_3des_pbe(
+        global_salt,
+        primary_pw,
+        b"legacy-key-salt-20!!",
+        &key_3des,
+    );
+
+    let dir = tempdir().unwrap();
+    let key4_path = dir.path().join("key4.db");
+    create_synthetic_key4_db(
+        &key4_path,
+        global_salt,
+        &item2,
+        &[(&DEFAULT_NSS_SDR_KEY_ID, a11)],
+    );
+
+    // Opening with empty Primary Password MUST return `VaultError::KeyringLocked`.
+    let err = FirefoxKeyStore::open(&key4_path, "").unwrap_err();
+    assert!(
+        matches!(&err, VaultError::KeyringLocked(msg) if msg.contains("Primary Password")),
+        "expected KeyringLocked mentioning Primary Password, got {err:?}"
+    );
+
+    let enc_u =
+        encrypt_firefox_sdr_3des(&DEFAULT_NSS_SDR_KEY_ID, &key_3des, b"ivlegacy", b"alice_ff");
+    let enc_p = encrypt_firefox_sdr_3des(
+        &DEFAULT_NSS_SDR_KEY_ID,
+        &key_3des,
+        b"ivlegac2",
+        b"protected-secret",
+    );
+    let logins_path = dir.path().join("logins.json");
+    std::fs::write(
+        &logins_path,
+        serde_json::to_vec(&serde_json::json!({
+            "logins": [{
+                "hostname": "https://primary.firefox.test",
+                "encryptedUsername": enc_u,
+                "encryptedPassword": enc_p
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Import without Primary Password -> locked_keyring = 1 with Primary Password warning.
+    let mut locked_vault = Vault::new();
+    let rep_locked = import_file(&mut locked_vault, &logins_path, &ImportOptions::default()).unwrap();
+    assert_eq!(rep_locked.imported, 0);
+    assert_eq!(rep_locked.failed, 1);
+    assert_eq!(rep_locked.locked_keyring, 1);
+    assert!(rep_locked.warnings[0].contains("Primary Password"));
+
+    // Import WITH Primary Password -> decrypts cleanly!
+    let mut unlocked_vault = Vault::new();
+    let opts = ImportOptions {
+        firefox_primary_password: Some(Zeroizing::new(primary_pw.to_string())),
+        ..Default::default()
+    };
+    let dbg = format!("{opts:?}");
+    assert!(!dbg.contains(primary_pw), "Debug must redact firefox_primary_password");
+    assert!(dbg.contains("[REDACTED]"));
+
+    let rep_ok = import_file(&mut unlocked_vault, &logins_path, &opts).unwrap();
+    assert_eq!(rep_ok.imported, 1);
+    assert_eq!(rep_ok.failed, 0);
+    assert_eq!(rep_ok.locked_keyring, 0);
+    assert_eq!(unlocked_vault.passwords()[0].username, "alice_ff");
+    assert_eq!(unlocked_vault.passwords()[0].password, "protected-secret");
+}
+
+#[test]
+fn firefox_key4_wal_locked_db_decrypts_cleanly() {
+    use astralis_vault::firefox_nss::{
+        DEFAULT_NSS_SDR_KEY_ID, encode_nss_pbes2_aes256_cbc, encrypt_firefox_sdr_aes256,
+    };
+
+    let dir = tempdir().unwrap();
+    let key4_path = dir.path().join("key4.db");
+    let global_salt = b"wal-global-salt-20!!";
+    let key_aes: [u8; 32] = *b"wal-aes-256-key-32-bytes-long!!!";
+    let item2 = encode_nss_pbes2_aes256_cbc(
+        global_salt,
+        "",
+        b"wal-check-salt-32-bytes-padding!",
+        5,
+        b"14byte-wal-iv!",
+        b"password-check",
+    )
+    .unwrap();
+    let a11 = encode_nss_pbes2_aes256_cbc(
+        global_salt,
+        "",
+        b"wal-a11---salt-32-bytes-padding!",
+        5,
+        b"16byte-wal-iv!!!",
+        &key_aes,
+    )
+    .unwrap();
+
+    // Open `key4.db` in WAL mode and hold an active write transaction open during import!
+    let writer = Connection::open(&key4_path).unwrap();
+    writer
+        .execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE metaData (id TEXT, item1 BLOB, item2 BLOB);
+             CREATE TABLE nssPrivate (id INTEGER PRIMARY KEY, a11 BLOB, a102 BLOB);",
+        )
+        .unwrap();
+    writer
+        .execute(
+            "INSERT INTO metaData (id, item1, item2) VALUES ('password', ?1, ?2)",
+            rusqlite::params![global_salt.as_slice(), item2],
+        )
+        .unwrap();
+    writer
+        .execute(
+            "INSERT INTO nssPrivate (id, a11, a102) VALUES (1, ?1, ?2)",
+            rusqlite::params![a11, DEFAULT_NSS_SDR_KEY_ID.as_slice()],
+        )
+        .unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+    let logins_path = dir.path().join("logins.json");
+    let enc_u = encrypt_firefox_sdr_aes256(
+        &DEFAULT_NSS_SDR_KEY_ID,
+        &key_aes,
+        b"16byte-wal-u-iv!",
+        b"wal_fox",
+    )
+    .unwrap();
+    let enc_p = encrypt_firefox_sdr_aes256(
+        &DEFAULT_NSS_SDR_KEY_ID,
+        &key_aes,
+        b"16byte-wal-p-iv!",
+        b"wal-live-secret!",
+    )
+    .unwrap();
+    std::fs::write(
+        &logins_path,
+        serde_json::to_vec(&serde_json::json!({
+            "logins": [{
+                "hostname": "https://wal.firefox.test",
+                "encryptedUsername": enc_u,
+                "encryptedPassword": enc_p
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut vault = Vault::new();
+    let report = import_file(&mut vault, &logins_path, &ImportOptions::default()).unwrap();
+    assert_eq!(report.imported, 1);
+    assert_eq!(report.failed, 0);
+    assert_eq!(vault.passwords()[0].username, "wal_fox");
+    assert_eq!(vault.passwords()[0].password, "wal-live-secret!");
+
+    let _ = writer.execute_batch("ROLLBACK;");
+    drop(writer);
+}
+
+#[test]
+fn chromium_linux_v11_multi_secret_and_empty_key_fallbacks() {
+    let real_v11_secret = "kwallet-vivaldi-chrome-safe-storage-secret";
+    let stale_v11_secret = "stale-wrong-secret";
+
+    let blob_multi = encrypt_chromium_v11_linux("multi-secret-pw!", real_v11_secret);
+    let blob_empty_v11 = encrypt_chromium_v11_linux("empty-key-v11-pw!", "");
+    let blob_empty_v10 = encrypt_chromium_v10_linux("empty-key-v10-pw!", Some(""));
+
+    // Multi-secret candidate list succeeds even when `chromium_v11_secret` is stale.
+    let opts_multi = ImportOptions {
+        chromium_v11_secret: Some(stale_v11_secret.to_string()),
+        chromium_v11_secrets: vec![
+            Zeroizing::new("another-wrong-secret".to_string()),
+            Zeroizing::new(real_v11_secret.to_string()),
+        ],
+        ..Default::default()
+    };
+    let dbg = format!("{opts_multi:?}");
+    assert!(!dbg.contains(real_v11_secret));
+    assert!(!dbg.contains(stale_v11_secret));
+    assert!(dbg.contains("[2 REDACTED]"));
+
+    assert_eq!(
+        decrypt_chromium_password(&blob_multi, &opts_multi).unwrap(),
+        "multi-secret-pw!"
+    );
+
+    // Empty-string `""` fallback works for BOTH `v11` and `v10` (with default options AND with
+    // non-matching explicit `v11` secret).
+    assert_eq!(
+        decrypt_chromium_password(&blob_empty_v11, &ImportOptions::default()).unwrap(),
+        "empty-key-v11-pw!"
+    );
+    assert_eq!(
+        decrypt_chromium_password(&blob_empty_v11, &opts_multi).unwrap(),
+        "empty-key-v11-pw!"
+    );
+    assert_eq!(
+        decrypt_chromium_password(&blob_empty_v10, &ImportOptions::default()).unwrap(),
+        "empty-key-v10-pw!"
+    );
+
+    // Diagnostic propagates into `KeyringLocked` error when no secret is available.
+    let opts_diag = ImportOptions {
+        key_lookup_diagnostic: Some("KDE KWallet denied access".to_string()),
+        ..Default::default()
+    };
+    let err = decrypt_chromium_password(&blob_multi, &opts_diag).unwrap_err();
+    assert!(
+        matches!(&err, VaultError::KeyringLocked(m) if m.contains("KDE KWallet denied access")),
+        "expected diagnostic in KeyringLocked error, got {err:?}"
+    );
+}
+
+#[test]
+fn chromium_sqlite_text_password_value_action_url_fallback_and_zero_byte_skip() {
+    let dir = tempdir().unwrap();
+
+    // 1. 0-byte `Login Data` stub file must be skipped cleanly without errors or warnings.
+    let empty_db = dir.path().join("Login Data");
+    std::fs::write(&empty_db, b"").unwrap();
+    let mut empty_vault = Vault::new();
+    let rep_empty_direct =
+        import_chromium_sqlite_path(&mut empty_vault, &empty_db, &ImportOptions::default())
+            .unwrap();
+    assert_eq!(rep_empty_direct.imported, 0);
+    assert_eq!(rep_empty_direct.failed, 0);
+    assert!(rep_empty_direct.warnings.is_empty());
+
+    let rep_empty_file =
+        import_file(&mut empty_vault, &empty_db, &ImportOptions::default()).unwrap();
+    assert_eq!(rep_empty_file.format_detected, ImportFormat::ChromiumSqlite);
+    assert_eq!(rep_empty_file.imported, 0);
+    assert_eq!(rep_empty_file.failed, 0);
+    assert!(rep_empty_file.warnings.is_empty());
+
+    // 2. SQLite `TEXT` `password_value` + empty `origin_url` falling back to `action_url`.
+    let text_db = dir.path().join("Login Data For Account");
+    let conn = Connection::open(&text_db).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE logins (
+            origin_url VARCHAR NOT NULL,
+            action_url VARCHAR,
+            username_value VARCHAR,
+            password_value TEXT,
+            signon_realm VARCHAR NOT NULL,
+            blacklisted_by_user INTEGER NOT NULL DEFAULT 0
+        );",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO logins VALUES ('', 'https://action.chromium.test/submit', 'text_user', 'plain-text-col-pw', '', 0)",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    let mut vault = Vault::new();
+    let rep = import_chromium_sqlite_path(&mut vault, &text_db, &ImportOptions::default()).unwrap();
+    assert_eq!(rep.imported, 1);
+    assert_eq!(rep.failed, 0);
+    assert_eq!(vault.passwords()[0].origin, "https://action.chromium.test");
+    assert_eq!(vault.passwords()[0].username, "text_user");
+    assert_eq!(vault.passwords()[0].password, "plain-text-col-pw");
+}
+

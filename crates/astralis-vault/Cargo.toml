@@ -37,6 +37,7 @@ uuid.workspace = true
 zeroize.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+dbus = "0.9"
 dbus-secret-service = { version = "4.2", features = ["crypto-rust"] }
 keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }
 
@@ -45,3 +46,4 @@ keyring = { version = "3", features = ["windows-native"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3", features = ["apple-native"] }
+security-framework-sys = "2"

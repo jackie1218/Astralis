@@ -14,7 +14,7 @@ use astralis_extensions::{
 };
 use astralis_security::{
     BlockDecision, NavigationDecision, PermissionDecision, PermissionKind, SecurityBadge,
-    SubresourceDecision, UrlThreatKind,
+    SubresourceDecision, TlsConnectionInfo, UrlThreatKind, parse_x509_chain,
 };
 use astralis_storage::{SameSitePolicy, StoredCookie};
 use cookie::{Cookie, Expiration, SameSite};
@@ -28,11 +28,12 @@ use serde::{Deserialize, Serialize};
 use servo::profile_traits::mem::MemoryReportResult;
 use servo::user_contents::{UserScript, UserStyleSheet};
 use servo::{
-    CookieSource, Cursor, DeviceIndependentPixel, DeviceIntPoint, DeviceIntRect,
-    DevicePixel, EmbedderControl, EmbedderControlId, EventLoopWaker, GenericSender, InputEventId,
-    InputEventResult, JSValue, LoadStatus, NavigationRequest, PermissionFeature, PermissionRequest,
-    Preferences, RenderingContext, ScreenGeometry, Servo, ServoBuilder, ServoDelegate, ServoError,
-    SimpleDialog, StorageType, Theme as ServoTheme, UserContentManager, WebDriverJSResult,
+    ContextMenu, ContextMenuAction, CookieSource, Cursor, DeviceIndependentPixel, DeviceIntPoint,
+    DeviceIntRect, DevicePixel, EmbedderControl, EmbedderControlId, EventLoopWaker, GenericSender,
+    InputEventId, InputEventResult, JSValue, LoadStatus, NavigationRequest, PermissionFeature,
+    PermissionRequest, Preferences, RenderingContext, ScreenGeometry, ScreenshotCaptureError,
+    Servo, ServoBuilder, ServoDelegate, ServoError, SimpleDialog, StorageType,
+    Theme as ServoTheme, TlsSecurityInfo, TlsSecurityState, UserContentManager, WebDriverJSResult,
     WebDriverLoadStatusMessage, WebDriverUserPrompt, WebDriverUserPromptAction, WebResourceLoad,
     WebResourceResponse, WebView, WebViewBuilder, WebViewDelegate, WebViewId,
 };
@@ -43,7 +44,7 @@ use url::Url;
 
 use crate::cli::CliArgs;
 use crate::profile::BrowserProfile;
-use crate::protocols::{RpcContext, build_protocol_registry, webauthn_bridge_script};
+use crate::protocols::{ReaderDocument, RpcContext, build_protocol_registry, webauthn_bridge_script};
 use crate::ui::devtools::devtools_capture_user_script;
 
 /// Maximum number of recently closed tabs remembered for `Ctrl/Cmd+Shift+T`.
@@ -133,6 +134,7 @@ pub struct TabMetadata {
     pub can_go_back: bool,
     pub can_go_forward: bool,
     pub security_badge: SecurityBadge,
+    pub tls_info: Option<TlsConnectionInfo>,
     pub had_mixed_content: bool,
     pub is_private: bool,
     pub page_zoom: f32,
@@ -157,6 +159,7 @@ impl TabMetadata {
             can_go_back: false,
             can_go_forward: false,
             security_badge: badge,
+            tls_info: None,
             had_mixed_content: false,
             is_private,
             page_zoom: 1.0,
@@ -385,6 +388,12 @@ pub(crate) struct EngineShared {
     pub active_tab_id: Cell<Option<WebViewId>>,
     pub tab_meta: RefCell<HashMap<WebViewId, TabMetadata>>,
     pub embedder_controls: RefCell<HashMap<WebViewId, Vec<EmbedderControl>>>,
+    /// Dedicated slot for an active right-click [`ContextMenu`] so it never shadows
+    /// `SimpleDialog`/`FilePicker` `.last()` lookups in `embedder_controls`.
+    pub active_context_menu: RefCell<Option<(WebViewId, ContextMenu)>>,
+    /// Per-(host, port) TLS handshake & X.509 chain cache populated by Servo callbacks
+    /// or fallback TLS inspection for HTTP-cached / back-forward hits.
+    pub tls_cache: RefCell<HashMap<(String, u16), TlsConnectionInfo>>,
     pub pending_permissions: RefCell<Vec<PendingPermissionPrompt>>,
     pub webdriver_load_senders: RefCell<HashMap<WebViewId, GenericSender<WebDriverLoadStatusMessage>>>,
     pub pending_webdriver_events: RefCell<HashMap<InputEventId, (WebViewId, Sender<()>)>>,
@@ -483,6 +492,8 @@ impl WebViewDelegate for AstralisWebViewDelegate {
     fn notify_url_changed(&self, webview: WebView, url: Url) {
         let id = webview.id();
         let is_private = webview.is_private();
+        let cached_tls = tls_cache_key(&url)
+            .and_then(|key| self.shared.tls_cache.borrow().get(&key).cloned());
         let mut meta_map = self.shared.tab_meta.borrow_mut();
         if let Some(meta) = meta_map.get_mut(&id) {
             let same_document = meta.url.as_ref().is_some_and(|prev| {
@@ -498,6 +509,7 @@ impl WebViewDelegate for AstralisWebViewDelegate {
                 .profile
                 .url_guard
                 .classify_security_state(&url, false);
+            meta.tls_info = cached_tls;
             meta.url = Some(url.clone());
             if !same_document
                 || meta.title.is_empty()
@@ -561,6 +573,10 @@ impl WebViewDelegate for AstralisWebViewDelegate {
 
     fn notify_history_changed(&self, webview: WebView, entries: Vec<Url>, current: usize) {
         let id = webview.id();
+        let cached_tls = entries
+            .get(current)
+            .and_then(tls_cache_key)
+            .and_then(|key| self.shared.tls_cache.borrow().get(&key).cloned());
         if let Some(meta) = self.shared.tab_meta.borrow_mut().get_mut(&id) {
             meta.can_go_back = current > 0;
             meta.can_go_forward = current + 1 < entries.len();
@@ -571,6 +587,29 @@ impl WebViewDelegate for AstralisWebViewDelegate {
                     .profile
                     .url_guard
                     .classify_security_state(url, meta.had_mixed_content);
+                meta.tls_info = cached_tls;
+            }
+        }
+        self.shared.needs_ui_update.set(true);
+    }
+
+    fn notify_tls_security_info(&self, webview: WebView, url: Url, info: TlsSecurityInfo) {
+        let Some(key) = tls_cache_key(&url) else {
+            return;
+        };
+        let converted = convert_servo_tls_info(&info);
+        self.shared
+            .tls_cache
+            .borrow_mut()
+            .insert(key.clone(), converted.clone());
+        if let Some(meta) = self.shared.tab_meta.borrow_mut().get_mut(&webview.id()) {
+            let url_matches = meta
+                .url
+                .as_ref()
+                .and_then(tls_cache_key)
+                .is_none_or(|cur_key| cur_key == key);
+            if url_matches {
+                meta.tls_info = Some(converted);
             }
         }
         self.shared.needs_ui_update.set(true);
@@ -907,6 +946,12 @@ impl WebViewDelegate for AstralisWebViewDelegate {
     }
 
     fn show_embedder_control(&self, webview: WebView, embedder_control: EmbedderControl) {
+        if let EmbedderControl::ContextMenu(menu) = embedder_control {
+            *self.shared.active_context_menu.borrow_mut() = Some((webview.id(), menu));
+            self.shared.needs_ui_update.set(true);
+            return;
+        }
+
         let is_simple_dialog = matches!(embedder_control, EmbedderControl::SimpleDialog(_));
         self.shared
             .embedder_controls
@@ -926,6 +971,15 @@ impl WebViewDelegate for AstralisWebViewDelegate {
     }
 
     fn hide_embedder_control(&self, webview: WebView, control_id: EmbedderControlId) {
+        {
+            let mut active_menu = self.shared.active_context_menu.borrow_mut();
+            if active_menu
+                .as_ref()
+                .is_some_and(|(wv_id, menu)| *wv_id == webview.id() && menu.id() == control_id)
+            {
+                *active_menu = None;
+            }
+        }
         let mut map = self.shared.embedder_controls.borrow_mut();
         if let Some(controls) = map.get_mut(&webview.id()) {
             controls.retain(|c| c.id() != control_id);
@@ -1069,6 +1123,8 @@ impl BrowserEngine {
             active_tab_id: Cell::new(None),
             tab_meta: RefCell::new(HashMap::new()),
             embedder_controls: RefCell::new(HashMap::new()),
+            active_context_menu: RefCell::new(None),
+            tls_cache: RefCell::new(HashMap::new()),
             pending_permissions: RefCell::new(Vec::new()),
             webdriver_load_senders: RefCell::new(HashMap::new()),
             pending_webdriver_events: RefCell::new(HashMap::new()),
@@ -1259,10 +1315,11 @@ impl BrowserEngine {
             .profile
             .url_guard
             .classify_security_state(&url, false);
-        self.shared
-            .tab_meta
-            .borrow_mut()
-            .insert(id, TabMetadata::new(id, url, effective_private, badge));
+        let cached_tls = tls_cache_key(&url)
+            .and_then(|key| self.shared.tls_cache.borrow().get(&key).cloned());
+        let mut initial_meta = TabMetadata::new(id, url, effective_private, badge);
+        initial_meta.tls_info = cached_tls;
+        self.shared.tab_meta.borrow_mut().insert(id, initial_meta);
 
         self.shared.tabs.borrow_mut().push(webview.clone());
         self.activate_tab(id);
@@ -1273,7 +1330,15 @@ impl BrowserEngine {
 
     /// Activates the tab with `id`, showing it and hiding inactive tabs.
     pub fn activate_tab(&self, id: WebViewId) {
-        self.shared.active_tab_id.set(Some(id));
+        let prev_active = self.shared.active_tab_id.replace(Some(id));
+        if prev_active != Some(id) {
+            let mut active_menu = self.shared.active_context_menu.borrow_mut();
+            if active_menu.as_ref().is_some_and(|(wv_id, _)| *wv_id != id)
+                && let Some((_, menu)) = active_menu.take()
+            {
+                menu.dismiss();
+            }
+        }
         for wv in self.shared.tabs.borrow().iter() {
             if wv.id() == id {
                 wv.show();
@@ -1331,6 +1396,14 @@ impl BrowserEngine {
         self.shared.tabs.borrow_mut().retain(|wv| wv.id() != id);
         self.shared.tab_meta.borrow_mut().remove(&id);
         self.shared.embedder_controls.borrow_mut().remove(&id);
+        {
+            let mut active_menu = self.shared.active_context_menu.borrow_mut();
+            if active_menu.as_ref().is_some_and(|(wv_id, _)| *wv_id == id)
+                && let Some((_, menu)) = active_menu.take()
+            {
+                menu.dismiss();
+            }
+        }
         self.shared.webdriver_load_senders.borrow_mut().remove(&id);
         self.shared.network_log.borrow_mut().remove(&id);
         self.shared
@@ -1430,11 +1503,99 @@ impl BrowserEngine {
         });
     }
 
+    /// Captures a viewport screenshot of `webview` and marks the desktop UI dirty when ready.
+    pub fn take_screenshot_with_ui_notify(
+        &self,
+        webview: &WebView,
+        callback: impl FnOnce(std::result::Result<image::RgbaImage, ScreenshotCaptureError>) + 'static,
+    ) {
+        let shared = Rc::clone(&self.shared);
+        webview.take_screenshot(None, move |result| {
+            callback(result);
+            shared.needs_ui_update.set(true);
+        });
+    }
+
     /// Stores captured HTML source for View Source (`Ctrl/Cmd+U`) and returns its `astralis://source?id=...` URL.
     pub fn store_view_source(&self, url: String, html: String) -> Url {
         let id = self.shared.rpc_ctx.store_view_source(url, html);
         Url::parse(&format!("astralis://source?id={id}"))
             .unwrap_or_else(|_| Url::parse("astralis://source").expect("valid URL"))
+    }
+
+    /// Stores a sanitized article snapshot for Reading Mode (`Alt+Shift+R`) and returns its lookup ID.
+    pub fn store_reader_document(&self, doc: ReaderDocument) -> String {
+        self.shared.rpc_ctx.store_reader_document(doc)
+    }
+
+    /// Stores parsed TLS connection metadata for `(host, port)` (e.g. from fallback TLS inspection)
+    /// and attaches it to any matching open HTTPS tabs.
+    pub fn set_tab_tls_info(&self, host: &str, port: u16, info: TlsConnectionInfo) {
+        let normalized = host.trim().to_ascii_lowercase();
+        if normalized.is_empty() {
+            return;
+        }
+        let key = (normalized, port);
+        self.shared
+            .tls_cache
+            .borrow_mut()
+            .insert(key.clone(), info.clone());
+        for meta in self.shared.tab_meta.borrow_mut().values_mut() {
+            if meta.url.as_ref().and_then(tls_cache_key).as_ref() == Some(&key) {
+                meta.tls_info = Some(info.clone());
+            }
+        }
+        self.shared.needs_ui_update.set(true);
+    }
+
+    /// Returns cached TLS metadata for `(host, port)`, if available.
+    pub fn cached_tls_info(&self, host: &str, port: u16) -> Option<TlsConnectionInfo> {
+        let normalized = host.trim().to_ascii_lowercase();
+        self.shared
+            .tls_cache
+            .borrow()
+            .get(&(normalized, port))
+            .cloned()
+    }
+
+    /// Returns `true` if a right-click [`ContextMenu`] is currently active for the active tab.
+    pub fn has_active_context_menu(&self) -> bool {
+        let active_id = self.shared.active_tab_id.get();
+        self.shared
+            .active_context_menu
+            .borrow()
+            .as_ref()
+            .is_some_and(|(wv_id, _)| active_id == Some(*wv_id))
+    }
+
+    /// Borrows the active tab's open [`ContextMenu`] for rendering without removing it.
+    pub fn with_active_context_menu<R>(
+        &self,
+        f: impl FnOnce(WebViewId, &ContextMenu) -> R,
+    ) -> Option<R> {
+        let active_id = self.shared.active_tab_id.get()?;
+        let guard = self.shared.active_context_menu.borrow();
+        let (wv_id, menu) = guard.as_ref()?;
+        if *wv_id != active_id {
+            return None;
+        }
+        Some(f(*wv_id, menu))
+    }
+
+    /// Dismisses any currently open right-click context menu and notifies Servo.
+    pub fn dismiss_active_context_menu(&self) {
+        if let Some((_, menu)) = self.shared.active_context_menu.borrow_mut().take() {
+            menu.dismiss();
+            self.shared.needs_ui_update.set(true);
+        }
+    }
+
+    /// Executes a built-in Servo [`ContextMenuAction`] on the active context menu and closes it.
+    pub fn select_active_context_menu_action(&self, action: ContextMenuAction) {
+        if let Some((_, menu)) = self.shared.active_context_menu.borrow_mut().take() {
+            menu.select(action);
+            self.shared.needs_ui_update.set(true);
+        }
     }
 
     /// Closes every open private (incognito) tab and wipes all Servo & profile private data.
@@ -1451,6 +1612,14 @@ impl BrowserEngine {
             self.shared.tabs.borrow_mut().retain(|wv| wv.id() != id);
             self.shared.tab_meta.borrow_mut().remove(&id);
             self.shared.embedder_controls.borrow_mut().remove(&id);
+            {
+                let mut active_menu = self.shared.active_context_menu.borrow_mut();
+                if active_menu.as_ref().is_some_and(|(wv_id, _)| *wv_id == id)
+                    && let Some((_, menu)) = active_menu.take()
+                {
+                    menu.dismiss();
+                }
+            }
             self.shared.rpc_ctx.unregister_private_webview(id);
         }
 
@@ -1814,6 +1983,14 @@ impl BrowserEngine {
     /// Dismisses any pending embedder controls for `webview_id` (e.g., before navigation).
     pub fn dismiss_controls_for_webview(&self, webview_id: WebViewId) {
         self.shared.embedder_controls.borrow_mut().remove(&webview_id);
+        let mut active_menu = self.shared.active_context_menu.borrow_mut();
+        if active_menu
+            .as_ref()
+            .is_some_and(|(wv_id, _)| *wv_id == webview_id)
+            && let Some((_, menu)) = active_menu.take()
+        {
+            menu.dismiss();
+        }
     }
 
     /// Registers a WebDriver load-status sender for `webview_id`.
@@ -1861,10 +2038,36 @@ impl BrowserEngine {
 
     /// Performs clean shutdown: syncs cookies, clears private browsing data, and flushes profile.
     pub fn shutdown(&self) {
+        self.dismiss_active_context_menu();
         self.sync_cookies_to_encrypted_store();
         self.purge_private_browsing_data();
         self.shared.tabs.borrow_mut().clear();
         self.profile.shutdown();
+    }
+}
+
+fn tls_cache_key(url: &Url) -> Option<(String, u16)> {
+    if !url.scheme().eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let host = url.host_str()?.trim().to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    let port = url.port_or_known_default().unwrap_or(443);
+    Some((host, port))
+}
+
+fn convert_servo_tls_info(info: &TlsSecurityInfo) -> TlsConnectionInfo {
+    TlsConnectionInfo {
+        protocol_version: info.protocol_version.as_ref().map(|v| format!("{v:?}")),
+        cipher_suite: info.cipher_suite.as_ref().map(|c| format!("{c:?}")),
+        kea_group: info.kea_group_name.as_ref().map(|g| format!("{g:?}")),
+        alpn: info.alpn_protocol.clone(),
+        hsts: info.hsts,
+        used_ech: info.used_ech,
+        verified: matches!(info.state, TlsSecurityState::Secure),
+        chain: parse_x509_chain(&info.certificate_chain_der),
     }
 }
 
@@ -1889,6 +2092,7 @@ fn fallback_title_for_url(url: &Url, is_private: bool) -> String {
             "themes" => "Themes".to_string(),
             "security" => "Security & Privacy".to_string(),
             "source" => "View Source".to_string(),
+            "reader" => "Reading Mode".to_string(),
             "blocked" => "Connection Blocked".to_string(),
             _ => "Astralis".to_string(),
         };
@@ -2084,5 +2288,36 @@ mod tests {
         assert_eq!(second.url.as_str(), "https://two.example/");
         assert!(stack.is_empty());
         assert_eq!(stack.pop(), None);
+    }
+
+    #[test]
+    fn tls_helpers_and_reader_fallback_title_work() {
+        assert_eq!(
+            tls_cache_key(&Url::parse("https://Example.ORG/path").unwrap()),
+            Some(("example.org".to_string(), 443))
+        );
+        assert_eq!(
+            tls_cache_key(&Url::parse("https://localhost:8443/app").unwrap()),
+            Some(("localhost".to_string(), 8443))
+        );
+        assert_eq!(tls_cache_key(&Url::parse("http://example.org/").unwrap()), None);
+        assert_eq!(tls_cache_key(&Url::parse("astralis://newtab").unwrap()), None);
+
+        let info = TlsSecurityInfo {
+            state: TlsSecurityState::Secure,
+            alpn_protocol: Some("h2".to_string()),
+            hsts: true,
+            used_ech: true,
+            ..TlsSecurityInfo::default()
+        };
+        let converted = convert_servo_tls_info(&info);
+        assert!(converted.verified);
+        assert_eq!(converted.alpn.as_deref(), Some("h2"));
+        assert!(converted.hsts);
+        assert!(converted.used_ech);
+        assert!(converted.chain.is_empty());
+
+        let reader_url = Url::parse("astralis://reader?id=abc").unwrap();
+        assert_eq!(fallback_title_for_url(&reader_url, false), "Reading Mode");
     }
 }

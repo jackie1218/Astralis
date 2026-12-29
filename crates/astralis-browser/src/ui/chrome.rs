@@ -18,6 +18,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use astralis_extensions::InstalledExtensionSummary;
 use astralis_security::{HttpsMode, PermissionDecision, SecurityBadge};
@@ -29,20 +30,24 @@ use astralis_updater::{
 use astralis_vault::{
     ImportConflictPolicy, ImportOptions, PasswordEntry, PasswordGenOptions, Vault,
 };
+use bytes::Bytes;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use dpi::PhysicalSize;
 use egui::text::{CCursor, CCursorRange};
 use egui::text_edit::TextEditState;
 use egui::{
-    Align, Button, Color32, CornerRadius, Frame, Id, Key, Label, LayerId, Layout, Modal, Order,
-    PaintCallback, Panel, Popup, PopupCloseBehavior, PopupKind, RectAlign, RichText, ScrollArea,
-    Sense, Shadow, Stroke, StrokeKind, TextEdit, Ui, Vec2,
+    Align, Align2, Button, Color32, CornerRadius, FontId, Frame, Id, Key, Label, LayerId, Layout,
+    Modal, Order, PaintCallback, Panel, Popup, PopupCloseBehavior, PopupKind, RectAlign, RichText,
+    ScrollArea, Sense, Shadow, Stroke, StrokeKind, TextEdit, Ui, Vec2, pos2,
 };
 use egui_glow::CallbackFn;
 use euclid::{Point2D, Rect, Scale, Size2D};
+use http_body_util::{BodyExt as _, Empty};
+use hyper_util::client::legacy::Client;
+use hyper_util::rt::TokioExecutor;
 use parking_lot::Mutex;
 use servo::{
-    DeviceIndependentPixel, DevicePixel, EmbedderControl, EventLoopWaker, LoadStatus,
+    DeviceIndependentPixel, DevicePixel, EmbedderControl, EventLoopWaker, JSValue, LoadStatus,
     OffscreenRenderingContext, SimpleDialog, WebViewId,
 };
 use url::Url;
@@ -53,6 +58,11 @@ use crate::profile::{
     BookmarkEntry, BrowserProfile, ClearBrowsingDataOptions, DEFAULT_BOOKMARK_FOLDER,
     normalize_bookmark_url,
 };
+use crate::protocols::ReaderDocument;
+use crate::ui::context_menu::{
+    self, ContextMenuOutcome, ContextMenuPageState, PrintModalAction, PrintModalState,
+    QrCodeModalState, QrModalAction, ShareModalAction, ShareModalState,
+};
 use crate::ui::devtools::{
     DevToolsPanel, FindMatchResult, build_find_clear_script, build_find_in_page_script,
     build_find_step_script, build_page_source_script, parse_find_result, parse_page_source_result,
@@ -61,6 +71,10 @@ use crate::ui::file_dialog::{
     FileDialogKind, FileDialogOutcome, FileDialogRequest, FileDialogResult,
 };
 use crate::ui::first_run::{FirstRunWizardState, format_password_import_status};
+use crate::ui::icons::{self, Icon};
+use crate::ui::tls_inspect::{
+    self, CertViewerModalState, SecurityPopoverAction, TlsInspectResult,
+};
 
 /// Active tab inside the collapsible right side-drawer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -335,17 +349,27 @@ pub struct BrowserChrome {
     pub focus_omnibox_requested: bool,
     pub active_drawer: Option<DrawerTab>,
     pub webview_rect: egui::Rect,
+    pub last_context_menu_rect: Option<egui::Rect>,
     last_painted_webview_id: Option<WebViewId>,
     last_webview_blit_rect: Arc<Mutex<Option<euclid::default::Rect<i32>>>>,
     cache: ChromeMetadataCache,
 
-    // --- Bookmarks Bar, Quick-Edit, First-Run & Delete Browsing Data Modals ---
+    // --- Bookmarks Bar, Quick-Edit, First-Run, Security & Context-Menu Modals ---
     pub bookmarks_bar_visible: bool,
     bookmark_editor: Option<BookmarkEditorState>,
     delete_data_modal: Option<DeleteBrowsingDataModalState>,
     first_run_wizard: Option<FirstRunWizardState>,
+    cert_viewer_modal: Option<CertViewerModalState>,
+    qr_modal: Option<QrCodeModalState>,
+    share_modal: Option<ShareModalState>,
+    print_modal: Option<PrintModalState>,
     waker: Option<Box<dyn EventLoopWaker>>,
     file_dialog_busy: bool,
+
+    // --- Fallback TLS Inspection Channel ---
+    tls_inspect_tx: Sender<TlsInspectResult>,
+    tls_inspect_rx: Receiver<TlsInspectResult>,
+    tls_inspect_in_flight: HashSet<(String, u16)>,
 
     // --- Find-in-Page Bar State ---
     pub find_open: bool,
@@ -357,9 +381,26 @@ pub struct BrowserChrome {
     find_tx: Sender<FindMatchResult>,
     find_rx: Receiver<FindMatchResult>,
 
-    // --- View Source Async Channel ---
+    // --- View Source, Save Page, Reading Mode, Print & Save Image Async Channels ---
     view_source_tx: Sender<(String, String, bool)>,
     view_source_rx: Receiver<(String, String, bool)>,
+    save_page_tx: Sender<(String, String)>,
+    save_page_rx: Receiver<(String, String)>,
+    reader_tx: Sender<(ReaderDocument, bool)>,
+    reader_rx: Receiver<(ReaderDocument, bool)>,
+    print_screenshot_tx: Sender<Result<image::RgbaImage, String>>,
+    print_screenshot_rx: Receiver<Result<image::RgbaImage, String>>,
+    print_html_tx: Sender<String>,
+    print_html_rx: Receiver<String>,
+    save_image_tx: Sender<(PathBuf, Result<usize, String>)>,
+    save_image_rx: Receiver<(PathBuf, Result<usize, String>)>,
+
+    // --- Pending File-Dialog Save Buffers & Brief Toast Feedback ---
+    pending_save_html: Option<String>,
+    pending_save_pdf: Option<Vec<u8>>,
+    pending_save_qr_png: Option<Vec<u8>>,
+    pending_save_image_url: Option<Url>,
+    page_action_toast: Option<(String, bool, Instant)>,
 
     // --- Built-in Chrome DevTools-style Panel ---
     pub devtools: DevToolsPanel,
@@ -391,6 +432,7 @@ pub struct BrowserChrome {
     pw_export_path: String,
     show_manual_pw_paths: bool,
     pw_status_msg: Option<String>,
+    pw_status_is_warning: bool,
 
     // --- Extensions Drawer State ---
     ext_load_path: String,
@@ -411,8 +453,14 @@ pub struct BrowserChrome {
 
 impl BrowserChrome {
     pub fn new(initial_url: &Url, profile: &BrowserProfile) -> Self {
+        let (tls_inspect_tx, tls_inspect_rx) = unbounded();
         let (find_tx, find_rx) = unbounded();
         let (view_source_tx, view_source_rx) = unbounded();
+        let (save_page_tx, save_page_rx) = unbounded();
+        let (reader_tx, reader_rx) = unbounded();
+        let (print_screenshot_tx, print_screenshot_rx) = unbounded();
+        let (print_html_tx, print_html_rx) = unbounded();
+        let (save_image_tx, save_image_rx) = unbounded();
         let cache = ChromeMetadataCache::new(profile);
         let bookmarks_bar_visible = profile.bookmarks_bar_visible().unwrap_or(false);
         let drm_cdm_path_input = profile.widevine_cdm_path().unwrap_or_default();
@@ -423,6 +471,7 @@ impl BrowserChrome {
             focus_omnibox_requested: false,
             active_drawer: None,
             webview_rect: egui::Rect::NOTHING,
+            last_context_menu_rect: None,
             last_painted_webview_id: None,
             last_webview_blit_rect: Arc::new(Mutex::new(None)),
             cache,
@@ -430,8 +479,15 @@ impl BrowserChrome {
             bookmark_editor: None,
             delete_data_modal: None,
             first_run_wizard: None,
+            cert_viewer_modal: None,
+            qr_modal: None,
+            share_modal: None,
+            print_modal: None,
             waker: None,
             file_dialog_busy: false,
+            tls_inspect_tx,
+            tls_inspect_rx,
+            tls_inspect_in_flight: HashSet::new(),
             find_open: false,
             find_focus_requested: false,
             find_query: String::new(),
@@ -442,6 +498,21 @@ impl BrowserChrome {
             find_rx,
             view_source_tx,
             view_source_rx,
+            save_page_tx,
+            save_page_rx,
+            reader_tx,
+            reader_rx,
+            print_screenshot_tx,
+            print_screenshot_rx,
+            print_html_tx,
+            print_html_rx,
+            save_image_tx,
+            save_image_rx,
+            pending_save_html: None,
+            pending_save_pdf: None,
+            pending_save_qr_png: None,
+            pending_save_image_url: None,
+            page_action_toast: None,
             devtools: DevToolsPanel::new(),
             bm_search: String::new(),
             bm_selected_folder: String::new(),
@@ -465,6 +536,7 @@ impl BrowserChrome {
             pw_export_path: String::new(),
             show_manual_pw_paths: false,
             pw_status_msg: None,
+            pw_status_is_warning: false,
             ext_load_path: String::new(),
             ext_status_msg: None,
             theme_status_msg: None,
@@ -600,12 +672,140 @@ impl BrowserChrome {
         });
     }
 
+    /// Captures the active page's HTML and opens a Save Page As file dialog (`Ctrl/Cmd+S`).
+    pub fn request_save_page(&self, engine: &Rc<BrowserEngine>) {
+        let Some(wv) = engine.active_webview() else {
+            return;
+        };
+        let active_meta = engine.active_tab_metadata();
+        let title = active_meta
+            .as_ref()
+            .map(|m| m.title.clone())
+            .unwrap_or_default();
+        let url = active_meta
+            .as_ref()
+            .and_then(|m| m.url.clone())
+            .or_else(|| wv.url());
+        let suggested = context_menu::suggested_filename_for_page(&title, url.as_ref(), "html");
+        let tx = self.save_page_tx.clone();
+        engine.eval_js_with_ui_notify(&wv, build_page_source_script(), move |res| {
+            let html = match res {
+                Ok(val) => parse_page_source_result(&val)
+                    .map(|(_, html)| html)
+                    .unwrap_or_else(|| "<!-- Unable to read document source -->".to_string()),
+                Err(err) => format!("<!-- Failed to extract page source: {err:?} -->"),
+            };
+            let _ = tx.send((suggested, html));
+        });
+    }
+
+    /// Opens the Print modal (`Ctrl/Cmd+P`) and starts capturing a viewport screenshot and HTML snapshot.
+    pub fn open_print_modal(&mut self, engine: &Rc<BrowserEngine>) {
+        let Some(wv) = engine.active_webview() else {
+            return;
+        };
+        let active_meta = engine.active_tab_metadata();
+        let title = active_meta
+            .as_ref()
+            .map(|m| m.title.clone())
+            .unwrap_or_else(|| "Untitled Page".to_string());
+        let url = active_meta
+            .as_ref()
+            .and_then(|m| m.url.as_ref())
+            .map(|u| u.as_str().to_string())
+            .or_else(|| wv.url().map(|u| u.as_str().to_string()));
+
+        self.print_modal = Some(PrintModalState::new(title, url));
+
+        let shot_tx = self.print_screenshot_tx.clone();
+        let waker = self.waker.as_ref().map(|w| w.clone_box());
+        engine.take_screenshot_with_ui_notify(&wv, move |res| {
+            let mapped = res.map_err(|e| format!("Failed to capture viewport preview: {e:?}"));
+            let _ = shot_tx.send(mapped);
+            if let Some(w) = waker {
+                w.wake();
+            }
+        });
+
+        let html_tx = self.print_html_tx.clone();
+        engine.eval_js_with_ui_notify(&wv, build_page_source_script(), move |res| {
+            if let Ok(val) = res
+                && let Some((_, html)) = parse_page_source_result(&val)
+            {
+                let _ = html_tx.send(html);
+            }
+        });
+    }
+
+    /// Extracts article content from the active page and opens it in `astralis://reader` (`Alt+Shift+R`).
+    pub fn request_reading_mode(&self, engine: &Rc<BrowserEngine>) {
+        let Some(wv) = engine.active_webview() else {
+            return;
+        };
+        let active_meta = engine.active_tab_metadata();
+        let url = active_meta
+            .as_ref()
+            .and_then(|m| m.url.clone())
+            .or_else(|| wv.url());
+        if !context_menu::context_menu_capabilities(url.as_ref()).can_reading_mode {
+            return;
+        }
+        let is_private = wv.is_private();
+        let fallback_url = url
+            .as_ref()
+            .map(|u| u.as_str().to_string())
+            .unwrap_or_else(|| "about:blank".to_string());
+        let fallback_title = active_meta
+            .as_ref()
+            .map(|m| m.title.clone())
+            .unwrap_or_else(|| "Reading Mode".to_string());
+        let tx = self.reader_tx.clone();
+        engine.eval_js_with_ui_notify(
+            &wv,
+            context_menu::build_reader_extract_script().to_string(),
+            move |res| {
+                let json = match res {
+                    Ok(JSValue::String(s)) => s,
+                    _ => String::new(),
+                };
+                let doc =
+                    context_menu::parse_reader_document(&json, &fallback_url, &fallback_title);
+                let _ = tx.send((doc, is_private));
+            },
+        );
+    }
+
+    fn maybe_start_tls_inspect(&mut self, host: &str, port: u16) {
+        let normalized = host.trim().to_ascii_lowercase();
+        if normalized.is_empty() {
+            return;
+        }
+        let key = (normalized.clone(), port);
+        if self.tls_inspect_in_flight.insert(key) {
+            let waker = self.waker.as_ref().map(|w| w.clone_box());
+            tls_inspect::spawn_tls_inspection(
+                normalized,
+                port,
+                self.tls_inspect_tx.clone(),
+                waker,
+            );
+        }
+    }
+
+    fn set_page_action_toast(&mut self, msg: String, is_error: bool) {
+        self.page_action_toast = Some((msg, is_error, Instant::now() + Duration::from_secs(4)));
+    }
+
     /// Returns `true` when an Astralis chrome modal (Bookmark editor, Delete browsing data,
-    /// or First-Run Setup / Browser Importer) is open.
+    /// First-Run Setup / Browser Importer, Certificate Viewer, QR Code, Share, or Print) is open.
     pub fn has_modal_open(&self) -> bool {
         self.bookmark_editor.is_some()
             || self.delete_data_modal.is_some()
             || self.first_run_wizard.is_some()
+            || self.cert_viewer_modal.is_some()
+            || self.qr_modal.is_some()
+            || self.share_modal.is_some()
+            || self.print_modal.is_some()
     }
 
     /// Returns `true` when any background chrome channel has unread results ready for repainting.
@@ -613,6 +813,17 @@ impl BrowserChrome {
         self.updater_rx.as_ref().is_some_and(|rx| !rx.is_empty())
             || !self.find_rx.is_empty()
             || !self.view_source_rx.is_empty()
+            || !self.save_page_rx.is_empty()
+            || !self.reader_rx.is_empty()
+            || !self.print_screenshot_rx.is_empty()
+            || !self.print_html_rx.is_empty()
+            || !self.save_image_rx.is_empty()
+            || !self.tls_inspect_rx.is_empty()
+            || self.devtools.has_pending_events()
+            || self
+                .print_modal
+                .as_ref()
+                .is_some_and(PrintModalState::has_pending_events)
             || self
                 .first_run_wizard
                 .as_ref()
@@ -627,8 +838,9 @@ impl BrowserChrome {
             || self.file_dialog_busy
             || self.updater_busy
             || self.updater_rx.is_some()
-            || !self.find_rx.is_empty()
-            || !self.view_source_rx.is_empty()
+            || !self.tls_inspect_in_flight.is_empty()
+            || self.page_action_toast.is_some()
+            || self.has_pending_async_events()
             || self
                 .first_run_wizard
                 .as_ref()
@@ -668,6 +880,9 @@ impl BrowserChrome {
                     match profile.import_passwords_from_file(&path, &opts) {
                         Ok(rep) => {
                             self.cache.invalidate_vault();
+                            self.pw_status_is_warning = rep.failed > 0
+                                || rep.locked_app_bound > 0
+                                || rep.locked_keyring > 0;
                             self.pw_status_msg =
                                 Some(format_password_import_status(display_name, &rep));
                             if rep.imported > 0 || rep.updated > 0 {
@@ -675,6 +890,7 @@ impl BrowserChrome {
                             }
                         }
                         Err(err) => {
+                            self.pw_status_is_warning = true;
                             self.pw_status_msg = Some(format!("Import error: {err}"));
                         }
                     }
@@ -682,6 +898,7 @@ impl BrowserChrome {
                 FileDialogOutcome::Cancelled => {}
                 FileDialogOutcome::Unavailable(msg) => {
                     self.show_manual_pw_paths = true;
+                    self.pw_status_is_warning = true;
                     self.pw_status_msg = Some(msg);
                 }
             },
@@ -689,18 +906,21 @@ impl BrowserChrome {
                 FileDialogOutcome::Selected(path) => match profile.export_passwords_csv_file(&path)
                 {
                     Ok(()) => {
+                        self.pw_status_is_warning = false;
                         self.pw_status_msg = Some(format!(
                             "Exported Chrome-compatible CSV to '{}'.",
                             path.display()
                         ));
                     }
                     Err(err) => {
+                        self.pw_status_is_warning = true;
                         self.pw_status_msg = Some(format!("CSV export error: {err}"));
                     }
                 },
                 FileDialogOutcome::Cancelled => {}
                 FileDialogOutcome::Unavailable(msg) => {
                     self.show_manual_pw_paths = true;
+                    self.pw_status_is_warning = true;
                     self.pw_status_msg = Some(msg);
                 }
             },
@@ -716,12 +936,14 @@ impl BrowserChrome {
                                 "profile keyring key"
                             };
                             self.pw_export_passphrase.clear();
+                            self.pw_status_is_warning = false;
                             self.pw_status_msg = Some(format!(
                                 "Exported encrypted .avault ({mode}) to '{}'.",
                                 path.display()
                             ));
                         }
                         Err(err) => {
+                            self.pw_status_is_warning = true;
                             self.pw_status_msg = Some(format!(".avault export error: {err}"));
                         }
                     }
@@ -729,22 +951,26 @@ impl BrowserChrome {
                 FileDialogOutcome::Cancelled => {}
                 FileDialogOutcome::Unavailable(msg) => {
                     self.show_manual_pw_paths = true;
+                    self.pw_status_is_warning = true;
                     self.pw_status_msg = Some(msg);
                 }
             },
             FileDialogKind::ExportVaultJson => match result.outcome {
                 FileDialogOutcome::Selected(path) => match profile.export_vault_json_file(&path) {
                     Ok(()) => {
+                        self.pw_status_is_warning = false;
                         self.pw_status_msg =
                             Some(format!("Exported canonical vault JSON to '{}'.", path.display()));
                     }
                     Err(err) => {
+                        self.pw_status_is_warning = true;
                         self.pw_status_msg = Some(format!("JSON export error: {err}"));
                     }
                 },
                 FileDialogOutcome::Cancelled => {}
                 FileDialogOutcome::Unavailable(msg) => {
                     self.show_manual_pw_paths = true;
+                    self.pw_status_is_warning = true;
                     self.pw_status_msg = Some(msg);
                 }
             },
@@ -849,6 +1075,166 @@ impl BrowserChrome {
                     self.drm_status_msg = Some(msg);
                 }
             },
+            FileDialogKind::SavePageAs => {
+                let pending = self.pending_save_html.take();
+                match result.outcome {
+                    FileDialogOutcome::Selected(path) => {
+                        if let Some(html) = pending {
+                            match fs::write(&path, html) {
+                                Ok(()) => {
+                                    let msg = format!("Saved page to '{}'.", path.display());
+                                    if let Some(ref mut pm) = self.print_modal {
+                                        pm.status_message = Some(msg.clone());
+                                        pm.is_error = false;
+                                    }
+                                    self.set_page_action_toast(msg, false);
+                                }
+                                Err(err) => {
+                                    let msg = format!("Failed to save page: {err}");
+                                    if let Some(ref mut pm) = self.print_modal {
+                                        pm.status_message = Some(msg.clone());
+                                        pm.is_error = true;
+                                    }
+                                    self.set_page_action_toast(msg, true);
+                                }
+                            }
+                        }
+                    }
+                    FileDialogOutcome::Cancelled => {}
+                    FileDialogOutcome::Unavailable(msg) => {
+                        self.set_page_action_toast(msg, true);
+                    }
+                }
+            }
+            FileDialogKind::SavePdf => {
+                let pending = self.pending_save_pdf.take();
+                match result.outcome {
+                    FileDialogOutcome::Selected(path) => {
+                        if let Some(pdf_bytes) = pending {
+                            match fs::write(&path, pdf_bytes) {
+                                Ok(()) => {
+                                    let msg = format!("Saved PDF to '{}'.", path.display());
+                                    if let Some(ref mut pm) = self.print_modal {
+                                        pm.status_message = Some(msg.clone());
+                                        pm.is_error = false;
+                                    }
+                                    self.set_page_action_toast(msg, false);
+                                }
+                                Err(err) => {
+                                    let msg = format!("Failed to save PDF: {err}");
+                                    if let Some(ref mut pm) = self.print_modal {
+                                        pm.status_message = Some(msg.clone());
+                                        pm.is_error = true;
+                                    }
+                                    self.set_page_action_toast(msg, true);
+                                }
+                            }
+                        }
+                    }
+                    FileDialogOutcome::Cancelled => {}
+                    FileDialogOutcome::Unavailable(msg) => {
+                        if let Some(ref mut pm) = self.print_modal {
+                            pm.status_message = Some(msg.clone());
+                            pm.is_error = true;
+                        }
+                        self.set_page_action_toast(msg, true);
+                    }
+                }
+            }
+            FileDialogKind::SaveQrPng => {
+                let pending = self.pending_save_qr_png.take();
+                match result.outcome {
+                    FileDialogOutcome::Selected(path) => {
+                        if let Some(png_bytes) = pending {
+                            match fs::write(&path, png_bytes) {
+                                Ok(()) => {
+                                    let msg = format!("Saved QR PNG to '{}'.", path.display());
+                                    if let Some(ref mut qm) = self.qr_modal {
+                                        qm.status_message = Some(msg.clone());
+                                    }
+                                    self.set_page_action_toast(msg, false);
+                                }
+                                Err(err) => {
+                                    let msg = format!("Failed to save QR PNG: {err}");
+                                    if let Some(ref mut qm) = self.qr_modal {
+                                        qm.status_message = Some(msg.clone());
+                                    }
+                                    self.set_page_action_toast(msg, true);
+                                }
+                            }
+                        }
+                    }
+                    FileDialogOutcome::Cancelled => {}
+                    FileDialogOutcome::Unavailable(msg) => {
+                        if let Some(ref mut qm) = self.qr_modal {
+                            qm.status_message = Some(msg.clone());
+                        }
+                        self.set_page_action_toast(msg, true);
+                    }
+                }
+            }
+            FileDialogKind::SaveImageAs => {
+                let pending_url = self.pending_save_image_url.take();
+                match result.outcome {
+                    FileDialogOutcome::Selected(path) => {
+                        if let Some(img_url) = pending_url {
+                            if img_url.scheme().eq_ignore_ascii_case("data") {
+                                match context_menu::decode_data_url_bytes(&img_url) {
+                                    Some(bytes) => match fs::write(&path, &bytes) {
+                                        Ok(()) => self.set_page_action_toast(
+                                            format!("Saved image to '{}'.", path.display()),
+                                            false,
+                                        ),
+                                        Err(err) => self.set_page_action_toast(
+                                            format!("Failed to save image: {err}"),
+                                            true,
+                                        ),
+                                    },
+                                    None => self.set_page_action_toast(
+                                        "Failed to decode data: image URL.".to_string(),
+                                        true,
+                                    ),
+                                }
+                            } else if img_url.scheme().eq_ignore_ascii_case("file") {
+                                match img_url
+                                    .to_file_path()
+                                    .map_err(|()| "Invalid file:// image path".to_string())
+                                    .and_then(|src| {
+                                        fs::copy(&src, &path)
+                                            .map_err(|e| format!("Failed to copy image: {e}"))
+                                    }) {
+                                    Ok(_) => self.set_page_action_toast(
+                                        format!("Saved image to '{}'.", path.display()),
+                                        false,
+                                    ),
+                                    Err(err) => self.set_page_action_toast(err, true),
+                                }
+                            } else if matches!(img_url.scheme(), "http" | "https") {
+                                self.set_page_action_toast(
+                                    format!("Downloading image to '{}'…", path.display()),
+                                    false,
+                                );
+                                let waker = self.waker.as_ref().map(|w| w.clone_box());
+                                spawn_save_image_download(
+                                    img_url,
+                                    path,
+                                    self.save_image_tx.clone(),
+                                    waker,
+                                );
+                            } else {
+                                self.set_page_action_toast(
+                                    format!("Unsupported image URL scheme '{}'.", img_url.scheme()),
+                                    true,
+                                );
+                            }
+                        }
+                    }
+                    FileDialogOutcome::Cancelled => {}
+                    FileDialogOutcome::Unavailable(msg) => {
+                        self.set_page_action_toast(msg, true);
+                    }
+                }
+            }
         }
 
         effects
@@ -907,6 +1293,74 @@ impl BrowserChrome {
             self.omnibox_dirty = false;
             engine.create_tab(src_url, is_private);
         }
+        let mut pending_save_page_dialog: Option<FileDialogRequest> = None;
+        while let Ok((suggested_filename, html)) = self.save_page_rx.try_recv() {
+            self.pending_save_html = Some(html);
+            pending_save_page_dialog = Some(FileDialogRequest::save_page_as(suggested_filename));
+        }
+        while let Ok((doc, is_private)) = self.reader_rx.try_recv() {
+            let id = engine.store_reader_document(doc);
+            let reader_url = Url::parse(&format!("astralis://reader?id={id}"))
+                .unwrap_or_else(|_| Url::parse("astralis://reader").expect("valid URL"));
+            self.omnibox_dirty = false;
+            engine.create_tab(reader_url, is_private);
+        }
+        while let Ok(shot_res) = self.print_screenshot_rx.try_recv() {
+            if let Some(ref mut modal) = self.print_modal {
+                match shot_res {
+                    Ok(img) => modal.set_screenshot(img),
+                    Err(err) => {
+                        modal.status_message = Some(err);
+                        modal.is_error = true;
+                    }
+                }
+            }
+        }
+        while let Ok(html) = self.print_html_rx.try_recv() {
+            if let Some(ref mut modal) = self.print_modal {
+                modal.set_page_html(html);
+            }
+        }
+        while let Ok((path, res)) = self.save_image_rx.try_recv() {
+            match res {
+                Ok(bytes_len) => {
+                    self.set_page_action_toast(
+                        format!(
+                            "Saved image ({:.1} KiB) to '{}'.",
+                            bytes_len as f64 / 1024.0,
+                            path.display()
+                        ),
+                        false,
+                    );
+                }
+                Err(err) => {
+                    self.set_page_action_toast(format!("Failed to save image: {err}"), true);
+                }
+            }
+        }
+        while let Ok(res) = self.tls_inspect_rx.try_recv() {
+            let key = (res.host.to_ascii_lowercase(), res.port);
+            self.tls_inspect_in_flight.remove(&key);
+            match res.outcome {
+                Ok(info) => {
+                    engine.set_tab_tls_info(&res.host, res.port, info.clone());
+                    if let Some(ref mut modal) = self.cert_viewer_modal
+                        && modal.host.eq_ignore_ascii_case(&res.host)
+                        && modal.port == res.port
+                    {
+                        modal.apply_live_info(info);
+                    }
+                }
+                Err(err) => {
+                    if let Some(ref mut modal) = self.cert_viewer_modal
+                        && modal.host.eq_ignore_ascii_case(&res.host)
+                        && modal.port == res.port
+                    {
+                        modal.apply_inspect_result(Err(err));
+                    }
+                }
+            }
+        }
 
         let is_incognito = engine.is_active_tab_private();
         let colors = self
@@ -917,6 +1371,14 @@ impl BrowserChrome {
         let active_meta = engine.active_tab_metadata();
         let is_doc_fullscreen = active_meta.as_ref().is_some_and(|m| m.is_fullscreen);
         self.sync_from_active_tab(active_meta.as_ref());
+
+        // If Certificate Viewer is open and waiting on live TLS metadata, hydrate immediately when cached.
+        if let Some(ref mut modal) = self.cert_viewer_modal
+            && modal.tls_info.is_none()
+            && let Some(info) = engine.cached_tls_info(&modal.host, modal.port)
+        {
+            modal.apply_live_info(info);
+        }
 
         let mut window_actions = ChromeWindowActions::default();
 
@@ -937,6 +1399,13 @@ impl BrowserChrome {
             if self.find_open {
                 self.render_find_bar(ui, engine, colors);
             }
+        }
+
+        if window_actions.file_dialog.is_none()
+            && !self.file_dialog_busy
+            && let Some(req) = pending_save_page_dialog
+        {
+            window_actions.file_dialog = Some(req);
         }
 
         // 2. Collapsible Right Side-Drawer (Bookmarks, History, Vault, Extensions, Themes, Security, System).
@@ -1020,7 +1489,7 @@ impl BrowserChrome {
             *self.last_webview_blit_rect.lock() = None;
         }
 
-        // 5. Status bar link-hover tooltip.
+        // 5. Status bar link-hover tooltip & brief page-action toast.
         if let Some(status_text) = active_meta
             .as_ref()
             .and_then(|m| m.status_text.as_deref())
@@ -1036,8 +1505,91 @@ impl BrowserChrome {
                 ui.add(Label::new(truncate_text(status_text, 96)).extend());
             });
         }
+        if let Some((ref msg, is_err, until)) = self.page_action_toast {
+            if Instant::now() < until {
+                let toast_color = if is_err {
+                    colors.warning
+                } else {
+                    colors.success
+                };
+                egui::Area::new(Id::unique("astralis_page_action_toast"))
+                    .order(Order::Tooltip)
+                    .fixed_pos(webview_rect.left_bottom() + Vec2::new(10.0, -38.0))
+                    .interactable(false)
+                    .show(ui.ctx(), |ui| {
+                        Frame::NONE
+                            .fill(colors.panel_bg)
+                            .stroke(Stroke::new(1.0, toast_color))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    icons::inline_icon(
+                                        ui,
+                                        if is_err { Icon::Warning } else { Icon::Check },
+                                        13.0,
+                                        toast_color,
+                                    );
+                                    ui.label(
+                                        RichText::new(truncate_text(msg, 90))
+                                            .small()
+                                            .color(colors.text_primary),
+                                    );
+                                });
+                            });
+                    });
+            } else {
+                self.page_action_toast = None;
+            }
+        }
 
-        // 6. Chrome & web content modals (First-Run/Importer, Bookmark editor, delete browsing data, alert/confirm/prompt, permissions).
+        // 6. Chrome-style Right-Click Context Menu overlay.
+        self.last_context_menu_rect = None;
+        if engine.has_active_context_menu() {
+            let ppp = ui.ctx().pixels_per_point().max(0.1);
+            let dpp = engine
+                .active_webview()
+                .map(|wv| wv.device_pixels_per_css_pixel().get().max(0.01))
+                .unwrap_or(ppp);
+            let page_state = ContextMenuPageState {
+                url: active_meta.as_ref().and_then(|m| m.url.clone()),
+                title: active_meta
+                    .as_ref()
+                    .map(|m| m.title.clone())
+                    .unwrap_or_default(),
+                is_private: is_incognito,
+                can_go_back: active_meta.as_ref().is_some_and(|m| m.can_go_back),
+                can_go_forward: active_meta.as_ref().is_some_and(|m| m.can_go_forward),
+            };
+            let render_res = engine.with_active_context_menu(|_, menu| {
+                let pos = menu.position();
+                let anchor_pos = pos2(
+                    webview_rect.min.x + pos.min.x as f32 / ppp,
+                    webview_rect.min.y + pos.min.y as f32 / ppp,
+                );
+                let inspect_css_point = (pos.min.x as f32 / dpp, pos.min.y as f32 / dpp);
+                context_menu::render_context_menu(
+                    ui.ctx(),
+                    menu,
+                    anchor_pos,
+                    inspect_css_point,
+                    &page_state,
+                    colors,
+                )
+            });
+            if let Some((outcome, menu_rect)) = render_res {
+                self.last_context_menu_rect = Some(menu_rect);
+                self.dispatch_context_menu_outcome(
+                    ui.ctx(),
+                    engine,
+                    outcome,
+                    &mut window_actions,
+                );
+            }
+        }
+
+        // 7. Chrome & web content modals (First-Run/Importer, Certificate Viewer, QR/Share/Print,
+        //    Bookmark editor, delete browsing data, alert/confirm/prompt, permissions).
         if let Some(mut wizard) = self.first_run_wizard.take() {
             let outcome = wizard.render(ui.ctx(), engine, colors, self.file_dialog_busy);
             if outcome.invalidate_bookmarks {
@@ -1059,6 +1611,71 @@ impl BrowserChrome {
                 self.first_run_wizard = Some(wizard);
             }
         }
+        if let Some(mut cert_modal) = self.cert_viewer_modal.take()
+            && cert_modal.show(ui.ctx(), colors)
+        {
+            self.cert_viewer_modal = Some(cert_modal);
+        }
+        if let Some(mut qr_modal) = self.qr_modal.take() {
+            match qr_modal.show(ui.ctx(), colors) {
+                QrModalAction::None => {
+                    self.qr_modal = Some(qr_modal);
+                }
+                QrModalAction::Close => {}
+                QrModalAction::SavePng {
+                    suggested_filename,
+                    png_bytes,
+                } => {
+                    if !self.file_dialog_busy && window_actions.file_dialog.is_none() {
+                        self.pending_save_qr_png = Some(png_bytes);
+                        window_actions.file_dialog =
+                            Some(FileDialogRequest::save_qr_png(suggested_filename));
+                    }
+                    self.qr_modal = Some(qr_modal);
+                }
+            }
+        }
+        if let Some(mut share_modal) = self.share_modal.take() {
+            match share_modal.show(ui.ctx(), colors) {
+                ShareModalAction::None => {
+                    self.share_modal = Some(share_modal);
+                }
+                ShareModalAction::Close => {}
+                ShareModalAction::OpenQrCode(url) => {
+                    self.qr_modal = Some(QrCodeModalState::new(url));
+                }
+            }
+        }
+        if let Some(mut print_modal) = self.print_modal.take() {
+            match print_modal.show(ui.ctx(), colors) {
+                PrintModalAction::None => {
+                    self.print_modal = Some(print_modal);
+                }
+                PrintModalAction::Close => {}
+                PrintModalAction::SavePdf {
+                    suggested_filename,
+                    pdf_bytes,
+                } => {
+                    if !self.file_dialog_busy && window_actions.file_dialog.is_none() {
+                        self.pending_save_pdf = Some(pdf_bytes);
+                        window_actions.file_dialog =
+                            Some(FileDialogRequest::save_pdf(suggested_filename));
+                    }
+                    self.print_modal = Some(print_modal);
+                }
+                PrintModalAction::SavePrintableHtml {
+                    suggested_filename,
+                    html,
+                } => {
+                    if !self.file_dialog_busy && window_actions.file_dialog.is_none() {
+                        self.pending_save_html = Some(html);
+                        window_actions.file_dialog =
+                            Some(FileDialogRequest::save_page_as(suggested_filename));
+                    }
+                    self.print_modal = Some(print_modal);
+                }
+            }
+        }
         self.render_bookmark_editor_modal(ui.ctx(), engine);
         self.render_delete_browsing_data_modal(ui.ctx(), engine, colors);
         self.render_active_dialogs(ui.ctx(), engine);
@@ -1069,6 +1686,113 @@ impl BrowserChrome {
         }
 
         window_actions
+    }
+
+    fn dispatch_context_menu_outcome(
+        &mut self,
+        ctx: &egui::Context,
+        engine: &Rc<BrowserEngine>,
+        outcome: ContextMenuOutcome,
+        window_actions: &mut ChromeWindowActions,
+    ) {
+        match outcome {
+            ContextMenuOutcome::None => {}
+            ContextMenuOutcome::Dismiss => {
+                engine.dismiss_active_context_menu();
+                self.last_context_menu_rect = None;
+            }
+            ContextMenuOutcome::ServoAction(action) => {
+                engine.select_active_context_menu_action(action);
+                self.last_context_menu_rect = None;
+            }
+            ContextMenuOutcome::Back => {
+                engine.dismiss_active_context_menu();
+                self.last_context_menu_rect = None;
+                if let Some(wv) = engine.active_webview() {
+                    self.omnibox_dirty = false;
+                    wv.go_back(1);
+                }
+            }
+            ContextMenuOutcome::Forward => {
+                engine.dismiss_active_context_menu();
+                self.last_context_menu_rect = None;
+                if let Some(wv) = engine.active_webview() {
+                    self.omnibox_dirty = false;
+                    wv.go_forward(1);
+                }
+            }
+            ContextMenuOutcome::Reload => {
+                engine.dismiss_active_context_menu();
+                self.last_context_menu_rect = None;
+                if let Some(wv) = engine.active_webview() {
+                    self.omnibox_dirty = false;
+                    wv.reload();
+                }
+            }
+            ContextMenuOutcome::OpenUrlInNewTab { url, private } => {
+                engine.dismiss_active_context_menu();
+                self.last_context_menu_rect = None;
+                self.omnibox_dirty = false;
+                engine.create_tab(url, private);
+            }
+            ContextMenuOutcome::CopyText(text) => {
+                engine.dismiss_active_context_menu();
+                self.last_context_menu_rect = None;
+                ctx.copy_text(text);
+            }
+            ContextMenuOutcome::SaveImageAs(url) => {
+                engine.dismiss_active_context_menu();
+                self.last_context_menu_rect = None;
+                if !self.file_dialog_busy && window_actions.file_dialog.is_none() {
+                    let suggested = context_menu::suggested_filename_for_image(&url);
+                    self.pending_save_image_url = Some(url);
+                    window_actions.file_dialog = Some(FileDialogRequest::save_image_as(suggested));
+                }
+            }
+            ContextMenuOutcome::SavePageAs => {
+                engine.dismiss_active_context_menu();
+                self.last_context_menu_rect = None;
+                self.request_save_page(engine);
+            }
+            ContextMenuOutcome::PrintPage => {
+                engine.dismiss_active_context_menu();
+                self.last_context_menu_rect = None;
+                self.open_print_modal(engine);
+            }
+            ContextMenuOutcome::OpenReadingMode => {
+                engine.dismiss_active_context_menu();
+                self.last_context_menu_rect = None;
+                self.request_reading_mode(engine);
+            }
+            ContextMenuOutcome::OpenQrModal(url) => {
+                engine.dismiss_active_context_menu();
+                self.last_context_menu_rect = None;
+                self.qr_modal = Some(QrCodeModalState::new(url));
+            }
+            ContextMenuOutcome::TranslateToEnglish(url) => {
+                engine.dismiss_active_context_menu();
+                self.last_context_menu_rect = None;
+                if let Some(translate_url) = context_menu::build_google_translate_url(&url) {
+                    self.omnibox_dirty = false;
+                    engine.create_tab(translate_url, engine.is_active_tab_private());
+                }
+            }
+            ContextMenuOutcome::OpenShareModal { title, url } => {
+                engine.dismiss_active_context_menu();
+                self.last_context_menu_rect = None;
+                self.share_modal = Some(ShareModalState::new(title, url));
+            }
+            ContextMenuOutcome::ViewPageSource => {
+                engine.dismiss_active_context_menu();
+                self.last_context_menu_rect = None;
+                self.request_view_source(engine);
+            }
+            ContextMenuOutcome::InspectAtPoint { css_x, css_y } => {
+                engine.dismiss_active_context_menu();
+                self.last_context_menu_rect = None;
+                self.devtools.inspect_at_point(engine, css_x, css_y);
+            }
+        }
     }
 
     fn render_tab_strip(
@@ -1084,6 +1808,7 @@ impl BrowserChrome {
         let frame = Frame::default()
             .fill(colors.tab_bar_bg)
             .inner_margin(egui::Margin::symmetric(8, 4));
+        let spinner_angle = (ui.ctx().input(|i| i.time) as f32) * 5.0;
 
         Panel::top("astralis_tabs").frame(frame).show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -1095,12 +1820,16 @@ impl BrowserChrome {
                         .corner_radius(CornerRadius::same(10))
                         .inner_margin(egui::Margin::symmetric(8, 2))
                         .show(ui, |ui| {
-                            ui.label(
-                                RichText::new("🛡 INCOGNITO")
-                                    .strong()
-                                    .size(10.5)
-                                    .color(colors.incognito_accent),
-                            );
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                icons::inline_icon(ui, Icon::Shield, 11.0, colors.incognito_accent);
+                                ui.label(
+                                    RichText::new("INCOGNITO")
+                                        .strong()
+                                        .size(10.5)
+                                        .color(colors.incognito_accent),
+                                );
+                            });
                         });
                 }
 
@@ -1139,27 +1868,40 @@ impl BrowserChrome {
                                     .show(ui, |ui| {
                                         ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing.x = 4.0;
-                                            let prefix = if tab.is_private {
-                                                "🛡 "
+                                            if tab.is_private {
+                                                icons::inline_icon(
+                                                    ui,
+                                                    Icon::Shield,
+                                                    11.5,
+                                                    colors.incognito_accent,
+                                                );
                                             } else if matches!(
                                                 tab.load_status,
                                                 LoadStatus::Started | LoadStatus::HeadParsed
                                             ) {
-                                                "◌ "
-                                            } else {
-                                                ""
-                                            };
+                                                let (spin_rect, _) = ui.allocate_exact_size(
+                                                    Vec2::splat(12.0),
+                                                    Sense::hover(),
+                                                );
+                                                icons::paint_spinner_icon(
+                                                    ui.painter(),
+                                                    spin_rect.center(),
+                                                    12.0,
+                                                    spinner_angle,
+                                                    colors.accent,
+                                                );
+                                                ui.ctx().request_repaint_after(
+                                                    Duration::from_millis(50),
+                                                );
+                                            }
                                             let title_color = if is_active {
                                                 colors.text_primary
                                             } else {
                                                 colors.text_secondary
                                             };
-                                            let label = RichText::new(format!(
-                                                "{prefix}{}",
-                                                truncate_text(&tab.title, 22)
-                                            ))
-                                            .size(12.5)
-                                            .color(title_color);
+                                            let label = RichText::new(truncate_text(&tab.title, 22))
+                                                .size(12.5)
+                                                .color(title_color);
                                             let tab_btn = ui.add(
                                                 Button::selectable(is_active, label).frame(false),
                                             );
@@ -1237,13 +1979,14 @@ impl BrowserChrome {
                                                     ui.close();
                                                 }
                                             });
-                                            let close = ui.add(
-                                                Button::new(
-                                                    RichText::new("×")
-                                                        .size(12.0)
-                                                        .color(colors.text_muted),
-                                                )
-                                                .frame(false),
+                                            let close = icons::icon_button(
+                                                ui,
+                                                Icon::Close,
+                                                9.5,
+                                                Vec2::splat(18.0),
+                                                colors.text_muted,
+                                                colors.tab_hover_bg,
+                                                true,
                                             );
                                             if close.clicked() {
                                                 engine.close_tab(tab.id);
@@ -1255,15 +1998,17 @@ impl BrowserChrome {
                                     });
                             }
 
-                            if ui
-                                .add(
-                                    Button::new(RichText::new("+").size(15.0))
-                                        .frame_when_inactive(false)
-                                        .corner_radius(CornerRadius::same(12))
-                                        .min_size(Vec2::splat(24.0)),
-                                )
-                                .on_hover_text("New Tab (Ctrl/Cmd+T)")
-                                .clicked()
+                            if icons::icon_button_with_tooltip(
+                                ui,
+                                Icon::Plus,
+                                13.0,
+                                Vec2::splat(24.0),
+                                colors.text_primary,
+                                colors.tab_hover_bg,
+                                true,
+                                "New Tab (Ctrl/Cmd+T)",
+                            )
+                            .clicked()
                             {
                                 self.omnibox_dirty = false;
                                 let url = Url::parse("astralis://newtab").expect("valid URL");
@@ -1299,33 +2044,35 @@ impl BrowserChrome {
                     matches!(m.load_status, LoadStatus::Started | LoadStatus::HeadParsed)
                 });
 
-                // Left: compact frameless circular hover navigation buttons (`←`, `→`, `↻`/`✕`).
-                if ui
-                    .add_enabled(
-                        can_back,
-                        Button::new(RichText::new("←").size(15.0))
-                            .frame_when_inactive(false)
-                            .corner_radius(CornerRadius::same(14))
-                            .min_size(Vec2::splat(28.0)),
-                    )
-                    .on_hover_text("Back")
-                    .clicked()
+                // Left: crisp vector circular-hover navigation buttons (Back, Forward, Stop/Reload).
+                if icons::icon_button_with_tooltip(
+                    ui,
+                    Icon::Back,
+                    15.0,
+                    Vec2::splat(28.0),
+                    colors.text_primary,
+                    colors.tab_hover_bg,
+                    can_back,
+                    "Back",
+                )
+                .clicked()
                     && let Some(wv) = engine.active_webview()
                 {
                     self.omnibox_dirty = false;
                     wv.go_back(1);
                 }
 
-                if ui
-                    .add_enabled(
-                        can_fwd,
-                        Button::new(RichText::new("→").size(15.0))
-                            .frame_when_inactive(false)
-                            .corner_radius(CornerRadius::same(14))
-                            .min_size(Vec2::splat(28.0)),
-                    )
-                    .on_hover_text("Forward")
-                    .clicked()
+                if icons::icon_button_with_tooltip(
+                    ui,
+                    Icon::Forward,
+                    15.0,
+                    Vec2::splat(28.0),
+                    colors.text_primary,
+                    colors.tab_hover_bg,
+                    can_fwd,
+                    "Forward",
+                )
+                .clicked()
                     && let Some(wv) = engine.active_webview()
                 {
                     self.omnibox_dirty = false;
@@ -1333,28 +2080,32 @@ impl BrowserChrome {
                 }
 
                 if loading {
-                    if ui
-                        .add(
-                            Button::new(RichText::new("✕").size(13.0))
-                                .frame_when_inactive(false)
-                                .corner_radius(CornerRadius::same(14))
-                                .min_size(Vec2::splat(28.0)),
-                        )
-                        .on_hover_text("Stop loading")
-                        .clicked()
+                    if icons::icon_button_with_tooltip(
+                        ui,
+                        Icon::Stop,
+                        13.0,
+                        Vec2::splat(28.0),
+                        colors.text_primary,
+                        colors.tab_hover_bg,
+                        true,
+                        "Stop loading",
+                    )
+                    .clicked()
                         && let Some(wv) = engine.active_webview()
                     {
                         wv.stop();
                     }
-                } else if ui
-                    .add(
-                        Button::new(RichText::new("↻").size(15.0))
-                            .frame_when_inactive(false)
-                            .corner_radius(CornerRadius::same(14))
-                            .min_size(Vec2::splat(28.0)),
-                    )
-                    .on_hover_text("Reload (Ctrl/Cmd+R)")
-                    .clicked()
+                } else if icons::icon_button_with_tooltip(
+                    ui,
+                    Icon::Reload,
+                    14.5,
+                    Vec2::splat(28.0),
+                    colors.text_primary,
+                    colors.tab_hover_bg,
+                    true,
+                    "Reload (Ctrl/Cmd+R)",
+                )
+                .clicked()
                     && let Some(wv) = engine.active_webview()
                 {
                     self.omnibox_dirty = false;
@@ -1368,12 +2119,12 @@ impl BrowserChrome {
                     .vault_match_count(&engine.profile, active_meta.and_then(|m| m.url.as_ref()));
                 let ext_count = self.cache.enabled_extension_count(&engine.profile);
 
-                // Right of Omnibox (`🧩N` only when extensions enabled or drawer active, plus `⋮` menu)
+                // Right of Omnibox (Extensions chip only when enabled or active, plus MoreVert overflow menu)
                 // and flexible centered pill Omnibox filling remaining horizontal space.
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
 
-                    // `⋮` Overflow Menu Button (anchored BOTTOM_END to Chrome-style popup).
+                    // Overflow Menu Button (anchored BOTTOM_END to Chrome-style popup).
                     let overflow_popup_id = Id::unique("astralis_overflow_menu_popup");
                     let menu_open = Popup::is_id_open(ui.ctx(), overflow_popup_id);
                     let menu_btn = ui
@@ -1390,7 +2141,13 @@ impl BrowserChrome {
                     } else {
                         colors.text_primary
                     };
-                    paint_three_dots_icon(ui.painter(), menu_btn.rect.center(), dot_color);
+                    icons::paint_icon(
+                        ui.painter(),
+                        menu_btn.rect.center(),
+                        15.0,
+                        Icon::MoreVert,
+                        dot_color,
+                    );
 
                     window_actions = self.render_overflow_menu(
                         &menu_btn,
@@ -1406,29 +2163,58 @@ impl BrowserChrome {
 
                     // Subtle Extensions button ONLY when enabled extensions > 0 or Extensions drawer is open.
                     let ext_active = self.active_drawer == Some(DrawerTab::Extensions);
-                    if (ext_count > 0 || ext_active)
-                        && ui
-                            .add(
-                                Button::selectable(
-                                    ext_active,
-                                    RichText::new(if ext_count > 0 {
-                                        format!("🧩{ext_count}")
-                                    } else {
-                                        "🧩".to_string()
-                                    })
-                                    .size(13.0),
-                                )
-                                .corner_radius(CornerRadius::same(14))
-                                .min_size(Vec2::new(28.0, 28.0)),
+                    if ext_count > 0 || ext_active {
+                        let ext_clicked = if ext_count > 0 {
+                            let label = ext_count.to_string();
+                            let fill = if ext_active {
+                                colors.accent.gamma_multiply(0.20)
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            let icon_col = if ext_active {
+                                colors.accent
+                            } else {
+                                colors.text_primary
+                            };
+                            icons::icon_text_button(
+                                ui,
+                                Icon::Extensions,
+                                14.0,
+                                &label,
+                                icon_col,
+                                icon_col,
+                                fill,
+                                colors.tab_hover_bg,
+                                14,
                             )
                             .on_hover_text("Extensions (Ctrl/Cmd+Shift+E)")
                             .clicked()
-                    {
-                        self.toggle_drawer(DrawerTab::Extensions);
+                        } else {
+                            icons::icon_selectable_button(
+                                ui,
+                                ext_active,
+                                Icon::Extensions,
+                                14.5,
+                                Vec2::splat(28.0),
+                                if ext_active {
+                                    colors.accent
+                                } else {
+                                    colors.text_primary
+                                },
+                                colors.accent.gamma_multiply(0.20),
+                                colors.tab_hover_bg,
+                            )
+                            .on_hover_text("Extensions (Ctrl/Cmd+Shift+E)")
+                            .clicked()
+                        };
+                        if ext_clicked {
+                            self.toggle_drawer(DrawerTab::Extensions);
+                        }
                     }
 
-                    // Single Pill Omnibox containing left security badge, frameless TextEdit,
-                    // and right inline controls (Zoom%, Passwords match chip, Star).
+                    // Single Pill Omnibox containing left security badge (+ Security Popover),
+                    // optional blocked-count Shields chip, frameless TextEdit, and right inline
+                    // controls (Zoom%, Passwords match chip, Star).
                     let omnibox_id = Id::unique("astralis_omnibox_input");
                     let omnibox_focused = ui.ctx().memory(|m| m.has_focus(omnibox_id));
                     let omnibox_stroke = if omnibox_focused {
@@ -1448,99 +2234,176 @@ impl BrowserChrome {
                             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                 ui.spacing_mut().item_spacing.x = 4.0;
 
-                                // Left inside pill: security icon (+ tiny `🛡N` chip ONLY if `tab_blocked > 0`).
-                                let (badge_text, badge_color, badge_tip) =
+                                // Left inside pill: security icon toggling Chrome-style Security Popover.
+                                let (badge_icon, badge_color, badge_tip) =
                                     match active_meta.map(|m| &m.security_badge) {
-                                        Some(SecurityBadge::SecureHttps) => {
-                                            ("🔒", colors.success, "Encrypted HTTPS connection")
-                                        }
-                                        Some(SecurityBadge::LocalSecure) => {
-                                            ("🔒", colors.success, "Local secure context")
-                                        }
+                                        Some(SecurityBadge::SecureHttps) => (
+                                            Icon::Lock,
+                                            colors.success,
+                                            "Connection is secure — view site security & certificate",
+                                        ),
+                                        Some(SecurityBadge::LocalSecure) => (
+                                            Icon::Lock,
+                                            colors.success,
+                                            "Local secure context — view site security",
+                                        ),
                                         Some(SecurityBadge::Internal) => {
-                                            ("✦", colors.accent, "Astralis internal page")
+                                            (Icon::Sparkle, colors.accent, "Astralis internal page")
                                         }
-                                        Some(SecurityBadge::MixedContent) => {
-                                            ("⚠", colors.warning, "HTTPS page with mixed content")
-                                        }
-                                        Some(SecurityBadge::InsecureHttp) => {
-                                            ("🔓", colors.warning, "Unencrypted HTTP connection")
-                                        }
+                                        Some(SecurityBadge::MixedContent) => (
+                                            Icon::Warning,
+                                            colors.warning,
+                                            "HTTPS page with mixed content — view details",
+                                        ),
+                                        Some(SecurityBadge::InsecureHttp) => (
+                                            Icon::LockOpen,
+                                            colors.warning,
+                                            "Unencrypted HTTP connection — view security details",
+                                        ),
                                         Some(SecurityBadge::Dangerous(reason)) => {
-                                            ("⛔", colors.danger, reason.as_str())
+                                            (Icon::Danger, colors.danger, reason.as_str())
                                         }
-                                        None => ("✦", colors.text_muted, "No active page"),
+                                        None => (Icon::Sparkle, colors.text_muted, "No active page"),
                                     };
-                                let sec_label = if tab_blocked > 0 {
-                                    format!("{badge_text} 🛡{tab_blocked}")
-                                } else {
-                                    badge_text.to_string()
-                                };
-                                if ui
-                                    .add(
-                                        Button::new(
-                                            RichText::new(sec_label).size(12.5).color(badge_color),
-                                        )
-                                        .frame_when_inactive(false)
-                                        .corner_radius(CornerRadius::same(12))
-                                        .min_size(Vec2::new(22.0, 22.0)),
-                                    )
-                                    .on_hover_text(badge_tip)
-                                    .clicked()
+                                let sec_popup_id = Id::unique("astralis_security_popover");
+                                let sec_open = Popup::is_id_open(ui.ctx(), sec_popup_id);
+                                let sec_btn = icons::icon_selectable_button(
+                                    ui,
+                                    sec_open,
+                                    badge_icon,
+                                    13.5,
+                                    Vec2::new(24.0, 22.0),
+                                    badge_color,
+                                    colors.tab_hover_bg,
+                                    colors.tab_hover_bg,
+                                )
+                                .on_hover_text(badge_tip);
+
+                                let active_url = active_meta.and_then(|m| m.url.as_ref());
+                                let active_tls = active_meta.and_then(|m| m.tls_info.as_ref());
+                                let (sec_action, popover_open) =
+                                    tls_inspect::render_security_popover(
+                                        &sec_btn,
+                                        sec_popup_id,
+                                        active_url,
+                                        active_meta.map(|m| &m.security_badge),
+                                        active_tls,
+                                        tab_blocked,
+                                        colors,
+                                    );
+                                if popover_open
+                                    && active_tls.is_none()
+                                    && let Some(u) = active_url
+                                    && u.scheme().eq_ignore_ascii_case("https")
+                                    && let Some(host) = u.host_str()
                                 {
-                                    self.toggle_drawer(DrawerTab::Security);
+                                    let port = u.port_or_known_default().unwrap_or(443);
+                                    if engine.cached_tls_info(host, port).is_none() {
+                                        self.maybe_start_tls_inspect(host, port);
+                                    }
+                                }
+                                match sec_action {
+                                    SecurityPopoverAction::None => {}
+                                    SecurityPopoverAction::OpenCertificateDetails => {
+                                        if let Some(u) = active_url
+                                            && let Some(host) = u.host_str()
+                                        {
+                                            let port = u.port_or_known_default().unwrap_or(443);
+                                            let cached = active_tls
+                                                .cloned()
+                                                .or_else(|| engine.cached_tls_info(host, port));
+                                            if cached.is_none() {
+                                                self.maybe_start_tls_inspect(host, port);
+                                            }
+                                            self.cert_viewer_modal =
+                                                Some(CertViewerModalState::new(
+                                                    host.to_string(),
+                                                    port,
+                                                    u.as_str().to_string(),
+                                                    cached,
+                                                ));
+                                        }
+                                    }
+                                    SecurityPopoverAction::OpenShieldsDrawer => {
+                                        self.active_drawer = Some(DrawerTab::Security);
+                                    }
                                 }
 
-                                // Right inside pill: Star, optional `🔑N`, optional `Zoom%`, and center frameless TextEdit.
+                                // Separate tiny Shields chip ONLY when `tab_blocked > 0`.
+                                if tab_blocked > 0 {
+                                    let blocked_label = tab_blocked.to_string();
+                                    if compact_icon_count_chip(
+                                        ui,
+                                        Icon::Shield,
+                                        &blocked_label,
+                                        colors.accent,
+                                        colors.tab_hover_bg,
+                                    )
+                                    .on_hover_text(format!(
+                                        "{tab_blocked} tracker/ad request(s) blocked — open Shields & Security"
+                                    ))
+                                    .clicked()
+                                    {
+                                        self.toggle_drawer(DrawerTab::Security);
+                                    }
+                                }
+
+                                // Right inside pill: Star, optional Vault match chip, optional Zoom%, and center TextEdit.
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     ui.spacing_mut().item_spacing.x = 4.0;
 
-                                    // Star bookmark button (`★`/`☆`, `Ctrl/Cmd+D`).
+                                    // Star bookmark button (`Ctrl/Cmd+D`).
                                     let active_url_str = active_meta
                                         .and_then(|m| m.url.as_ref())
                                         .map(|u| u.as_str())
                                         .unwrap_or("");
                                     let is_starred =
                                         self.cache.is_url_bookmarked(&engine.profile, active_url_str);
-                                    let (star_glyph, star_col, star_tip) = if is_starred {
-                                        ("★", colors.accent, "Edit bookmark (Ctrl/Cmd+D)")
-                                    } else {
-                                        ("☆", colors.text_muted, "Bookmark this page (Ctrl/Cmd+D)")
-                                    };
-                                    if ui
-                                        .add(
-                                            Button::new(
-                                                RichText::new(star_glyph).size(14.5).color(star_col),
-                                            )
-                                            .frame_when_inactive(false)
-                                            .corner_radius(CornerRadius::same(11))
-                                            .min_size(Vec2::splat(22.0)),
+                                    let (star_icon, star_col, star_tip) = if is_starred {
+                                        (
+                                            Icon::StarFilled,
+                                            colors.accent,
+                                            "Edit bookmark (Ctrl/Cmd+D)",
                                         )
-                                        .on_hover_text(star_tip)
-                                        .clicked()
+                                    } else {
+                                        (
+                                            Icon::StarOutline,
+                                            colors.text_muted,
+                                            "Bookmark this page (Ctrl/Cmd+D)",
+                                        )
+                                    };
+                                    if icons::icon_button_with_tooltip(
+                                        ui,
+                                        star_icon,
+                                        14.0,
+                                        Vec2::splat(22.0),
+                                        star_col,
+                                        colors.tab_hover_bg,
+                                        true,
+                                        star_tip,
+                                    )
+                                    .clicked()
                                     {
                                         self.trigger_bookmark_active(engine);
                                     }
 
                                     // Vault match chip ONLY when `matching_pw_count > 0`.
-                                    if matching_pw_count > 0
-                                        && ui
-                                            .add(
-                                                Button::new(
-                                                    RichText::new(format!("🔑{matching_pw_count}"))
-                                                        .size(11.5)
-                                                        .color(colors.accent),
-                                                )
-                                                .frame_when_inactive(false)
-                                                .corner_radius(CornerRadius::same(10))
-                                                .min_size(Vec2::new(24.0, 20.0)),
-                                            )
-                                            .on_hover_text(
-                                                "Saved passwords for this site (Ctrl/Cmd+Shift+P)",
-                                            )
-                                            .clicked()
-                                    {
-                                        self.toggle_drawer(DrawerTab::Passwords);
+                                    if matching_pw_count > 0 {
+                                        let pw_label = matching_pw_count.to_string();
+                                        if compact_icon_count_chip(
+                                            ui,
+                                            Icon::Key,
+                                            &pw_label,
+                                            colors.accent,
+                                            colors.tab_hover_bg,
+                                        )
+                                        .on_hover_text(
+                                            "Saved passwords for this site (Ctrl/Cmd+Shift+P)",
+                                        )
+                                        .clicked()
+                                        {
+                                            self.toggle_drawer(DrawerTab::Passwords);
+                                        }
                                     }
 
                                     // Zoom pill ONLY when `|zoom - 1.0| > 0.01`.
@@ -1659,18 +2522,36 @@ impl BrowserChrome {
 
                 // Optional slim accent banner ONLY when a newer Astralis release is available.
                 if let Some(ref update) = self.available_update {
-                    let banner_text = format!("⬆  Update available: {}", update.tag_name);
-                    let banner = Button::new(
-                        RichText::new(banner_text)
-                            .strong()
-                            .size(12.5)
-                            .color(Color32::WHITE),
-                    )
-                    .fill(colors.accent.lerp_to_gamma(colors.panel_bg, 0.25))
-                    .stroke(Stroke::new(1.0, colors.accent))
-                    .corner_radius(CornerRadius::same(10))
-                    .min_size(Vec2::new(304.0, 34.0));
-                    if ui.add(banner).clicked() {
+                    let banner_text = format!("Update available: {}", update.tag_name);
+                    let (banner_rect, banner_resp) =
+                        ui.allocate_exact_size(Vec2::new(304.0, 34.0), Sense::click());
+                    let bg = if banner_resp.hovered() {
+                        colors.accent
+                    } else {
+                        colors.accent.lerp_to_gamma(colors.panel_bg, 0.25)
+                    };
+                    ui.painter().rect(
+                        banner_rect,
+                        CornerRadius::same(10),
+                        bg,
+                        Stroke::new(1.0, colors.accent),
+                        StrokeKind::Inside,
+                    );
+                    icons::paint_icon(
+                        ui.painter(),
+                        pos2(banner_rect.min.x + 18.0, banner_rect.center().y),
+                        14.0,
+                        Icon::Update,
+                        Color32::WHITE,
+                    );
+                    ui.painter().text(
+                        pos2(banner_rect.min.x + 34.0, banner_rect.center().y),
+                        Align2::LEFT_CENTER,
+                        banner_text,
+                        FontId::proportional(12.5),
+                        Color32::WHITE,
+                    );
+                    if banner_resp.clicked() {
                         self.active_drawer = Some(DrawerTab::System);
                         self.invalidate_cache_for_drawer(DrawerTab::System);
                         close_popup = true;
@@ -1736,7 +2617,7 @@ impl BrowserChrome {
                 overflow_section_frame(colors, egui::Margin::same(6)).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
 
-                    // Profile header row: circular monogram + profile name + Encrypted/Incognito pill + `›`
+                    // Profile header row: circular monogram + profile name + Encrypted/Incognito pill + chevron
                     let (row_rect, row_resp) = ui.allocate_exact_size(
                         Vec2::new(ui.available_width().max(260.0), 38.0),
                         Sense::click(),
@@ -1748,7 +2629,7 @@ impl BrowserChrome {
                             colors.tab_hover_bg,
                         );
                     }
-                    let avatar_center = egui::pos2(row_rect.min.x + 20.0, row_rect.center().y);
+                    let avatar_center = pos2(row_rect.min.x + 20.0, row_rect.center().y);
                     let avatar_col = if is_incognito {
                         colors.incognito_accent
                     } else {
@@ -1761,10 +2642,10 @@ impl BrowserChrome {
                         avatar_col,
                     );
                     ui.painter().text(
-                        egui::pos2(row_rect.min.x + 42.0, row_rect.center().y),
-                        egui::Align2::LEFT_CENTER,
+                        pos2(row_rect.min.x + 42.0, row_rect.center().y),
+                        Align2::LEFT_CENTER,
                         truncate_text(&engine.profile.profile_name, 16),
-                        egui::FontId::proportional(13.5),
+                        FontId::proportional(13.5),
                         colors.text_primary,
                     );
                     let pill_label = if is_incognito {
@@ -1774,7 +2655,7 @@ impl BrowserChrome {
                     };
                     let pill_w = 72.0;
                     let pill_rect = egui::Rect::from_center_size(
-                        egui::pos2(row_rect.max.x - 22.0 - pill_w * 0.5, row_rect.center().y),
+                        pos2(row_rect.max.x - 22.0 - pill_w * 0.5, row_rect.center().y),
                         Vec2::new(pill_w, 22.0),
                     );
                     ui.painter().rect_filled(
@@ -1784,16 +2665,16 @@ impl BrowserChrome {
                     );
                     ui.painter().text(
                         pill_rect.center(),
-                        egui::Align2::CENTER_CENTER,
+                        Align2::CENTER_CENTER,
                         pill_label,
-                        egui::FontId::proportional(11.5),
+                        FontId::proportional(11.5),
                         Color32::WHITE,
                     );
-                    ui.painter().text(
-                        egui::pos2(row_rect.max.x - 10.0, row_rect.center().y),
-                        egui::Align2::CENTER_CENTER,
-                        "›",
-                        egui::FontId::proportional(15.0),
+                    icons::paint_icon(
+                        ui.painter(),
+                        pos2(row_rect.max.x - 10.0, row_rect.center().y),
+                        11.0,
+                        Icon::ChevronRight,
                         colors.text_muted,
                     );
                     if row_resp.clicked() {
@@ -1805,33 +2686,55 @@ impl BrowserChrome {
 
                     ui.separator();
 
-                    if overflow_menu_row(ui, "🔑", "Passwords and autofill", "›", colors).clicked()
+                    if overflow_menu_row(
+                        ui,
+                        Icon::Key,
+                        "Passwords and autofill",
+                        "",
+                        true,
+                        false,
+                        colors,
+                    )
+                    .clicked()
                     {
                         self.toggle_drawer(DrawerTab::Passwords);
                         close_popup = true;
                     }
                     let hist_sc = platform_shortcut("H", false);
-                    if overflow_menu_row(ui, "🕘", "History", &hist_sc, colors).clicked() {
+                    if overflow_menu_row(ui, Icon::History, "History", &hist_sc, false, false, colors)
+                        .clicked()
+                    {
                         self.toggle_drawer(DrawerTab::History);
                         close_popup = true;
                     }
                     let bm_sc = platform_shortcut("O", true);
-                    if overflow_menu_row(ui, "☆", "Bookmarks and lists", &bm_sc, colors).clicked()
+                    if overflow_menu_row(
+                        ui,
+                        Icon::StarOutline,
+                        "Bookmarks and lists",
+                        &bm_sc,
+                        false,
+                        false,
+                        colors,
+                    )
+                    .clicked()
                     {
                         self.toggle_drawer(DrawerTab::Bookmarks);
                         close_popup = true;
                     }
                     let bm_bar_sc = platform_shortcut("B", true);
                     let bm_bar_icon = if self.bookmarks_bar_visible {
-                        "☑"
+                        Icon::CheckboxChecked
                     } else {
-                        "☐"
+                        Icon::CheckboxUnchecked
                     };
                     if overflow_menu_row(
                         ui,
                         bm_bar_icon,
                         "Show bookmarks bar",
                         &bm_bar_sc,
+                        false,
+                        false,
                         colors,
                     )
                     .clicked()
@@ -1839,25 +2742,52 @@ impl BrowserChrome {
                         self.toggle_bookmarks_bar(&engine.profile);
                     }
                     let ext_hint = if ext_count > 0 {
-                        format!("{ext_count} ›")
+                        ext_count.to_string()
                     } else {
-                        "›".to_string()
+                        String::new()
                     };
-                    if overflow_menu_row(ui, "🧩", "Extensions", &ext_hint, colors).clicked() {
+                    if overflow_menu_row(
+                        ui,
+                        Icon::Extensions,
+                        "Extensions",
+                        &ext_hint,
+                        true,
+                        false,
+                        colors,
+                    )
+                    .clicked()
+                    {
                         self.toggle_drawer(DrawerTab::Extensions);
                         close_popup = true;
                     }
-                    if overflow_menu_row(ui, "⬇", "Import from another browser…", "›", colors)
-                        .clicked()
+                    if overflow_menu_row(
+                        ui,
+                        Icon::Import,
+                        "Import from another browser…",
+                        "",
+                        true,
+                        false,
+                        colors,
+                    )
+                    .clicked()
                     {
                         self.open_first_run_wizard(Arc::clone(&engine.profile), false);
                         close_popup = true;
                     }
                     #[cfg(target_os = "macos")]
-                    let del_sc = "⌘⇧⌫";
+                    let del_sc = "Cmd+Shift+Del";
                     #[cfg(not(target_os = "macos"))]
                     let del_sc = "Ctrl+Shift+Del";
-                    if overflow_menu_row(ui, "✕", "Delete browsing data", del_sc, colors).clicked()
+                    if overflow_menu_row(
+                        ui,
+                        Icon::Close,
+                        "Delete browsing data",
+                        del_sc,
+                        false,
+                        false,
+                        colors,
+                    )
+                    .clicked()
                     {
                         self.open_delete_browsing_data_modal();
                         close_popup = true;
@@ -1874,7 +2804,8 @@ impl BrowserChrome {
                 // Zoom + Fullscreen Card
                 overflow_section_frame(colors, egui::Margin::symmetric(10, 6)).show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("🔍  Zoom").color(colors.text_primary));
+                        icons::inline_icon(ui, Icon::Search, 14.0, colors.text_secondary);
+                        ui.label(RichText::new("Zoom").color(colors.text_primary));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
 
@@ -1883,40 +2814,44 @@ impl BrowserChrome {
                             } else {
                                 "Fullscreen (F11)"
                             };
-                            let fs_btn = ui
-                                .add(
-                                    Button::new("")
-                                        .fill(colors.panel_bg)
-                                        .corner_radius(CornerRadius::same(13))
-                                        .min_size(Vec2::splat(26.0)),
-                                )
-                                .on_hover_text(fs_tip);
-                            paint_fullscreen_icon(
-                                ui.painter(),
-                                fs_btn.rect.center(),
-                                is_window_fullscreen,
+                            let fs_icon = if is_window_fullscreen {
+                                Icon::FullscreenExit
+                            } else {
+                                Icon::FullscreenEnter
+                            };
+                            if icons::icon_button_with_tooltip(
+                                ui,
+                                fs_icon,
+                                13.5,
+                                Vec2::splat(26.0),
                                 if is_window_fullscreen {
                                     colors.accent
                                 } else {
                                     colors.text_primary
                                 },
-                            );
-                            if fs_btn.clicked() {
+                                colors.tab_hover_bg,
+                                true,
+                                fs_tip,
+                            )
+                            .clicked()
+                            {
                                 actions.toggle_fullscreen = true;
                                 close_popup = true;
                             }
 
                             ui.separator();
 
-                            if ui
-                                .add(
-                                    Button::new(RichText::new("+").size(14.0))
-                                        .fill(colors.panel_bg)
-                                        .corner_radius(CornerRadius::same(13))
-                                        .min_size(Vec2::splat(26.0)),
-                                )
-                                .on_hover_text("Zoom in")
-                                .clicked()
+                            if icons::icon_button_with_tooltip(
+                                ui,
+                                Icon::Plus,
+                                12.5,
+                                Vec2::splat(26.0),
+                                colors.text_primary,
+                                colors.tab_hover_bg,
+                                true,
+                                "Zoom in",
+                            )
+                            .clicked()
                             {
                                 engine.set_active_zoom(zoom + 0.1);
                             }
@@ -1939,15 +2874,17 @@ impl BrowserChrome {
                                 engine.set_active_zoom(1.0);
                             }
 
-                            if ui
-                                .add(
-                                    Button::new(RichText::new("−").size(14.0))
-                                        .fill(colors.panel_bg)
-                                        .corner_radius(CornerRadius::same(13))
-                                        .min_size(Vec2::splat(26.0)),
-                                )
-                                .on_hover_text("Zoom out")
-                                .clicked()
+                            if icons::icon_button_with_tooltip(
+                                ui,
+                                Icon::Minus,
+                                12.5,
+                                Vec2::splat(26.0),
+                                colors.text_primary,
+                                colors.tab_hover_bg,
+                                true,
+                                "Zoom out",
+                            )
+                            .clicked()
                             {
                                 engine.set_active_zoom(zoom - 0.1);
                             }
@@ -1960,68 +2897,129 @@ impl BrowserChrome {
                     ui.spacing_mut().item_spacing.y = 2.0;
 
                     let find_sc = platform_shortcut("F", false);
-                    if overflow_menu_row(ui, "🔍", "Find in page", &find_sc, colors).clicked() {
+                    if overflow_menu_row(
+                        ui,
+                        Icon::Search,
+                        "Find in page",
+                        &find_sc,
+                        false,
+                        false,
+                        colors,
+                    )
+                    .clicked()
+                    {
                         self.open_find_bar();
                         close_popup = true;
                     }
                     let src_sc = platform_shortcut("U", false);
-                    if overflow_menu_row(ui, "📄", "View page source", &src_sc, colors).clicked() {
+                    if overflow_menu_row(
+                        ui,
+                        Icon::PageSource,
+                        "View page source",
+                        &src_sc,
+                        false,
+                        false,
+                        colors,
+                    )
+                    .clicked()
+                    {
                         self.request_view_source(engine);
                         close_popup = true;
                     }
-                    if overflow_menu_row(ui, "🛠", "Developer tools", "F12", colors).clicked() {
+                    if overflow_menu_row(
+                        ui,
+                        Icon::DevTools,
+                        "Developer tools",
+                        "F12",
+                        false,
+                        false,
+                        colors,
+                    )
+                    .clicked()
+                    {
                         self.devtools.toggle();
                         close_popup = true;
                     }
                     let sec_hint = if tab_blocked > 0 {
-                        format!("🛡{tab_blocked} ›")
+                        format!("{tab_blocked} blocked")
                     } else {
-                        "›".to_string()
+                        String::new()
                     };
-                    if overflow_menu_row(ui, "🛡", "Shields & security", &sec_hint, colors)
-                        .clicked()
+                    if overflow_menu_row(
+                        ui,
+                        Icon::Shield,
+                        "Shields & security",
+                        &sec_hint,
+                        true,
+                        false,
+                        colors,
+                    )
+                    .clicked()
                     {
                         self.toggle_drawer(DrawerTab::Security);
                         close_popup = true;
                     }
-                    if overflow_menu_row(ui, "🎨", "Themes & appearance", "›", colors).clicked() {
+                    if overflow_menu_row(
+                        ui,
+                        Icon::Palette,
+                        "Themes & appearance",
+                        "",
+                        true,
+                        false,
+                        colors,
+                    )
+                    .clicked()
+                    {
                         self.toggle_drawer(DrawerTab::Themes);
                         close_popup = true;
                     }
-                    let sys_hint = if self.available_update.is_some() {
-                        "● ›"
-                    } else {
-                        "›"
-                    };
-                    if overflow_menu_row(ui, "⚙", "Media, DRM & updates", sys_hint, colors)
-                        .clicked()
+                    if overflow_menu_row(
+                        ui,
+                        Icon::Settings,
+                        "Media, DRM & updates",
+                        "",
+                        true,
+                        self.available_update.is_some(),
+                        colors,
+                    )
+                    .clicked()
                     {
                         self.toggle_drawer(DrawerTab::System);
                         close_popup = true;
                     }
                 });
 
-                // Footer Row (`Exit` | `Settings` on left, `About ›` on right).
+                // Footer Row (`Exit` | `Settings` on left, `About` on right).
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    if ui
-                        .add(
-                            Button::new(RichText::new("⎋  Exit").color(colors.text_primary))
-                                .frame_when_inactive(false)
-                                .corner_radius(CornerRadius::same(8)),
-                        )
-                        .clicked()
+                    if icons::icon_text_button(
+                        ui,
+                        Icon::Exit,
+                        13.5,
+                        "Exit",
+                        colors.text_primary,
+                        colors.text_secondary,
+                        Color32::TRANSPARENT,
+                        colors.tab_hover_bg,
+                        8,
+                    )
+                    .clicked()
                     {
                         engine.request_exit();
                         close_popup = true;
                     }
-                    if ui
-                        .add(
-                            Button::new(RichText::new("⚙  Settings").color(colors.text_primary))
-                                .frame_when_inactive(false)
-                                .corner_radius(CornerRadius::same(8)),
-                        )
-                        .clicked()
+                    if icons::icon_text_button(
+                        ui,
+                        Icon::Settings,
+                        13.5,
+                        "Settings",
+                        colors.text_primary,
+                        colors.text_secondary,
+                        Color32::TRANSPARENT,
+                        colors.tab_hover_bg,
+                        8,
+                    )
+                    .clicked()
                     {
                         self.omnibox_dirty = false;
                         let url = Url::parse("astralis://settings").expect("valid URL");
@@ -2029,16 +3027,30 @@ impl BrowserChrome {
                         close_popup = true;
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .add(
-                                Button::new(
-                                    RichText::new("About  ›").color(colors.text_secondary),
-                                )
-                                .frame_when_inactive(false)
-                                .corner_radius(CornerRadius::same(8)),
-                            )
-                            .clicked()
-                        {
+                        let (about_rect, about_resp) =
+                            ui.allocate_exact_size(Vec2::new(66.0, 26.0), Sense::click());
+                        if about_resp.hovered() {
+                            ui.painter().rect_filled(
+                                about_rect,
+                                CornerRadius::same(8),
+                                colors.tab_hover_bg,
+                            );
+                        }
+                        ui.painter().text(
+                            pos2(about_rect.min.x + 8.0, about_rect.center().y),
+                            Align2::LEFT_CENTER,
+                            "About",
+                            FontId::proportional(13.0),
+                            colors.text_secondary,
+                        );
+                        icons::paint_icon(
+                            ui.painter(),
+                            pos2(about_rect.max.x - 10.0, about_rect.center().y),
+                            11.0,
+                            Icon::ChevronRight,
+                            colors.text_muted,
+                        );
+                        if about_resp.clicked() {
                             self.omnibox_dirty = false;
                             let url = Url::parse("astralis://about").expect("valid URL");
                             engine.navigate_active(url);
@@ -2096,21 +3108,15 @@ impl BrowserChrome {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 4.0;
                                     for bm in pinned {
-                                        let glyph = bookmark_favicon_glyph(&bm.url);
-                                        let label =
-                                            format!("{glyph} {}", truncate_text(&bm.title, 20));
-                                        let item_resp = ui
-                                            .add(
-                                                Button::new(
-                                                    RichText::new(label)
-                                                        .small()
-                                                        .color(colors.text_primary),
-                                                )
-                                                .fill(colors.panel_bg)
-                                                .stroke(Stroke::new(0.5, colors.border))
-                                                .corner_radius(CornerRadius::same(5)),
-                                            )
-                                            .on_hover_text(&bm.url);
+                                        let fav_icon = bookmark_favicon_icon(&bm.url);
+                                        let title = truncate_text(&bm.title, 20);
+                                        let item_resp = bookmark_bar_item_button(
+                                            ui,
+                                            fav_icon,
+                                            &title,
+                                            colors,
+                                        )
+                                        .on_hover_text(&bm.url);
 
                                         if item_resp.clicked()
                                             && let Ok(u) = Url::parse(&bm.url)
@@ -2152,17 +3158,17 @@ impl BrowserChrome {
                                         });
 
                                         // Quick `+` open-in-new-tab mini button
-                                        if ui
-                                            .add(
-                                                Button::new(
-                                                    RichText::new("+")
-                                                        .size(10.0)
-                                                        .color(colors.text_muted),
-                                                )
-                                                .frame(false),
-                                            )
-                                            .on_hover_text("Open bookmark in new tab")
-                                            .clicked()
+                                        if icons::icon_button_with_tooltip(
+                                            ui,
+                                            Icon::Plus,
+                                            9.5,
+                                            Vec2::splat(16.0),
+                                            colors.text_muted,
+                                            colors.tab_hover_bg,
+                                            true,
+                                            "Open bookmark in new tab",
+                                        )
+                                        .clicked()
                                             && let Ok(u) = Url::parse(&bm.url)
                                         {
                                             self.omnibox_dirty = false;
@@ -2174,19 +3180,37 @@ impl BrowserChrome {
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .small_button("★ All")
-                            .on_hover_text("Open Bookmarks Manager (astralis://bookmarks)")
-                            .clicked()
+                        if icons::icon_text_button(
+                            ui,
+                            Icon::StarFilled,
+                            11.5,
+                            "All",
+                            colors.text_primary,
+                            colors.accent,
+                            Color32::TRANSPARENT,
+                            colors.tab_hover_bg,
+                            6,
+                        )
+                        .on_hover_text("Open Bookmarks Manager (astralis://bookmarks)")
+                        .clicked()
                         {
                             self.omnibox_dirty = false;
                             let url = Url::parse("astralis://bookmarks").expect("valid URL");
                             engine.navigate_active(url);
                         }
-                        if ui
-                            .small_button("+ Pin")
-                            .on_hover_text("Bookmark current page to Bookmarks Bar (Ctrl/Cmd+D)")
-                            .clicked()
+                        if icons::icon_text_button(
+                            ui,
+                            Icon::Plus,
+                            11.0,
+                            "Pin",
+                            colors.text_primary,
+                            colors.text_secondary,
+                            Color32::TRANSPARENT,
+                            colors.tab_hover_bg,
+                            6,
+                        )
+                        .on_hover_text("Bookmark current page to Bookmarks Bar (Ctrl/Cmd+D)")
+                        .clicked()
                         {
                             trigger_bookmark = true;
                         }
@@ -2290,25 +3314,46 @@ impl BrowserChrome {
                     trigger_search = true;
                 }
 
-                if ui
-                    .button("▲")
-                    .on_hover_text("Previous match (Shift+Enter)")
-                    .clicked()
+                if icons::icon_button_with_tooltip(
+                    ui,
+                    Icon::ChevronUp,
+                    12.5,
+                    Vec2::splat(24.0),
+                    colors.text_primary,
+                    colors.tab_hover_bg,
+                    true,
+                    "Previous match (Shift+Enter)",
+                )
+                .clicked()
                 {
                     step_delta = -1;
                 }
-                if ui
-                    .button("▼")
-                    .on_hover_text("Next match (Enter)")
-                    .clicked()
+                if icons::icon_button_with_tooltip(
+                    ui,
+                    Icon::ChevronDown,
+                    12.5,
+                    Vec2::splat(24.0),
+                    colors.text_primary,
+                    colors.tab_hover_bg,
+                    true,
+                    "Next match (Enter)",
+                )
+                .clicked()
                 {
                     step_delta = 1;
                 }
 
-                if ui
-                    .button("×")
-                    .on_hover_text("Close Find bar (Esc)")
-                    .clicked()
+                if icons::icon_button_with_tooltip(
+                    ui,
+                    Icon::Close,
+                    11.5,
+                    Vec2::splat(24.0),
+                    colors.text_muted,
+                    colors.tab_hover_bg,
+                    true,
+                    "Close Find bar (Esc)",
+                )
+                .clicked()
                 {
                     close_requested = true;
                 }
@@ -2373,23 +3418,58 @@ impl BrowserChrome {
             .show(ui, |ui| {
                 // Drawer header navigation tabs (wrapped cleanly for narrow widths)
                 ui.horizontal_wrapped(|ui| {
-                    for (tab, label) in [
-                        (DrawerTab::Bookmarks, "⭐ Bookmarks"),
-                        (DrawerTab::History, "🕘 History"),
-                        (DrawerTab::Passwords, "🔑 Vault"),
-                        (DrawerTab::Extensions, "🧩 Ext"),
-                        (DrawerTab::Themes, "🎨 Theme"),
-                        (DrawerTab::Security, "🛡 Sec"),
-                        (DrawerTab::System, "⚙ Sys"),
+                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                    for (tab, icon, label) in [
+                        (DrawerTab::Bookmarks, Icon::StarFilled, "Bookmarks"),
+                        (DrawerTab::History, Icon::History, "History"),
+                        (DrawerTab::Passwords, Icon::Key, "Vault"),
+                        (DrawerTab::Extensions, Icon::Extensions, "Ext"),
+                        (DrawerTab::Themes, Icon::Palette, "Theme"),
+                        (DrawerTab::Security, Icon::Shield, "Sec"),
+                        (DrawerTab::System, Icon::Settings, "Sys"),
                     ] {
-                        if ui.selectable_label(active_tab == tab, label).clicked() {
+                        let selected = active_tab == tab;
+                        let text_col = if selected {
+                            colors.accent
+                        } else {
+                            colors.text_primary
+                        };
+                        let fill = if selected {
+                            colors.accent.gamma_multiply(0.18)
+                        } else {
+                            Color32::TRANSPARENT
+                        };
+                        if icons::icon_text_button(
+                            ui,
+                            icon,
+                            12.0,
+                            label,
+                            text_col,
+                            text_col,
+                            fill,
+                            colors.tab_hover_bg,
+                            6,
+                        )
+                        .clicked()
+                        {
                             if active_tab != tab {
                                 self.invalidate_cache_for_drawer(tab);
                             }
                             self.active_drawer = Some(tab);
                         }
                     }
-                    if ui.button("×").on_hover_text("Close sidebar").clicked() {
+                    if icons::icon_button_with_tooltip(
+                        ui,
+                        Icon::Close,
+                        11.5,
+                        Vec2::splat(24.0),
+                        colors.text_muted,
+                        colors.tab_hover_bg,
+                        true,
+                        "Close sidebar",
+                    )
+                    .clicked()
+                    {
                         self.active_drawer = None;
                     }
                 });
@@ -2514,21 +3594,39 @@ impl BrowserChrome {
                         engine.navigate_active(u);
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.small_button("×").on_hover_text("Delete bookmark").clicked() {
+                        if icons::icon_button_with_tooltip(
+                            ui,
+                            Icon::Close,
+                            10.0,
+                            Vec2::splat(20.0),
+                            colors.text_muted,
+                            colors.tab_hover_bg,
+                            true,
+                            "Delete bookmark",
+                        )
+                        .clicked()
+                        {
                             delete_id = Some(bm.id.clone());
                         }
                         if ui.small_button("Edit").clicked() {
                             edit_bm = Some(bm.clone());
                         }
-                        let pin_icon = if bm.pinned { "★" } else { "☆" };
-                        if ui
-                            .small_button(pin_icon)
-                            .on_hover_text(if bm.pinned {
-                                "Unpin from Bookmarks Bar"
-                            } else {
-                                "Pin to Bookmarks Bar"
-                            })
-                            .clicked()
+                        let (pin_icon, pin_col, pin_tip) = if bm.pinned {
+                            (Icon::StarFilled, colors.accent, "Unpin from Bookmarks Bar")
+                        } else {
+                            (Icon::StarOutline, colors.text_muted, "Pin to Bookmarks Bar")
+                        };
+                        if icons::icon_button_with_tooltip(
+                            ui,
+                            pin_icon,
+                            12.0,
+                            Vec2::splat(20.0),
+                            pin_col,
+                            colors.tab_hover_bg,
+                            true,
+                            pin_tip,
+                        )
+                        .clicked()
                         {
                             toggle_pin = Some((bm.id.clone(), !bm.pinned));
                         }
@@ -2543,11 +3641,15 @@ impl BrowserChrome {
                         }
                     });
                 });
-                ui.label(
-                    RichText::new(format!("📁 {} · {}", bm.folder, truncate_text(&bm.url, 44)))
-                        .small()
-                        .color(colors.text_muted),
-                );
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    icons::inline_icon(ui, Icon::Folder, 11.5, colors.text_muted);
+                    ui.label(
+                        RichText::new(format!("{} · {}", bm.folder, truncate_text(&bm.url, 44)))
+                            .small()
+                            .color(colors.text_muted),
+                    );
+                });
             });
         }
 
@@ -2650,12 +3752,24 @@ impl BrowserChrome {
             ui.label(RichText::new(msg).small().color(colors.text_secondary));
         }
 
-        let manual_bm_label = if self.show_manual_bm_paths {
-            "▾ Manual file path…"
+        let manual_bm_icon = if self.show_manual_bm_paths {
+            Icon::ChevronDown
         } else {
-            "▸ Manual file path…"
+            Icon::ChevronRight
         };
-        if ui.small_button(manual_bm_label).clicked() {
+        if icons::icon_text_button(
+            ui,
+            manual_bm_icon,
+            10.5,
+            "Manual file path…",
+            colors.text_secondary,
+            colors.text_muted,
+            Color32::TRANSPARENT,
+            colors.tab_hover_bg,
+            6,
+        )
+        .clicked()
+        {
             self.show_manual_bm_paths = !self.show_manual_bm_paths;
         }
         if self.show_manual_bm_paths {
@@ -2787,7 +3901,18 @@ impl BrowserChrome {
                         engine.navigate_active(u);
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.small_button("×").on_hover_text("Remove entry").clicked() {
+                        if icons::icon_button_with_tooltip(
+                            ui,
+                            Icon::Close,
+                            10.0,
+                            Vec2::splat(20.0),
+                            colors.text_muted,
+                            colors.tab_hover_bg,
+                            true,
+                            "Remove entry",
+                        )
+                        .clicked()
+                        {
                             let _ = engine
                                 .profile
                                 .remove_history_entry(&entry.url, entry.visited_at_unix);
@@ -2905,7 +4030,12 @@ impl BrowserChrome {
         ui.heading("Passwords & Passkeys");
 
         if let Some(ref msg) = self.pw_status_msg {
-            ui.label(RichText::new(msg).small().color(colors.text_secondary));
+            let status_color = if self.pw_status_is_warning {
+                colors.warning
+            } else {
+                colors.text_secondary
+            };
+            ui.label(RichText::new(msg).small().color(status_color));
         }
 
         // Quick autofill section for current site
@@ -2929,6 +4059,7 @@ impl BrowserChrome {
                         {
                             let script = build_autofill_script(&entry.username, &entry.password);
                             wv.evaluate_javascript(script, |_| {});
+                            self.pw_status_is_warning = false;
                             self.pw_status_msg =
                                 Some(format!("Autofilled credentials for '{}'.", entry.username));
                         }
@@ -2971,6 +4102,7 @@ impl BrowserChrome {
                         {
                             let script = build_autofill_script(&entry.username, &entry.password);
                             wv.evaluate_javascript(script, |_| {});
+                            self.pw_status_is_warning = false;
                             self.pw_status_msg =
                                 Some(format!("Autofilled '{}'.", entry.username));
                         }
@@ -2983,6 +4115,7 @@ impl BrowserChrome {
             engine.profile.vault.write().delete_password(&id);
             let _ = engine.profile.save_vault();
             self.cache.invalidate_vault();
+            self.pw_status_is_warning = false;
             self.pw_status_msg = Some("Deleted password entry.".to_string());
         }
 
@@ -3037,6 +4170,7 @@ impl BrowserChrome {
                 self.pw_new_url.clear();
                 self.pw_new_username.clear();
                 self.pw_new_password.clear();
+                self.pw_status_is_warning = false;
                 self.pw_status_msg = Some("Saved encrypted login to vault.".to_string());
             }
         });
@@ -3125,16 +4259,24 @@ impl BrowserChrome {
             );
         });
 
-        if let Some(ref msg) = self.pw_status_msg {
-            ui.label(RichText::new(msg).small().color(colors.text_secondary));
-        }
-
-        let manual_pw_label = if self.show_manual_pw_paths {
-            "▾ Manual file path…"
+        let manual_pw_icon = if self.show_manual_pw_paths {
+            Icon::ChevronDown
         } else {
-            "▸ Manual file path…"
+            Icon::ChevronRight
         };
-        if ui.small_button(manual_pw_label).clicked() {
+        if icons::icon_text_button(
+            ui,
+            manual_pw_icon,
+            10.5,
+            "Manual file path…",
+            colors.text_secondary,
+            colors.text_muted,
+            Color32::TRANSPARENT,
+            colors.tab_hover_bg,
+            6,
+        )
+        .clicked()
+        {
             self.show_manual_pw_paths = !self.show_manual_pw_paths;
         }
         if self.show_manual_pw_paths {
@@ -3160,10 +4302,14 @@ impl BrowserChrome {
                             if rep.imported > 0 || rep.updated > 0 {
                                 engine.reload_internal_pages();
                             }
+                            self.pw_status_is_warning = rep.failed > 0
+                                || rep.locked_app_bound > 0
+                                || rep.locked_keyring > 0;
                             self.pw_status_msg =
                                 Some(format_password_import_status(display_name, &rep));
                         }
                         Err(err) => {
+                            self.pw_status_is_warning = true;
                             self.pw_status_msg = Some(format!("Import error: {err}"));
                         }
                     }
@@ -3178,10 +4324,12 @@ impl BrowserChrome {
                     let path = PathBuf::from(self.pw_export_path.trim());
                     match engine.profile.export_passwords_csv_file(&path) {
                         Ok(()) => {
+                            self.pw_status_is_warning = false;
                             self.pw_status_msg =
                                 Some(format!("Exported Chrome CSV to '{}'.", path.display()));
                         }
                         Err(err) => {
+                            self.pw_status_is_warning = true;
                             self.pw_status_msg = Some(format!("CSV export error: {err}"));
                         }
                     }
@@ -3196,10 +4344,12 @@ impl BrowserChrome {
                     match engine.profile.export_vault_file(&path, pass_opt) {
                         Ok(()) => {
                             self.pw_export_passphrase.clear();
+                            self.pw_status_is_warning = false;
                             self.pw_status_msg =
                                 Some(format!("Exported .avault to '{}'.", path.display()));
                         }
                         Err(err) => {
+                            self.pw_status_is_warning = true;
                             self.pw_status_msg = Some(format!(".avault export error: {err}"));
                         }
                     }
@@ -3208,10 +4358,12 @@ impl BrowserChrome {
                     let path = PathBuf::from(self.pw_export_path.trim());
                     match engine.profile.export_vault_json_file(&path) {
                         Ok(()) => {
+                            self.pw_status_is_warning = false;
                             self.pw_status_msg =
                                 Some(format!("Exported vault JSON to '{}'.", path.display()));
                         }
                         Err(err) => {
+                            self.pw_status_is_warning = true;
                             self.pw_status_msg = Some(format!("JSON export error: {err}"));
                         }
                     }
@@ -3482,10 +4634,19 @@ impl BrowserChrome {
         ui.label(format!("Profile: {}", engine.profile.profile_name));
         ui.label(format!("Keyring: {}", engine.profile.keyring_backend));
         ui.add_space(4.0);
-        if ui
-            .button("⬇ Import from Another Browser…")
-            .on_hover_text("Discover and import bookmarks, history, and passwords from Chrome, Edge, Brave, Firefox, or Safari")
-            .clicked()
+        if icons::icon_text_button(
+            ui,
+            Icon::Import,
+            13.0,
+            "Import from Another Browser…",
+            colors.text_primary,
+            colors.accent,
+            colors.input_bg,
+            colors.tab_hover_bg,
+            8,
+        )
+        .on_hover_text("Discover and import bookmarks, history, and passwords from Chrome, Edge, Brave, Firefox, or Safari")
+        .clicked()
         {
             self.open_first_run_wizard(Arc::clone(&engine.profile), false);
         }
@@ -3946,22 +5107,160 @@ fn overflow_section_frame(colors: ChromeColors, inner_margin: egui::Margin) -> F
         .inner_margin(inner_margin)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn overflow_menu_row(
     ui: &mut Ui,
-    icon: &str,
+    icon: Icon,
     label: &str,
     right_hint: &str,
+    show_chevron: bool,
+    show_update_dot: bool,
     colors: ChromeColors,
 ) -> egui::Response {
     let width = ui.available_width().max(180.0);
-    let mut btn = Button::new(RichText::new(format!("{icon}  {label}")).color(colors.text_primary))
-        .frame_when_inactive(false)
-        .corner_radius(CornerRadius::same(8))
-        .min_size(Vec2::new(width, 30.0));
-    if !right_hint.is_empty() {
-        btn = btn.shortcut_text(RichText::new(right_hint).small().color(colors.text_muted));
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::click());
+    if response.hovered() || response.is_pointer_button_down_on() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(8), colors.tab_hover_bg);
     }
-    ui.add(btn)
+
+    let icon_color = match icon {
+        Icon::CheckboxChecked => colors.accent,
+        _ => colors.text_secondary,
+    };
+    icons::paint_icon(
+        ui.painter(),
+        pos2(rect.min.x + 15.0, rect.center().y),
+        14.0,
+        icon,
+        icon_color,
+    );
+    ui.painter().text(
+        pos2(rect.min.x + 32.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(13.0),
+        colors.text_primary,
+    );
+
+    let mut right_cursor = rect.max.x - 10.0;
+    if show_chevron {
+        icons::paint_icon(
+            ui.painter(),
+            pos2(right_cursor, rect.center().y),
+            10.5,
+            Icon::ChevronRight,
+            colors.text_muted,
+        );
+        right_cursor -= 12.0;
+    }
+    if show_update_dot {
+        icons::paint_icon(
+            ui.painter(),
+            pos2(right_cursor - 2.0, rect.center().y),
+            10.0,
+            Icon::Dot,
+            colors.accent,
+        );
+        right_cursor -= 12.0;
+    }
+    if !right_hint.is_empty() {
+        ui.painter().text(
+            pos2(right_cursor, rect.center().y),
+            Align2::RIGHT_CENTER,
+            right_hint,
+            FontId::proportional(11.5),
+            colors.text_muted,
+        );
+    }
+    response
+}
+
+fn compact_icon_count_chip(
+    ui: &mut Ui,
+    icon: Icon,
+    count_label: &str,
+    color: Color32,
+    hover_fill: Color32,
+) -> egui::Response {
+    let font_id = FontId::proportional(11.5);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(count_label.to_string(), font_id.clone(), color);
+    let icon_size = 11.5;
+    let pad_x = 5.0;
+    let gap = 3.0;
+    let width = pad_x + icon_size + gap + galley.size().x + pad_x;
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 20.0), Sense::click());
+    if response.hovered() || response.is_pointer_button_down_on() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(10), hover_fill);
+    }
+    icons::paint_icon(
+        ui.painter(),
+        pos2(rect.min.x + pad_x + icon_size * 0.5, rect.center().y),
+        icon_size,
+        icon,
+        color,
+    );
+    ui.painter().text(
+        pos2(rect.min.x + pad_x + icon_size + gap, rect.center().y),
+        Align2::LEFT_CENTER,
+        count_label,
+        font_id,
+        color,
+    );
+    response
+}
+
+fn bookmark_bar_item_button(
+    ui: &mut Ui,
+    icon: Icon,
+    label: &str,
+    colors: ChromeColors,
+) -> egui::Response {
+    let font_id = FontId::proportional(11.5);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font_id.clone(), colors.text_primary);
+    let icon_size = 11.5;
+    let pad_x = 6.0;
+    let gap = 4.0;
+    let width = pad_x + icon_size + gap + galley.size().x + pad_x;
+    let height = 22.0;
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+    let bg = if response.hovered() || response.is_pointer_button_down_on() {
+        colors.tab_hover_bg
+    } else {
+        colors.panel_bg
+    };
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(5),
+        bg,
+        Stroke::new(0.5, colors.border),
+        StrokeKind::Inside,
+    );
+    let icon_col = match icon {
+        Icon::Sparkle => colors.accent,
+        Icon::Lock => colors.success,
+        _ => colors.text_secondary,
+    };
+    icons::paint_icon(
+        ui.painter(),
+        pos2(rect.min.x + pad_x + icon_size * 0.5, rect.center().y),
+        icon_size,
+        icon,
+        icon_col,
+    );
+    ui.painter().text(
+        pos2(rect.min.x + pad_x + icon_size + gap, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        font_id,
+        colors.text_primary,
+    );
+    response
 }
 
 fn overflow_quick_action_card(
@@ -3993,65 +5292,19 @@ fn overflow_quick_action_card(
         StrokeKind::Inside,
     );
 
-    let icon_center = egui::pos2(rect.center().x, rect.min.y + 20.0);
-    let icon_color = colors.text_primary;
-    match icon_kind {
-        QuickActionIcon::NewTab => {
-            let box_rect = egui::Rect::from_center_size(icon_center, Vec2::new(15.0, 12.0));
-            painter.rect_stroke(
-                box_rect,
-                CornerRadius::same(2),
-                Stroke::new(1.4, icon_color),
-                StrokeKind::Inside,
-            );
-            painter.line_segment(
-                [
-                    egui::pos2(box_rect.min.x + 2.0, box_rect.min.y + 3.5),
-                    egui::pos2(box_rect.max.x - 2.0, box_rect.min.y + 3.5),
-                ],
-                Stroke::new(1.2, icon_color),
-            );
-        }
-        QuickActionIcon::NewWindow => {
-            let box_rect = egui::Rect::from_center_size(icon_center, Vec2::new(14.0, 12.0));
-            painter.rect_stroke(
-                box_rect,
-                CornerRadius::same(2),
-                Stroke::new(1.4, icon_color),
-                StrokeKind::Inside,
-            );
-            let plus_c = egui::pos2(box_rect.max.x - 1.0, box_rect.min.y + 1.0);
-            painter.line_segment(
-                [
-                    egui::pos2(plus_c.x - 3.0, plus_c.y),
-                    egui::pos2(plus_c.x + 3.0, plus_c.y),
-                ],
-                Stroke::new(1.4, colors.accent),
-            );
-            painter.line_segment(
-                [
-                    egui::pos2(plus_c.x, plus_c.y - 3.0),
-                    egui::pos2(plus_c.x, plus_c.y + 3.0),
-                ],
-                Stroke::new(1.4, colors.accent),
-            );
-        }
-        QuickActionIcon::Incognito => {
-            painter.text(
-                icon_center,
-                egui::Align2::CENTER_CENTER,
-                "🛡",
-                egui::FontId::proportional(15.0),
-                colors.incognito_accent,
-            );
-        }
-    }
+    let icon_center = pos2(rect.center().x, rect.min.y + 20.0);
+    let (icon, icon_color) = match icon_kind {
+        QuickActionIcon::NewTab => (Icon::NewTab, colors.text_primary),
+        QuickActionIcon::NewWindow => (Icon::NewWindow, colors.text_primary),
+        QuickActionIcon::Incognito => (Icon::Shield, colors.incognito_accent),
+    };
+    icons::paint_icon(painter, icon_center, 18.0, icon, icon_color);
 
     painter.text(
-        egui::pos2(rect.center().x, rect.max.y - 14.0),
-        egui::Align2::CENTER_CENTER,
+        pos2(rect.center().x, rect.max.y - 14.0),
+        Align2::CENTER_CENTER,
         label,
-        egui::FontId::proportional(12.0),
+        FontId::proportional(12.0),
         colors.text_primary,
     );
     response
@@ -4064,38 +5317,6 @@ enum QuickActionIcon {
     Incognito,
 }
 
-fn paint_three_dots_icon(painter: &egui::Painter, center: egui::Pos2, color: Color32) {
-    for dy in [-4.5_f32, 0.0, 4.5] {
-        painter.circle_filled(egui::pos2(center.x, center.y + dy), 1.5, color);
-    }
-}
-
-fn paint_fullscreen_icon(
-    painter: &egui::Painter,
-    center: egui::Pos2,
-    is_fullscreen: bool,
-    color: Color32,
-) {
-    let s = Stroke::new(1.4, color);
-    let r = 5.0;
-    let arm = 3.0;
-    if !is_fullscreen {
-        // Outward corners (`[ ]` enter fullscreen)
-        for (sx, sy) in [(-1.0_f32, -1.0_f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-            let corner = egui::pos2(center.x + sx * r, center.y + sy * r);
-            painter.line_segment([corner, egui::pos2(corner.x - sx * arm, corner.y)], s);
-            painter.line_segment([corner, egui::pos2(corner.x, corner.y - sy * arm)], s);
-        }
-    } else {
-        // Inward corners (exit fullscreen)
-        for (sx, sy) in [(-1.0_f32, -1.0_f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-            let inner = egui::pos2(center.x + sx * 2.0, center.y + sy * 2.0);
-            painter.line_segment([inner, egui::pos2(inner.x + sx * arm, inner.y)], s);
-            painter.line_segment([inner, egui::pos2(inner.x, inner.y + sy * arm)], s);
-        }
-    }
-}
-
 fn paint_profile_avatar(painter: &egui::Painter, center: egui::Pos2, name: &str, fill: Color32) {
     painter.circle_filled(center, 14.0, fill);
     let ch = name
@@ -4105,9 +5326,9 @@ fn paint_profile_avatar(painter: &egui::Painter, center: egui::Pos2, name: &str,
         .to_ascii_uppercase();
     painter.text(
         center,
-        egui::Align2::CENTER_CENTER,
+        Align2::CENTER_CENTER,
         ch.to_string(),
-        egui::FontId::proportional(14.0),
+        FontId::proportional(14.0),
         Color32::WHITE,
     );
 }
@@ -4115,9 +5336,9 @@ fn paint_profile_avatar(painter: &egui::Painter, center: egui::Pos2, name: &str,
 #[cfg(target_os = "macos")]
 fn platform_shortcut(key: &str, shift: bool) -> String {
     if shift {
-        format!("⌘⇧{key}")
+        format!("Cmd+Shift+{key}")
     } else {
-        format!("⌘{key}")
+        format!("Cmd+{key}")
     }
 }
 
@@ -4139,16 +5360,117 @@ fn truncate_text(input: &str, max_chars: usize) -> String {
     }
 }
 
-fn bookmark_favicon_glyph(url: &str) -> &'static str {
+fn bookmark_favicon_icon(url: &str) -> Icon {
     if url.starts_with("astralis://") {
-        "✦"
+        Icon::Sparkle
     } else if url.starts_with("https://") {
-        "◈"
+        Icon::Lock
     } else if url.starts_with("file://") {
-        "📄"
+        Icon::PageSource
     } else {
-        "🌐"
+        Icon::Globe
     }
+}
+
+const MAX_SAVE_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_IMAGE_REDIRECTS: usize = 5;
+
+fn spawn_save_image_download(
+    url: Url,
+    dest_path: PathBuf,
+    tx: Sender<(PathBuf, Result<usize, String>)>,
+    waker: Option<Box<dyn EventLoopWaker>>,
+) {
+    let _ = std::thread::Builder::new()
+        .name("astralis-save-image".to_string())
+        .spawn(move || {
+            let outcome = fetch_image_url_to_path(&url, &dest_path);
+            let _ = tx.send((dest_path, outcome));
+            if let Some(w) = waker {
+                w.wake();
+            }
+        });
+}
+
+fn fetch_image_url_to_path(initial_url: &Url, dest_path: &std::path::Path) -> Result<usize, String> {
+    crate::init_crypto();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("Failed to initialize download runtime: {e}"))?;
+
+    rt.block_on(async move {
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        let builder = match hyper_rustls::HttpsConnectorBuilder::new()
+            .with_provider_and_native_roots(provider.clone())
+        {
+            Ok(b) => b,
+            Err(_) => hyper_rustls::HttpsConnectorBuilder::new()
+                .with_provider_and_webpki_roots(provider)
+                .map_err(|e| format!("TLS configuration failed: {e}"))?,
+        };
+        let https = builder
+            .https_or_http()
+            .enable_http1()
+            .enable_http2()
+            .build();
+        let client = Client::builder(TokioExecutor::new()).build::<_, Empty<Bytes>>(https);
+
+        let mut current = initial_url.clone();
+        for _ in 0..=MAX_IMAGE_REDIRECTS {
+            let uri: http::Uri = current
+                .as_str()
+                .parse()
+                .map_err(|e| format!("Invalid image URL: {e}"))?;
+            let req = http::Request::builder()
+                .method(http::Method::GET)
+                .uri(uri)
+                .header(http::header::USER_AGENT, format!("Astralis/{}", crate::VERSION))
+                .body(Empty::<Bytes>::new())
+                .map_err(|e| format!("Failed to build request: {e}"))?;
+
+            let resp = tokio::time::timeout(Duration::from_secs(20), client.request(req))
+                .await
+                .map_err(|_| "Image download timed out.".to_string())?
+                .map_err(|e| format!("Download request failed: {e}"))?;
+
+            let status = resp.status();
+            if status.is_redirection()
+                && let Some(loc) = resp.headers().get(http::header::LOCATION)
+                && let Ok(loc_str) = loc.to_str()
+                && let Ok(next_url) = current.join(loc_str)
+                && matches!(next_url.scheme(), "http" | "https")
+            {
+                current = next_url;
+                continue;
+            }
+
+            if !status.is_success() {
+                return Err(format!("Server returned HTTP {}.", status.as_u16()));
+            }
+
+            let mut body = resp.into_body();
+            let mut buf = Vec::new();
+            while let Some(frame_res) =
+                tokio::time::timeout(Duration::from_secs(20), body.frame())
+                    .await
+                    .map_err(|_| "Timed out while reading image response.".to_string())?
+            {
+                let frame = frame_res.map_err(|e| format!("Failed reading image stream: {e}"))?;
+                if let Some(chunk) = frame.data_ref() {
+                    if buf.len().saturating_add(chunk.len()) > MAX_SAVE_IMAGE_BYTES {
+                        return Err("Image exceeds the 64 MiB download limit.".to_string());
+                    }
+                    buf.extend_from_slice(chunk);
+                }
+            }
+
+            fs::write(dest_path, &buf).map_err(|e| format!("Failed to write file: {e}"))?;
+            return Ok(buf.len());
+        }
+
+        Err("Too many HTTP redirects while downloading image.".to_string())
+    })
 }
 
 fn format_unix_timestamp(ts: i64) -> String {
@@ -4454,5 +5776,88 @@ mod tests {
         assert!(!chrome.file_dialog_busy);
         assert!(chrome.show_manual_bm_paths);
         assert_eq!(chrome.bm_status_msg.as_deref(), Some("no bm portal"));
+    }
+
+    #[test]
+    fn save_file_dialogs_and_new_modal_states_work() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let profile = BrowserProfile::new_ephemeral().expect("ephemeral profile");
+        let url = Url::parse("https://example.org/").expect("valid url");
+        let mut chrome = BrowserChrome::new(&url, &profile);
+
+        assert!(!chrome.has_modal_open());
+        chrome.cert_viewer_modal = Some(CertViewerModalState::new(
+            "example.org".into(),
+            443,
+            url.as_str().into(),
+            None,
+        ));
+        assert!(chrome.has_modal_open());
+        chrome.cert_viewer_modal = None;
+
+        chrome.qr_modal = Some(QrCodeModalState::new(url.as_str().into()));
+        assert!(chrome.has_modal_open());
+        chrome.qr_modal = None;
+
+        chrome.share_modal = Some(ShareModalState::new("Example".into(), url.as_str().into()));
+        assert!(chrome.has_modal_open());
+        chrome.share_modal = None;
+
+        chrome.print_modal = Some(PrintModalState::new(
+            "Example".into(),
+            Some(url.as_str().into()),
+        ));
+        assert!(chrome.has_modal_open());
+        chrome.print_modal = None;
+        assert!(!chrome.has_modal_open());
+
+        // SavePageAs writes pending HTML
+        let page_out = tmp.path().join("saved.html");
+        chrome.pending_save_html = Some("<html><body>Hi</body></html>".into());
+        chrome.apply_file_dialog_result(
+            FileDialogResult {
+                kind: FileDialogKind::SavePageAs,
+                outcome: FileDialogOutcome::Selected(page_out.clone()),
+            },
+            &profile,
+        );
+        assert_eq!(fs::read_to_string(&page_out).unwrap(), "<html><body>Hi</body></html>");
+
+        // SavePdf writes pending PDF bytes
+        let pdf_out = tmp.path().join("saved.pdf");
+        chrome.pending_save_pdf = Some(b"%PDF-1.4\n".to_vec());
+        chrome.apply_file_dialog_result(
+            FileDialogResult {
+                kind: FileDialogKind::SavePdf,
+                outcome: FileDialogOutcome::Selected(pdf_out.clone()),
+            },
+            &profile,
+        );
+        assert_eq!(fs::read(&pdf_out).unwrap(), b"%PDF-1.4\n");
+
+        // SaveQrPng writes pending PNG bytes
+        let qr_out = tmp.path().join("qr.png");
+        chrome.pending_save_qr_png = Some(vec![0x89, b'P', b'N', b'G']);
+        chrome.apply_file_dialog_result(
+            FileDialogResult {
+                kind: FileDialogKind::SaveQrPng,
+                outcome: FileDialogOutcome::Selected(qr_out.clone()),
+            },
+            &profile,
+        );
+        assert_eq!(fs::read(&qr_out).unwrap(), vec![0x89, b'P', b'N', b'G']);
+
+        // SaveImageAs decodes data: URLs directly to disk
+        let img_out = tmp.path().join("img.bin");
+        chrome.pending_save_image_url =
+            Some(Url::parse("data:image/png;base64,SGVsbG8=").unwrap());
+        chrome.apply_file_dialog_result(
+            FileDialogResult {
+                kind: FileDialogKind::SaveImageAs,
+                outcome: FileDialogOutcome::Selected(img_out.clone()),
+            },
+            &profile,
+        );
+        assert_eq!(fs::read(&img_out).unwrap(), b"Hello");
     }
 }

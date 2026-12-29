@@ -25,7 +25,7 @@ use url::Url;
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, Ime, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::keyboard::ModifiersState;
+use winit::keyboard::{Key as WinitKey, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
 
 use crate::cli::CliArgs;
@@ -388,6 +388,10 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
                 return;
             }
             WindowEvent::Resized(new_size) => {
+                if state.engine.has_active_context_menu() {
+                    state.engine.dismiss_active_context_menu();
+                    state.chrome.last_context_menu_rect = None;
+                }
                 if new_size.width > 0 && new_size.height > 0 {
                     state.window_rendering_context.resize(*new_size);
                     update_engine_geometry(&state.engine, &state.window);
@@ -398,6 +402,10 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
                 }
             }
             WindowEvent::ScaleFactorChanged { .. } => {
+                if state.engine.has_active_context_menu() {
+                    state.engine.dismiss_active_context_menu();
+                    state.chrome.last_context_menu_rect = None;
+                }
                 update_engine_geometry(&state.engine, &state.window);
                 state.webview_needs_repaint = true;
                 state.egui_dirty = true;
@@ -411,6 +419,12 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
                 let scale = state.window.scale_factor() as f32;
                 state.last_mouse_logical =
                     Point2D::new(position.x as f32 / scale, position.y as f32 / scale);
+                let origin_phys_x = state.chrome.webview_rect.min.x * scale;
+                let origin_phys_y = state.chrome.webview_rect.min.y * scale;
+                state.last_webview_mouse = DevicePoint::new(
+                    position.x as f32 - origin_phys_x,
+                    position.y as f32 - origin_phys_y,
+                );
             }
             WindowEvent::ThemeChanged(winit_theme) => {
                 state.egui_dirty = true;
@@ -427,7 +441,13 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
                     state.engine.navigate_active(url);
                 }
             }
-            WindowEvent::Focused(_) => {
+            WindowEvent::Focused(focused) => {
+                if !*focused && state.engine.has_active_context_menu() {
+                    state.engine.dismiss_active_context_menu();
+                    state.chrome.last_context_menu_rect = None;
+                    state.chrome_cache_valid = false;
+                    should_redraw = true;
+                }
                 state.egui_dirty = true;
             }
             WindowEvent::RedrawRequested => {
@@ -436,15 +456,31 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
             _ => {}
         }
 
-        // Handle intercepted browser keyboard shortcuts before egui or Servo.
+        // Dismiss open right-click context menu on Escape before shortcuts or WebView delivery.
         if let WindowEvent::KeyboardInput {
             event: ref key_ev, ..
         } = event
         {
+            if state.engine.has_active_context_menu()
+                && key_ev.state == ElementState::Pressed
+                && matches!(key_ev.logical_key, WinitKey::Named(NamedKey::Escape))
+            {
+                state.engine.dismiss_active_context_menu();
+                state.chrome.last_context_menu_rect = None;
+                state.egui_dirty = true;
+                state.chrome_cache_valid = false;
+                state.window.request_redraw();
+                self.pump_and_check_exit(event_loop);
+                event_loop.set_control_flow(ControlFlow::Wait);
+                return;
+            }
+
+            // Handle intercepted browser keyboard shortcuts before egui or Servo.
             let servo_kb = keyboard_event_from_winit(key_ev, state.modifiers);
             if let Some(shortcut) = match_browser_shortcut(&servo_kb) {
                 execute_shortcut(state, shortcut);
                 state.egui_dirty = true;
+                state.chrome_cache_valid = false;
                 state.window.request_redraw();
                 self.pump_and_check_exit(event_loop);
                 event_loop.set_control_flow(ControlFlow::Wait);
@@ -459,6 +495,7 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
             } else {
                 let has_modal_now = has_active_modal(&state.engine) || state.chrome.has_modal_open();
                 let egui_popup_now = state.egui_glow.egui_ctx.any_popup_open();
+                let context_menu_now = state.engine.has_active_context_menu();
                 let active_wv = state.engine.active_webview();
                 let blit_rect = state.chrome.last_webview_blit_rect();
                 let wv_matches_cache = active_wv.as_ref().is_some_and(|wv| {
@@ -473,6 +510,7 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
                     && wv_matches_cache
                     && !has_modal_now
                     && !egui_popup_now
+                    && !context_menu_now
                     && !state.chrome.has_active_overlay_or_async()
                     && !state.egui_glow.egui_ctx.has_requested_repaint();
 
@@ -559,8 +597,14 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
                         .filter(|cp| matches!(cp.primitive, egui::epaint::Primitive::Mesh(_)))
                         .collect();
                     state.cached_egui_ppp = pixels_per_point;
-                    state.chrome_cache_valid = true;
-                    state.egui_dirty = keep_egui_dirty;
+                    let context_menu_changed =
+                        context_menu_now != state.engine.has_active_context_menu();
+                    state.chrome_cache_valid =
+                        !context_menu_changed && !state.engine.has_active_context_menu();
+                    state.egui_dirty = keep_egui_dirty || context_menu_changed;
+                    if context_menu_changed {
+                        state.window.request_redraw();
+                    }
 
                     if actions.toggle_fullscreen {
                         toggle_window_fullscreen(&state.window);
@@ -595,6 +639,63 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
             _ => {}
         }
 
+        let context_menu_open = state.engine.has_active_context_menu();
+        let pointer_in_context_menu = state.chrome.last_context_menu_rect.is_some_and(|r| {
+            r.contains(egui::pos2(
+                state.last_mouse_logical.x,
+                state.last_mouse_logical.y,
+            ))
+        });
+        let outside_known_context_menu =
+            state.chrome.last_context_menu_rect.is_some() && !pointer_in_context_menu;
+        let mut suppress_webview_for_context_menu = context_menu_open;
+        let mut reposition_right_click = false;
+
+        if context_menu_open {
+            match &event {
+                WindowEvent::MouseWheel { .. } => {
+                    state.engine.dismiss_active_context_menu();
+                    state.chrome.last_context_menu_rect = None;
+                    state.egui_dirty = true;
+                    state.chrome_cache_valid = false;
+                    state.window.request_redraw();
+                }
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    button: MouseButton::Left | MouseButton::Middle,
+                    ..
+                } if outside_known_context_menu => {
+                    state.engine.dismiss_active_context_menu();
+                    state.chrome.last_context_menu_rect = None;
+                    state.egui_dirty = true;
+                    state.chrome_cache_valid = false;
+                    state.window.request_redraw();
+                }
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    button: MouseButton::Right,
+                    ..
+                } if outside_known_context_menu => {
+                    state.engine.dismiss_active_context_menu();
+                    state.chrome.last_context_menu_rect = None;
+                    state.egui_dirty = true;
+                    state.chrome_cache_valid = false;
+                    state.window.request_redraw();
+                    if pointer_in_webview {
+                        suppress_webview_for_context_menu = false;
+                        reposition_right_click = true;
+                    }
+                }
+                // Never dismiss on Right-button release (which arrives shortly after opening the menu).
+                WindowEvent::MouseInput {
+                    state: ElementState::Released,
+                    button: MouseButton::Right,
+                    ..
+                } => {}
+                _ => {}
+            }
+        }
+
         let has_modal = has_active_modal(&state.engine) || state.chrome.has_modal_open();
         let egui_ctx = &state.egui_glow.egui_ctx;
         let egui_popup_open = egui_ctx.any_popup_open();
@@ -606,7 +707,9 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
         // storms on every mouse move / wheel tick / key press over an active WebGPU or 3D canvas)
         // once any chrome hover/popup/focus state has cleared.
         let skip_egui = matches!(event, WindowEvent::RedrawRequested)
+            || reposition_right_click
             || (!has_modal
+                && !context_menu_open
                 && match &event {
                     WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_) => {
                         state.webview_focused && !egui_keyboard_active
@@ -621,6 +724,7 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
         let egui_consumed = if !skip_egui {
             let resp = state.egui_glow.on_window_event(&state.window, &event);
             let suppress_redraw = !has_modal
+                && !context_menu_open
                 && state.webview_focused
                 && !egui_keyboard_active
                 && matches!(event, WindowEvent::ModifiersChanged(_));
@@ -628,7 +732,10 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
                 state.egui_dirty = true;
                 state.window.request_redraw();
             }
-            if matches!(event, WindowEvent::CursorMoved { .. }) && pointer_in_webview && !has_modal
+            if matches!(event, WindowEvent::CursorMoved { .. })
+                && pointer_in_webview
+                && !has_modal
+                && !context_menu_open
             {
                 false
             } else {
@@ -640,6 +747,7 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
 
         if !egui_consumed
             && !has_modal
+            && !suppress_webview_for_context_menu
             && let Some(webview) = state.engine.active_webview()
         {
             let scale = state.window.scale_factor() as f32;
@@ -751,6 +859,10 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
 }
 
 fn execute_shortcut(state: &mut DesktopState, shortcut: BrowserShortcut) {
+    if state.engine.has_active_context_menu() {
+        state.engine.dismiss_active_context_menu();
+        state.chrome.last_context_menu_rect = None;
+    }
     match shortcut {
         BrowserShortcut::NewTab => {
             state.chrome.omnibox_dirty = false;
@@ -843,6 +955,16 @@ fn execute_shortcut(state: &mut DesktopState, shortcut: BrowserShortcut) {
         BrowserShortcut::FindInPage => {
             state.chrome.open_find_bar();
             state.webview_focused = false;
+        }
+        BrowserShortcut::SavePage => {
+            state.chrome.request_save_page(&state.engine);
+        }
+        BrowserShortcut::PrintPage => {
+            state.chrome.open_print_modal(&state.engine);
+            state.webview_focused = false;
+        }
+        BrowserShortcut::OpenReadingMode => {
+            state.chrome.request_reading_mode(&state.engine);
         }
         BrowserShortcut::ViewSource => {
             state.chrome.request_view_source(&state.engine);

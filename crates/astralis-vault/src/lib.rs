@@ -17,6 +17,7 @@
 //!   including Linux `v10`/`v11` AES-128-CBC decryption), and Astralis canonical JSON.
 
 pub mod error;
+pub mod firefox_nss;
 pub mod format;
 pub mod importer;
 pub mod keyring_backend;
@@ -24,6 +25,7 @@ pub mod passkey;
 pub mod vault;
 
 pub use error::{Result, VaultError};
+pub use firefox_nss::FirefoxKeyStore;
 pub use format::{
     AVAULT_MAGIC, AVAULT_VERSION, CIPHER_XCHACHA20POLY1305, KDF_ALGORITHM_ARGON2ID, KdfParams,
     PasskeyAlgorithm, PasskeyEntry, PasswordEntry, VAULT_SCHEMA_VERSION, VaultEnvelope,

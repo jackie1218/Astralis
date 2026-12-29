@@ -29,6 +29,10 @@ pub enum FileDialogKind {
     LoadExtensionFile,
     LoadExtensionFolder,
     PickWidevineCdm,
+    SavePageAs,
+    SaveImageAs,
+    SavePdf,
+    SaveQrPng,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,7 +48,11 @@ impl FileDialogKind {
             Self::ExportPasswordsCsv
             | Self::ExportVaultAvault
             | Self::ExportVaultJson
-            | Self::ExportBookmarksHtml => DialogMode::SaveFile,
+            | Self::ExportBookmarksHtml
+            | Self::SavePageAs
+            | Self::SaveImageAs
+            | Self::SavePdf
+            | Self::SaveQrPng => DialogMode::SaveFile,
             Self::LoadExtensionFolder => DialogMode::PickFolder,
             Self::ImportPasswords
             | Self::ImportBookmarksHtml
@@ -141,6 +149,38 @@ impl FileDialogRequest {
             kind: FileDialogKind::PickWidevineCdm,
             title: "Select Widevine CDM Library".to_string(),
             default_file_name: None,
+        }
+    }
+
+    pub fn save_page_as(suggested_file_name: impl Into<String>) -> Self {
+        Self {
+            kind: FileDialogKind::SavePageAs,
+            title: "Save Page As".to_string(),
+            default_file_name: Some(suggested_file_name.into()),
+        }
+    }
+
+    pub fn save_image_as(suggested_file_name: impl Into<String>) -> Self {
+        Self {
+            kind: FileDialogKind::SaveImageAs,
+            title: "Save Image As".to_string(),
+            default_file_name: Some(suggested_file_name.into()),
+        }
+    }
+
+    pub fn save_pdf(suggested_file_name: impl Into<String>) -> Self {
+        Self {
+            kind: FileDialogKind::SavePdf,
+            title: "Save Page as PDF".to_string(),
+            default_file_name: Some(suggested_file_name.into()),
+        }
+    }
+
+    pub fn save_qr_png(suggested_file_name: impl Into<String>) -> Self {
+        Self {
+            kind: FileDialogKind::SaveQrPng,
+            title: "Save QR Code Image".to_string(),
+            default_file_name: Some(suggested_file_name.into()),
         }
     }
 }
@@ -286,6 +326,38 @@ fn apply_dialog_filters(
                     .add_filter("All Files", &["*"])
             }
         }
+        FileDialogKind::SavePageAs => {
+            #[cfg(target_os = "macos")]
+            {
+                dialog.add_filter("Webpage HTML (*.html, *.htm)", &["html", "htm"])
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                dialog
+                    .add_filter("Webpage HTML (*.html, *.htm)", &["html", "htm"])
+                    .add_filter("All Files", &["*"])
+            }
+        }
+        FileDialogKind::SaveImageAs => {
+            #[cfg(target_os = "macos")]
+            {
+                dialog.add_filter(
+                    "Images (*.png, *.jpg, *.jpeg, *.webp, *.gif, *.svg)",
+                    &["png", "jpg", "jpeg", "webp", "gif", "svg"],
+                )
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                dialog
+                    .add_filter(
+                        "Images (*.png, *.jpg, *.jpeg, *.webp, *.gif, *.svg)",
+                        &["png", "jpg", "jpeg", "webp", "gif", "svg"],
+                    )
+                    .add_filter("All Files", &["*"])
+            }
+        }
+        FileDialogKind::SavePdf => dialog.add_filter("PDF Document (*.pdf)", &["pdf"]),
+        FileDialogKind::SaveQrPng => dialog.add_filter("PNG Image (*.png)", &["png"]),
     }
 }
 
@@ -402,6 +474,12 @@ fn kdialog_filter(kind: FileDialogKind) -> Option<&'static str> {
         FileDialogKind::LoadExtensionFile => Some("*.zip *.xpi *.crx|Browser Extensions"),
         FileDialogKind::PickWidevineCdm => Some("*.so|Shared Libraries\n*|All Files"),
         FileDialogKind::LoadExtensionFolder => None,
+        FileDialogKind::SavePageAs => Some("*.html *.htm|Webpage HTML\n*|All Files"),
+        FileDialogKind::SaveImageAs => {
+            Some("*.png *.jpg *.jpeg *.webp *.gif *.svg|Images\n*|All Files")
+        }
+        FileDialogKind::SavePdf => Some("*.pdf|PDF Document"),
+        FileDialogKind::SaveQrPng => Some("*.png|PNG Image"),
     }
 }
 
@@ -524,5 +602,33 @@ mod tests {
 
         let pw_open = FileDialogRequest::import_passwords();
         assert_eq!(pw_open.kind.dialog_mode(), DialogMode::PickFile);
+
+        let save_page = FileDialogRequest::save_page_as("article.html");
+        assert_eq!(save_page.kind, FileDialogKind::SavePageAs);
+        assert_eq!(save_page.kind.dialog_mode(), DialogMode::SaveFile);
+        assert_eq!(save_page.default_file_name.as_deref(), Some("article.html"));
+
+        let save_img = FileDialogRequest::save_image_as("photo.png");
+        assert_eq!(save_img.kind, FileDialogKind::SaveImageAs);
+        assert_eq!(save_img.kind.dialog_mode(), DialogMode::SaveFile);
+        assert_eq!(save_img.default_file_name.as_deref(), Some("photo.png"));
+
+        let save_pdf = FileDialogRequest::save_pdf("report.pdf");
+        assert_eq!(save_pdf.kind, FileDialogKind::SavePdf);
+        assert_eq!(save_pdf.kind.dialog_mode(), DialogMode::SaveFile);
+        assert_eq!(save_pdf.default_file_name.as_deref(), Some("report.pdf"));
+
+        let save_qr = FileDialogRequest::save_qr_png("qrcode.png");
+        assert_eq!(save_qr.kind, FileDialogKind::SaveQrPng);
+        assert_eq!(save_qr.kind.dialog_mode(), DialogMode::SaveFile);
+        assert_eq!(save_qr.default_file_name.as_deref(), Some("qrcode.png"));
+
+        #[cfg(target_os = "linux")]
+        {
+            assert!(kdialog_filter(FileDialogKind::SavePageAs).is_some());
+            assert!(kdialog_filter(FileDialogKind::SaveImageAs).is_some());
+            assert!(kdialog_filter(FileDialogKind::SavePdf).is_some());
+            assert!(kdialog_filter(FileDialogKind::SaveQrPng).is_some());
+        }
     }
 }

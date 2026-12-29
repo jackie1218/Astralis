@@ -481,6 +481,220 @@ fn css_compliance_suite() {
         Ok(())
     });
 
+    suite.run("regression_speedometer_inline_svg_scatter_plot_colors_text_and_dynamic_restyle", || {
+        // Exact Speedometer 3.1 scatter-plot structure:
+        // - depth-3 `<rect>` under `<g class="values"><g class="percentile blue">`
+        // - depth-2 `<use href="#marker" class="marker orange">` referencing `<defs><g id="marker"><circle/>`
+        // - depth-2 `<line class="axis">` styled via external CSS `stroke`
+        // - depth-2 `<text>` styled via CSS `font-size`, `fill: var(--foreground)`, `dominant-baseline: hanging`
+        // - descendant `display: none` hiding `<text class="hidden-label">`
+        // - `<defs><linearGradient><stop stop-color="#00cc44">` presentation attribute preserved
+        // - dynamic `innerHTML` into `display: none` container -> reveal -> dynamic `fill` class toggle
+        let html = r##"<!DOCTYPE html>
+<html>
+<head>
+  <style>
+    :root { --foreground: rgb(235, 235, 235); }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: rgb(30, 30, 30);
+      color: var(--foreground);
+      font-family: "Helvetica Neue", Helvetica, Verdana, sans-serif;
+    }
+    svg.scatter-plot {
+      display: block;
+      width: 320px;
+      height: 200px;
+    }
+    .scatter-plot text {
+      font-size: 14px;
+      fill: var(--foreground);
+      dominant-baseline: hanging;
+    }
+    .scatter-plot text.hidden-label {
+      display: none;
+    }
+    .scatter-plot .axis {
+      stroke: #aaaaaa;
+      stroke-width: 4px;
+    }
+    .scatter-plot .marker {
+      stroke-width: 0px;
+      opacity: 0.8;
+      fill: currentColor;
+    }
+    .scatter-plot .percentile {
+      fill: currentColor;
+      fill-opacity: 0.5;
+      stroke-width: 0px;
+    }
+    .chart .blue { color: #5b9aff; stroke: #5b9aff; }
+    .chart .orange { color: #ff9900; stroke: #ff9900; }
+    .chart .fill-magenta { fill: #dd22cc; fill-opacity: 1; }
+    #dyn-wrap { display: none; }
+    svg.dyn-chart {
+      display: block;
+      width: 120px;
+      height: 60px;
+    }
+  </style>
+</head>
+<body>
+  <svg id="static-plot" class="scatter-plot chart" width="320" height="200" viewBox="0 0 320 200">
+    <defs>
+      <g id="marker"><circle r="14"/></g>
+      <linearGradient id="grad">
+        <stop offset="0%" stop-color="#00cc44"/>
+        <stop offset="100%" stop-color="#00cc44"/>
+      </linearGradient>
+    </defs>
+    <g class="values">
+      <g class="percentile blue">
+        <rect x="20" y="20" width="80" height="60"/>
+      </g>
+      <use href="#marker" class="marker orange" x="150" y="50"/>
+      <rect x="220" y="20" width="80" height="60" fill="url(#grad)"/>
+    </g>
+    <g class="horizontal-axis">
+      <line class="axis" x1="20" y1="110" x2="300" y2="110"/>
+      <text x="20" y="130">SPEEDOMETER 3.1</text>
+      <text class="hidden-label" x="20" y="170">HIDDEN</text>
+    </g>
+  </svg>
+  <div id="dyn-wrap"></div>
+</body>
+</html>"##;
+
+        let (view, delegate) = harness.load_html_with_delegate(html)?;
+
+        // Inject dynamic SVG while container is `display: none`, then reveal it.
+        harness.eval_json(
+            &view,
+            r#"
+            const wrap = document.getElementById('dyn-wrap');
+            wrap.innerHTML = `
+              <svg id="dyn-plot" class="scatter-plot chart dyn-chart" width="120" height="60" viewBox="0 0 120 60">
+                <g class="values">
+                  <g id="dyn-group" class="percentile blue">
+                    <rect x="10" y="10" width="100" height="40"/>
+                  </g>
+                </g>
+              </svg>`;
+            wrap.style.display = 'block';
+            return { ok: true };
+            "#,
+        )?;
+
+        let mut img = {
+            harness.wait_for_frame(&view, &delegate)?;
+            harness.take_screenshot(&view)?
+        };
+        // Pump briefly for async SVG rasterization to commit both SVGs.
+        for _ in 0..12 {
+            let p_rect = img.get_pixel(60, 50).0;
+            let p_dyn = img.get_pixel(60, 230).0;
+            if p_rect != [30, 30, 30, 255] && p_dyn != [30, 30, 30, 255] {
+                break;
+            }
+            harness.spin_for(std::time::Duration::from_millis(80));
+            harness.wait_for_frame(&view, &delegate)?;
+            img = harness.take_screenshot(&view)?;
+        }
+
+        // 1. Depth-3 colored <rect> (.percentile.blue: #5b9aff at 0.5 alpha over rgb(30,30,30) -> ~(60, 92, 142))
+        let px_rect = img.get_pixel(60, 50).0;
+        assert!(
+            px_rect[2] > 110 && px_rect[2] > px_rect[0] + 40,
+            "depth-3 percentile blue <rect> at (60, 50) should be translucent blue, got {px_rect:?}"
+        );
+
+        // 2. Depth-2 <use href="#marker" class="marker orange"> (#ff9900 at 0.8 alpha -> ~(210, 128, 6))
+        let px_marker = img.get_pixel(150, 50).0;
+        assert!(
+            px_marker[0] > 170 && px_marker[1] > 90 && px_marker[2] < 60,
+            "depth-2 orange <use href=\"#marker\"> at (150, 50) should be orange, got {px_marker:?}"
+        );
+
+        // 3. <defs><linearGradient><stop stop-color="#00cc44"> preserved (not clobbered to black)
+        let px_grad = img.get_pixel(260, 50).0;
+        assert!(
+            px_grad[1] > 170 && px_grad[0] < 40 && px_grad[2] < 100,
+            "gradient stop-color <rect> at (260, 50) should be green (#00cc44), got {px_grad:?}"
+        );
+
+        // 4. Depth-2 <line class="axis"> (stroke: #aaaaaa)
+        let px_axis = img.get_pixel(160, 110).0;
+        assert!(
+            px_axis[0] > 130 && px_axis[1] > 130 && px_axis[2] > 130,
+            "depth-2 axis <line> at (160, 110) should be light grey (#aaa), got {px_axis:?}"
+        );
+
+        // 5. Depth-2 <text> rendered with light foreground color below y=130 (dominant-baseline: hanging)
+        let mut light_text_pixels = 0usize;
+        for y in 130..155 {
+            for x in 20..220 {
+                let p = img.get_pixel(x, y).0;
+                if p[0] > 140 && p[1] > 140 && p[2] > 140 {
+                    light_text_pixels += 1;
+                }
+            }
+        }
+        assert!(
+            light_text_pixels >= 20,
+            "depth-2 SVG <text> should render visible light glyphs under y=130..155, found only {light_text_pixels} light pixels"
+        );
+
+        // Descendant `display: none` text must NOT render any glyphs.
+        let mut hidden_text_pixels = 0usize;
+        for y in 168..194 {
+            for x in 20..120 {
+                let p = img.get_pixel(x, y).0;
+                if p[0] > 60 || p[1] > 60 || p[2] > 60 {
+                    hidden_text_pixels += 1;
+                }
+            }
+        }
+        assert_eq!(
+            hidden_text_pixels, 0,
+            "descendant SVG <text class=\"hidden-label\"> with display:none should not render"
+        );
+
+        // 6. Dynamic revealed SVG initially blue at (60, 230)
+        let px_dyn_before = img.get_pixel(60, 230).0;
+        assert!(
+            px_dyn_before[2] > 110 && px_dyn_before[2] > px_dyn_before[0] + 40,
+            "dynamically revealed SVG <rect> at (60, 230) should start blue, got {px_dyn_before:?}"
+        );
+
+        // Toggle CSS `fill`/`fill-opacity` directly on depth-2 SVG `<g>` (keeping `color` unchanged
+        // to exercise repaint-only SVG restyle diff detection and upward `<svg>` re-serialization).
+        harness.eval_json(
+            &view,
+            r#"
+            const g = document.getElementById('dyn-group');
+            g.classList.add('fill-magenta');
+            return { fill: getComputedStyle(g).fill };
+            "#,
+        )?;
+
+        for _ in 0..12 {
+            harness.spin_for(std::time::Duration::from_millis(80));
+            harness.wait_for_frame(&view, &delegate)?;
+            img = harness.take_screenshot(&view)?;
+            let p = img.get_pixel(60, 230).0;
+            if p[0] > 170 && p[2] > 150 && p[1] < 80 {
+                break;
+            }
+        }
+        let px_dyn_after = img.get_pixel(60, 230).0;
+        assert!(
+            px_dyn_after[0] > 170 && px_dyn_after[2] > 150 && px_dyn_after[1] < 80,
+            "dynamic class toggle to .fill-magenta (#dd22cc) at (60, 230) should re-serialize SVG, got {px_dyn_after:?}"
+        );
+        Ok(())
+    });
+
     suite.run("css_table_colspan_rowspan_border_collapse_and_grid_advanced", || {
         let view = harness.load_html(
             r#"<!DOCTYPE html>

@@ -60,6 +60,9 @@ pub enum BrowserShortcut {
     ToggleSettingsDrawer,
     ToggleFullscreen,
     DeleteBrowsingData,
+    SavePage,
+    PrintPage,
+    OpenReadingMode,
     SwitchTabIndex(usize),
     SwitchLastTab,
     NextTab,
@@ -75,6 +78,7 @@ pub fn match_browser_shortcut(key_event: &KeyboardEvent) -> Option<BrowserShortc
 
     let mut matched = None;
     let cmd_shift = CMD_OR_CONTROL | Modifiers::SHIFT;
+    let alt_shift = Modifiers::ALT | Modifiers::SHIFT;
 
     ShortcutMatcher::from_event(key_event.event.clone())
         .shortcut(CMD_OR_CONTROL, 't', || matched = Some(BrowserShortcut::NewTab))
@@ -89,6 +93,16 @@ pub fn match_browser_shortcut(key_event: &KeyboardEvent) -> Option<BrowserShortc
         .shortcut(CMD_OR_CONTROL, 'L', || matched = Some(BrowserShortcut::FocusOmnibox))
         .shortcut(CMD_OR_CONTROL, 'r', || matched = Some(BrowserShortcut::Reload))
         .shortcut(CMD_OR_CONTROL, 'R', || matched = Some(BrowserShortcut::Reload))
+        .shortcut(CMD_OR_CONTROL, 's', || matched = Some(BrowserShortcut::SavePage))
+        .shortcut(CMD_OR_CONTROL, 'S', || matched = Some(BrowserShortcut::SavePage))
+        .shortcut(CMD_OR_CONTROL, 'p', || matched = Some(BrowserShortcut::PrintPage))
+        .shortcut(CMD_OR_CONTROL, 'P', || matched = Some(BrowserShortcut::PrintPage))
+        .shortcut(alt_shift, 'r', || {
+            matched = Some(BrowserShortcut::OpenReadingMode);
+        })
+        .shortcut(alt_shift, 'R', || {
+            matched = Some(BrowserShortcut::OpenReadingMode);
+        })
         .shortcut(CMD_OR_ALT, Key::Named(NamedKey::ArrowLeft), || {
             matched = Some(BrowserShortcut::Back);
         })
@@ -160,6 +174,15 @@ pub fn match_browser_shortcut(key_event: &KeyboardEvent) -> Option<BrowserShortc
         })
         .shortcut(CMD_OR_CONTROL, 'q', || matched = Some(BrowserShortcut::Quit))
         .shortcut(CMD_OR_CONTROL, 'Q', || matched = Some(BrowserShortcut::Quit));
+
+    // macOS Option+Shift+R produces logical character `‰` instead of `'R'`, so also match
+    // on the physical `Code::KeyR` when exact `Alt | Shift` modifiers are held.
+    if matched.is_none()
+        && key_event.event.modifiers == alt_shift
+        && key_event.event.code == Code::KeyR
+    {
+        matched = Some(BrowserShortcut::OpenReadingMode);
+    }
 
     matched
 }
@@ -555,6 +578,57 @@ mod tests {
         assert_eq!(
             match_browser_shortcut(&kb(cmd_shift, Key::Named(NamedKey::Backspace))),
             Some(BrowserShortcut::DeleteBrowsingData)
+        );
+    }
+
+    #[test]
+    fn matches_save_print_and_reading_mode_shortcuts() {
+        let cmd_shift = CMD_OR_CONTROL | Modifiers::SHIFT;
+        let alt_shift = Modifiers::ALT | Modifiers::SHIFT;
+
+        assert_eq!(
+            match_browser_shortcut(&kb(CMD_OR_CONTROL, Key::Character("s".into()))),
+            Some(BrowserShortcut::SavePage)
+        );
+        assert_eq!(
+            match_browser_shortcut(&kb(CMD_OR_CONTROL, Key::Character("S".into()))),
+            Some(BrowserShortcut::SavePage)
+        );
+        assert_eq!(
+            match_browser_shortcut(&kb(CMD_OR_CONTROL, Key::Character("p".into()))),
+            Some(BrowserShortcut::PrintPage)
+        );
+        assert_eq!(
+            match_browser_shortcut(&kb(CMD_OR_CONTROL, Key::Character("P".into()))),
+            Some(BrowserShortcut::PrintPage)
+        );
+        // Ctrl/Cmd+Shift+P must still open Passwords Drawer (no conflict with PrintPage).
+        assert_eq!(
+            match_browser_shortcut(&kb(cmd_shift, Key::Character("P".into()))),
+            Some(BrowserShortcut::TogglePasswordsDrawer)
+        );
+        assert_eq!(
+            match_browser_shortcut(&kb(alt_shift, Key::Character("r".into()))),
+            Some(BrowserShortcut::OpenReadingMode)
+        );
+        assert_eq!(
+            match_browser_shortcut(&kb(alt_shift, Key::Character("R".into()))),
+            Some(BrowserShortcut::OpenReadingMode)
+        );
+
+        // macOS Option+Shift+R reports logical character "‰" with physical Code::KeyR.
+        let mac_option_shift_r = KeyboardEvent::new_without_event(
+            KeyState::Down,
+            Key::Character("‰".into()),
+            Code::KeyR,
+            Location::Standard,
+            alt_shift,
+            false,
+            false,
+        );
+        assert_eq!(
+            match_browser_shortcut(&mac_option_shift_r),
+            Some(BrowserShortcut::OpenReadingMode)
         );
     }
 }

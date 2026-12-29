@@ -30,6 +30,13 @@ use crate::profile::{
 const WEBKIT_TO_UNIX_EPOCH_SECS: i64 = 11_644_473_600;
 /// Seconds between Unix epoch (1970-01-01) and macOS Core Data / CFAbsoluteTime epoch (2001-01-01).
 const MAC_ABSOLUTE_TO_UNIX_EPOCH_SECS: i64 = 978_307_200;
+/// Chromium login SQLite database filenames ordered newest/primary first (Edge uses `Login Data New`).
+const CHROMIUM_LOGIN_DB_CANDIDATES: &[&str] = &[
+    "Login Data New",
+    "Login Data For Account New",
+    "Login Data",
+    "Login Data For Account",
+];
 
 /// Supported Gecko-engine browser brands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -402,6 +409,12 @@ pub fn discover_installed_browsers(scratch_parent: Option<&Path>) -> DiscoveryRe
                 cfg.join("opera"),
                 true,
             ));
+            // Firefox 147+ XDG config directory (`~/.config/mozilla/firefox`).
+            gecko_roots.push((
+                GeckoBrand::Firefox,
+                "Mozilla Firefox",
+                cfg.join("mozilla/firefox"),
+            ));
         }
         if let Some(home) = dirs::home_dir() {
             // Snap & Flatpak Chromium-family roots
@@ -454,7 +467,7 @@ pub fn discover_installed_browsers(scratch_parent: Option<&Path>) -> DiscoveryRe
                 true,
             ));
 
-            // Gecko roots (native, Snap, Flatpak)
+            // Gecko roots (native, Snap, Flatpak — including Firefox 147+ XDG Flatpak layout)
             gecko_roots.push((
                 GeckoBrand::Firefox,
                 "Mozilla Firefox",
@@ -464,6 +477,11 @@ pub fn discover_installed_browsers(scratch_parent: Option<&Path>) -> DiscoveryRe
                 GeckoBrand::Firefox,
                 "Mozilla Firefox (Snap)",
                 home.join("snap/firefox/common/.mozilla/firefox"),
+            ));
+            gecko_roots.push((
+                GeckoBrand::Firefox,
+                "Mozilla Firefox (Flatpak)",
+                home.join(".var/app/org.mozilla.firefox/config/mozilla/firefox"),
             ));
             gecko_roots.push((
                 GeckoBrand::Firefox,
@@ -530,6 +548,12 @@ pub fn discover_installed_browsers(scratch_parent: Option<&Path>) -> DiscoveryRe
                 ChromiumBrowserBrand::Opera,
                 "Opera",
                 app_support.join("com.operasoftware.Opera"),
+                true,
+            ));
+            chromium_roots.push((
+                ChromiumBrowserBrand::Opera,
+                "Opera GX",
+                app_support.join("com.operasoftware.OperaGX"),
                 true,
             ));
 
@@ -607,6 +631,14 @@ pub fn discover_installed_browsers(scratch_parent: Option<&Path>) -> DiscoveryRe
                 "Vivaldi",
                 local_app.join("Vivaldi/User Data"),
                 false,
+            ));
+            // Microsoft Store (MSIX) packaged Firefox profile root.
+            gecko_roots.push((
+                GeckoBrand::Firefox,
+                "Mozilla Firefox (Microsoft Store)",
+                local_app.join(
+                    "Packages/Mozilla.Firefox_n80bbvh6b1yt2/LocalCache/Roaming/Mozilla/Firefox",
+                ),
             ));
         }
         if let Some(roaming_app) = dirs::data_dir() {
@@ -786,22 +818,33 @@ pub fn discover_chromium_profiles_in_root(
         }
     }
 
-    // Opera stores its default profile directly inside `user_data_dir` rather than a `Default/` child.
-    if allow_root_as_profile
-        && out.is_empty()
-        && let Some(detected) = inspect_chromium_profile_dir(
+    // Opera stores its default profile directly inside `user_data_dir` rather than a `Default/`
+    // child. Also inspect root if discovered sub-profiles lack login databases while root has one.
+    let root_has_logins = allow_root_as_profile
+        && !out.iter().any(|p| !p.logins_paths.is_empty())
+        && CHROMIUM_LOGIN_DB_CANDIDATES.iter().any(|candidate| {
+            let p = user_data_dir.join(candidate);
+            p.is_file() && fs::metadata(&p).is_ok_and(|m| m.len() > 0)
+        });
+    if allow_root_as_profile && (out.is_empty() || root_has_logins) {
+        let root_profile_name = if out.is_empty() {
+            "Default".to_string()
+        } else {
+            "Default (Profile Root)".to_string()
+        };
+        if let Some(detected) = inspect_chromium_profile_dir(
             brand,
             browser_name,
             user_data_dir,
             user_data_dir,
-            "Default".to_string(),
+            root_profile_name,
             None,
-            true,
+            out.is_empty(),
             has_app_bound_key,
             scratch_parent,
-        )
-    {
-        out.push(detected);
+        ) {
+            out.push(detected);
+        }
     }
 
     out
@@ -833,9 +876,9 @@ fn inspect_chromium_profile_dir(
     let history_path = history_path.is_file().then_some(history_path);
 
     let mut logins_paths = Vec::new();
-    for candidate in ["Login Data", "Login Data For Account"] {
+    for candidate in CHROMIUM_LOGIN_DB_CANDIDATES {
         let p = profile_dir.join(candidate);
-        if p.is_file() {
+        if p.is_file() && fs::metadata(&p).is_ok_and(|m| m.len() > 0) {
             logins_paths.push(p);
         }
     }
@@ -969,11 +1012,19 @@ pub fn discover_gecko_profiles_in_root(
             .and_then(|p| inspect_gecko_logins_json(p))
             .unwrap_or((None, false));
 
+        let has_key4_db = profile_dir.join("key4.db").is_file();
         let passwords_note = if has_nss_encrypted {
-            Some(
-                "Firefox logins.json entries are NSS-encrypted; export passwords as CSV from Firefox and use 'Import Chrome CSV / File…'."
-                    .to_string(),
-            )
+            if has_key4_db {
+                Some(
+                    "Encrypted with Firefox key4.db — Astralis decrypts these automatically unless protected by a Primary Password."
+                        .to_string(),
+                )
+            } else {
+                Some(
+                    "Firefox logins.json entries are NSS-encrypted and key4.db was not found; export passwords as CSV from Firefox and use 'Import Chrome CSV / File…'."
+                        .to_string(),
+                )
+            }
         } else {
             None
         };
@@ -1207,6 +1258,8 @@ pub fn import_selected_profiles(
                 BrowserFamily::Chromium(brand) => {
                     let mut opts = resolve_chromium_import_options(brand, &detected.user_data_dir);
                     opts.conflict_policy = ImportConflictPolicy::SkipDuplicates;
+                    let failed_before = summary.passwords_failed;
+                    let locked_before = summary.passwords_locked_keyring;
                     for login_db in &detected.logins_paths {
                         let res = {
                             let mut vault = profile.vault.write();
@@ -1242,10 +1295,21 @@ pub fn import_selected_profiles(
                             }
                         }
                     }
+                    if (summary.passwords_failed > failed_before
+                        || summary.passwords_locked_keyring > locked_before)
+                        && let Some(ref diag) = opts.key_lookup_diagnostic
+                    {
+                        push_unique_warning(
+                            &mut summary.warnings,
+                            format!("{}: {diag}", detected.display_title()),
+                        );
+                    }
                 }
                 BrowserFamily::Gecko(_) => {
+                    let key4_path = detected.profile_dir.join("key4.db");
                     let opts = ImportOptions {
                         conflict_policy: ImportConflictPolicy::SkipDuplicates,
+                        firefox_key4_db_path: key4_path.is_file().then_some(key4_path),
                         ..ImportOptions::default()
                     };
                     for logins_json in &detected.logins_paths {
@@ -1476,6 +1540,9 @@ fn count_chromium_history(db_path: &Path, scratch_parent: Option<&Path>) -> Resu
 }
 
 fn count_chromium_logins(db_path: &Path, scratch_parent: Option<&Path>) -> Result<usize> {
+    if fs::metadata(db_path).is_ok_and(|m| m.len() == 0) {
+        return Ok(0);
+    }
     let snapshot = SecureSqliteSnapshot::new(db_path, scratch_parent)?;
     let conn = snapshot.open_connection()?;
     let count: i64 = conn
@@ -2506,4 +2573,293 @@ mod tests {
         assert_eq!(history[0].visit_count, 19);
         assert_eq!(history[0].visited_at_unix, target_unix);
     }
+
+    fn seed_single_login_db(path: &Path, url: &str, username: &str, password: &str) {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE logins (
+                origin_url VARCHAR NOT NULL,
+                action_url VARCHAR,
+                username_value VARCHAR,
+                password_value BLOB,
+                date_created INTEGER NOT NULL,
+                blacklisted_by_user INTEGER NOT NULL DEFAULT 0
+            );",
+        )
+        .unwrap();
+        let enc_v10 = encrypt_chromium_v10_linux(password, None);
+        conn.execute(
+            "INSERT INTO logins VALUES (?1, ?1, ?2, ?3, ?4, 0)",
+            rusqlite::params![
+                url,
+                username,
+                enc_v10,
+                webkit_micros_from_unix(1_730_000_000)
+            ],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn discover_and_import_edge_login_data_new_and_opera_root_fallback() {
+        let tmp = TempDir::new().unwrap();
+
+        // 1. Microsoft Edge with `Login Data New` (fresh), `Login Data For Account New`,
+        //    stale `Login Data`, and 0-byte `Login Data For Account`.
+        let edge_root = tmp.path().join("Edge");
+        let edge_default = edge_root.join("Default");
+        fs::create_dir_all(&edge_default).unwrap();
+        seed_single_login_db(
+            &edge_default.join("Login Data New"),
+            "https://portal.edge.test/login",
+            "alice",
+            "fresh-edge-new-pass!",
+        );
+        seed_single_login_db(
+            &edge_default.join("Login Data For Account New"),
+            "https://cloud.edge.test/login",
+            "bob",
+            "account-new-pass!",
+        );
+        seed_single_login_db(
+            &edge_default.join("Login Data"),
+            "https://portal.edge.test/login",
+            "alice",
+            "stale-old-pass!",
+        );
+        // 0-byte stub must be ignored cleanly.
+        fs::write(edge_default.join("Login Data For Account"), b"").unwrap();
+
+        let edge_profiles = discover_chromium_profiles_in_root(
+            ChromiumBrowserBrand::Edge,
+            "Microsoft Edge",
+            &edge_root,
+            false,
+            Some(tmp.path()),
+        );
+        assert_eq!(edge_profiles.len(), 1);
+        assert_eq!(edge_profiles[0].logins_paths.len(), 3);
+        assert_eq!(
+            edge_profiles[0].logins_paths[0]
+                .file_name()
+                .and_then(|n| n.to_str()),
+            Some("Login Data New")
+        );
+        assert_eq!(
+            edge_profiles[0].logins_paths[1]
+                .file_name()
+                .and_then(|n| n.to_str()),
+            Some("Login Data For Account New")
+        );
+
+        let profile = BrowserProfile::open_at(
+            tmp.path().join("astralis_edge_prof"),
+            tmp.path().join("astralis_edge_cfg"),
+        )
+        .unwrap();
+        let summary = import_selected_profiles(
+            &profile,
+            &[(
+                &edge_profiles[0],
+                ProfileImportSelection {
+                    import_bookmarks: false,
+                    import_history: false,
+                    import_passwords: true,
+                },
+            )],
+        );
+        assert_eq!(summary.passwords_imported, 2);
+        assert_eq!(summary.passwords_skipped, 1); // stale duplicate skipped
+        assert_eq!(summary.passwords_failed, 0);
+        assert!(summary.warnings.is_empty());
+
+        let by_user: HashMap<String, String> = profile
+            .vault
+            .read()
+            .passwords()
+            .iter()
+            .map(|p| (p.username.clone(), p.password.clone()))
+            .collect();
+        // `Login Data New` was processed first so fresh password won!
+        assert_eq!(by_user["alice"], "fresh-edge-new-pass!");
+        assert_eq!(by_user["bob"], "account-new-pass!");
+
+        // 2. Opera with partial `Default/` (bookmarks only) while `Login Data` lives in root.
+        let opera_root = tmp.path().join("OperaFlat");
+        let opera_default = opera_root.join("Default");
+        fs::create_dir_all(&opera_default).unwrap();
+        seed_chromium_bookmarks(&opera_default.join("Bookmarks"));
+        seed_single_login_db(
+            &opera_root.join("Login Data"),
+            "https://opera.example.org/login",
+            "opera_user",
+            "opera-root-secret!",
+        );
+
+        let opera_profiles = discover_chromium_profiles_in_root(
+            ChromiumBrowserBrand::Opera,
+            "Opera",
+            &opera_root,
+            true,
+            Some(tmp.path()),
+        );
+        assert_eq!(opera_profiles.len(), 2);
+        let root_prof = opera_profiles
+            .iter()
+            .find(|p| p.profile_dir == opera_root)
+            .expect("Opera root profile with Login Data must be discovered");
+        assert_eq!(root_prof.passwords_count, Some(1));
+    }
+
+    #[test]
+    fn discover_and_import_firefox_key4_db_and_logins_json_end_to_end() {
+        use astralis_vault::firefox_nss::{
+            DEFAULT_NSS_SDR_KEY_ID, encode_nss_pbes2_aes256_cbc, encrypt_firefox_sdr_3des,
+            encrypt_firefox_sdr_aes256,
+        };
+
+        let tmp = TempDir::new().unwrap();
+        let ff_root = tmp.path().join("firefox_e2e");
+        let prof_dir = ff_root.join("abc123.default-release");
+        fs::create_dir_all(&prof_dir).unwrap();
+        seed_gecko_places(&prof_dir.join("places.sqlite"));
+
+        let global_salt = b"ff-e2e-global-salt!!";
+        let key_3des: [u8; 24] = *b"ff-e2e-3des-key-24-bytes";
+        let key_aes256: [u8; 32] = *b"ff-e2e-aes256-key-32-bytes-long!";
+
+        let item2 = encode_nss_pbes2_aes256_cbc(
+            global_salt,
+            "",
+            b"ff-e2e-check-salt-32-bytes-long!",
+            5,
+            b"14byte-ff-iv!!",
+            b"password-check",
+        )
+        .unwrap();
+        let a11_3des = encode_nss_pbes2_aes256_cbc(
+            global_salt,
+            "",
+            b"ff-e2e-3des--salt-32-bytes-long!",
+            5,
+            b"14byte-3d-iv!!",
+            &key_3des,
+        )
+        .unwrap();
+        let a11_aes = encode_nss_pbes2_aes256_cbc(
+            global_salt,
+            "",
+            b"ff-e2e-aes---salt-32-bytes-long!",
+            5,
+            b"16byte-aes-iv!!!",
+            &key_aes256,
+        )
+        .unwrap();
+
+        let conn = Connection::open(prof_dir.join("key4.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE metaData (id TEXT, item1 BLOB, item2 BLOB);
+             CREATE TABLE nssPrivate (id INTEGER PRIMARY KEY, a11 BLOB, a102 BLOB);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO metaData (id, item1, item2) VALUES ('password', ?1, ?2)",
+            rusqlite::params![global_salt.as_slice(), item2],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO nssPrivate (id, a11, a102) VALUES (1, ?1, ?2)",
+            rusqlite::params![a11_3des, DEFAULT_NSS_SDR_KEY_ID.as_slice()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO nssPrivate (id, a11, a102) VALUES (2, ?1, ?2)",
+            rusqlite::params![a11_aes, DEFAULT_NSS_SDR_KEY_ID.as_slice()],
+        )
+        .unwrap();
+        drop(conn);
+
+        let logins_json = serde_json::json!({
+            "logins": [
+                {
+                    "hostname": "https://old.mozilla.test",
+                    "encryptedUsername": encrypt_firefox_sdr_3des(
+                        &DEFAULT_NSS_SDR_KEY_ID,
+                        &key_3des,
+                        b"iv3des11",
+                        b"fox_3des"
+                    ),
+                    "encryptedPassword": encrypt_firefox_sdr_3des(
+                        &DEFAULT_NSS_SDR_KEY_ID,
+                        &key_3des,
+                        b"iv3des22",
+                        b"pw-3des-e2e!"
+                    ),
+                    "timeCreated": 1700000000000i64
+                },
+                {
+                    "hostname": "https://new144.mozilla.test",
+                    "encryptedUsername": encrypt_firefox_sdr_aes256(
+                        &DEFAULT_NSS_SDR_KEY_ID,
+                        &key_aes256,
+                        b"16byte-iv-user!!",
+                        b"fox_aes256"
+                    ).unwrap(),
+                    "encryptedPassword": encrypt_firefox_sdr_aes256(
+                        &DEFAULT_NSS_SDR_KEY_ID,
+                        &key_aes256,
+                        b"16byte-iv-pass!!",
+                        b"pw-ff144-aes256-e2e!"
+                    ).unwrap(),
+                    "timeCreated": 1760000000000i64
+                }
+            ]
+        });
+        fs::write(
+            prof_dir.join("logins.json"),
+            serde_json::to_vec_pretty(&logins_json).unwrap(),
+        )
+        .unwrap();
+
+        let detected = discover_gecko_profiles_in_root(
+            GeckoBrand::Firefox,
+            "Mozilla Firefox",
+            &ff_root,
+            Some(tmp.path()),
+        );
+        assert_eq!(detected.len(), 1);
+        assert_eq!(detected[0].passwords_count, Some(2));
+        let note = detected[0].passwords_note.as_deref().unwrap_or("");
+        assert!(
+            note.contains("automatically") && note.contains("Primary Password"),
+            "expected updated automatic key4.db passwords_note, got: {note}"
+        );
+
+        let profile = BrowserProfile::open_at(
+            tmp.path().join("astralis_ff_pw_prof"),
+            tmp.path().join("astralis_ff_pw_cfg"),
+        )
+        .unwrap();
+        let summary = import_selected_profiles(
+            &profile,
+            &[(&detected[0], ProfileImportSelection::default())],
+        );
+        assert_eq!(summary.bookmarks_imported, 2);
+        assert_eq!(summary.history_imported, 5);
+        assert_eq!(summary.passwords_imported, 2);
+        assert_eq!(summary.passwords_failed, 0);
+        assert_eq!(summary.passwords_locked_keyring, 0);
+        assert!(summary.warnings.is_empty());
+
+        let by_user: HashMap<String, String> = profile
+            .vault
+            .read()
+            .passwords()
+            .iter()
+            .map(|p| (p.username.clone(), p.password.clone()))
+            .collect();
+        assert_eq!(by_user["fox_3des"], "pw-3des-e2e!");
+        assert_eq!(by_user["fox_aes256"], "pw-ff144-aes256-e2e!");
+    }
 }
+

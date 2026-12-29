@@ -480,6 +480,7 @@ dependencies = [
  "astralis-updater",
  "astralis-vault",
  "base64 0.23.1",
+ "bytes",
  "clap",
  "cookie 0.18.4",
  "crossbeam-channel",
@@ -494,6 +495,10 @@ dependencies = [
  "headers",
  "hex 0.4.3",
  "http",
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
  "image",
  "keyboard-types",
  "log",
@@ -542,12 +547,17 @@ dependencies = [
 name = "astralis-security"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
+ "hex 0.4.3",
  "parking_lot",
  "regex",
  "serde",
  "serde_json",
+ "sha1 0.11.0",
+ "sha2 0.11.3",
  "tempfile",
  "thiserror 2.0.25",
+ "time",
  "url",
 ]
 
@@ -622,6 +632,7 @@ dependencies = [
  "chacha20poly1305",
  "ciborium",
  "csv",
+ "dbus",
  "dbus-secret-service",
  "ed25519-dalek",
  "hex 0.4.3",
@@ -631,6 +642,7 @@ dependencies = [
  "pkcs8",
  "rand 0.10.5",
  "rusqlite",
+ "security-framework-sys",
  "serde",
  "serde_json",
  "sha1 0.11.0",

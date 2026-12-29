@@ -44,13 +44,37 @@ pub struct ViewSourceDocument {
     pub html: String,
 }
 
+/// Structured content block extracted for `astralis://reader?id=<id>` Reading Mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReaderBlock {
+    Heading { level: u8, text: String },
+    Paragraph(String),
+    Blockquote(String),
+    Code(String),
+    List { ordered: bool, items: Vec<String> },
+    Image { src: String, alt: String },
+}
+
+/// Extracted article content stored temporarily for `astralis://reader?id=<id>` tabs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReaderDocument {
+    pub url: String,
+    pub title: String,
+    pub byline: Option<String>,
+    pub site_name: Option<String>,
+    pub reading_time_min: u32,
+    pub blocks: Vec<ReaderBlock>,
+}
+
 const MAX_VIEW_SOURCE_DOCS: usize = 24;
+const MAX_READER_DOCS: usize = 24;
 
 /// Shared runtime context consulted by custom protocol handlers on Servo's networking threads.
 #[derive(Default)]
 pub struct RpcContext {
     private_webviews: RwLock<HashSet<WebViewId>>,
     view_sources: RwLock<Vec<(String, ViewSourceDocument)>>,
+    reader_docs: RwLock<Vec<(String, ReaderDocument)>>,
 }
 
 impl RpcContext {
@@ -85,6 +109,28 @@ impl RpcContext {
     /// Retrieves a stored View Source document by ID.
     pub fn get_view_source(&self, id: &str) -> Option<ViewSourceDocument> {
         self.view_sources
+            .read()
+            .iter()
+            .rev()
+            .find(|(doc_id, _)| doc_id == id)
+            .map(|(_, doc)| doc.clone())
+    }
+
+    /// Stores a sanitized article snapshot for Reading Mode (`Alt+Shift+R`) and returns its lookup ID.
+    pub fn store_reader_document(&self, doc: ReaderDocument) -> String {
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut guard = self.reader_docs.write();
+        guard.push((id.clone(), doc));
+        if guard.len() > MAX_READER_DOCS {
+            let drain = guard.len() - MAX_READER_DOCS;
+            guard.drain(0..drain);
+        }
+        id
+    }
+
+    /// Retrieves a stored Reading Mode document by ID.
+    pub fn get_reader_document(&self, id: &str) -> Option<ReaderDocument> {
+        self.reader_docs
             .read()
             .iter()
             .rev()
@@ -171,11 +217,14 @@ impl ProtocolHandler for AstralisProtocolHandler {
             header::CACHE_CONTROL,
             HeaderValue::from_static("no-store"),
         );
+        let csp = if page == "reader" {
+            "default-src 'self' astralis: astralis-rpc:; img-src 'self' astralis: https: http: data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'"
+        } else {
+            "default-src 'self' astralis: astralis-rpc:; style-src 'unsafe-inline'; script-src 'unsafe-inline'"
+        };
         response.headers.insert(
             header::CONTENT_SECURITY_POLICY,
-            HeaderValue::from_static(
-                "default-src 'self' astralis: astralis-rpc:; style-src 'unsafe-inline'; script-src 'unsafe-inline'",
-            ),
+            HeaderValue::from_static(csp),
         );
         *response.body.lock() = ResponseBody::Done(html.into_bytes());
         Box::pin(std::future::ready(response))
@@ -1211,6 +1260,200 @@ pub fn render_internal_page_with_ctx(
                 ),
             }
         }
+        "reader" => {
+            let mut doc_id = None;
+            if let Some(q) = query {
+                for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {
+                    if k == "id" {
+                        doc_id = Some(v.into_owned());
+                    }
+                }
+            }
+            let maybe_doc = doc_id
+                .as_deref()
+                .and_then(|id| rpc_ctx.and_then(|ctx| ctx.get_reader_document(id)));
+
+            match maybe_doc {
+                Some(doc) => {
+                    let mut blocks_html = String::new();
+                    for block in &doc.blocks {
+                        match block {
+                            ReaderBlock::Heading { level, text } => {
+                                let lvl = (*level).clamp(2, 6);
+                                blocks_html.push_str(&format!(
+                                    "<h{lvl}>{}</h{lvl}>\n",
+                                    escape_html(text)
+                                ));
+                            }
+                            ReaderBlock::Paragraph(text) => {
+                                blocks_html.push_str(&format!("<p>{}</p>\n", escape_html(text)));
+                            }
+                            ReaderBlock::Blockquote(text) => {
+                                blocks_html.push_str(&format!(
+                                    "<blockquote>{}</blockquote>\n",
+                                    escape_html(text)
+                                ));
+                            }
+                            ReaderBlock::Code(text) => {
+                                blocks_html.push_str(&format!(
+                                    "<pre><code>{}</code></pre>\n",
+                                    escape_html(text)
+                                ));
+                            }
+                            ReaderBlock::List { ordered, items } => {
+                                let tag = if *ordered { "ol" } else { "ul" };
+                                blocks_html.push_str(&format!("<{tag}>\n"));
+                                for item in items {
+                                    blocks_html
+                                        .push_str(&format!("<li>{}</li>\n", escape_html(item)));
+                                }
+                                blocks_html.push_str(&format!("</{tag}>\n"));
+                            }
+                            ReaderBlock::Image { src, alt } => {
+                                if is_safe_reader_image_url(src) {
+                                    let cap = if alt.trim().is_empty() {
+                                        String::new()
+                                    } else {
+                                        format!(
+                                            "<figcaption>{}</figcaption>",
+                                            escape_html(alt.trim())
+                                        )
+                                    };
+                                    blocks_html.push_str(&format!(
+                                        r#"<figure class="reader-figure"><img src="{}" alt="{}" loading="lazy">{cap}</figure>"#,
+                                        escape_html(src),
+                                        escape_html(alt),
+                                    ));
+                                    blocks_html.push('\n');
+                                }
+                            }
+                        }
+                    }
+
+                    if blocks_html.is_empty() {
+                        blocks_html.push_str(
+                            r#"<p class="muted">No readable article content could be extracted from this page.</p>"#,
+                        );
+                    }
+
+                    let mut meta_parts = Vec::new();
+                    if let Some(site) = doc.site_name.as_deref().filter(|s| !s.trim().is_empty()) {
+                        meta_parts.push(escape_html(site.trim()));
+                    }
+                    if let Some(byline) = doc.byline.as_deref().filter(|s| !s.trim().is_empty()) {
+                        meta_parts.push(format!("By {}", escape_html(byline.trim())));
+                    }
+                    let mins = doc.reading_time_min.max(1);
+                    meta_parts.push(format!("{mins} min read"));
+                    let meta_line = meta_parts.join(" · ");
+
+                    let original_link_html = if is_safe_original_link_url(&doc.url) {
+                        format!(
+                            r#"<a class="reader-orig-link" href="{}">View Original</a>"#,
+                            escape_html(&doc.url)
+                        )
+                    } else {
+                        String::new()
+                    };
+
+                    let page_title = if doc.title.trim().is_empty() {
+                        "Reading Mode — Astralis".to_string()
+                    } else {
+                        format!("{} — Reading Mode", doc.title.trim())
+                    };
+
+                    (
+                        page_title,
+                        format!(
+                            r#"<div id="reader-root" class="reader-shell reader-font-serif reader-theme-auto">
+  <header class="reader-toolbar" role="toolbar" aria-label="Reading mode controls">
+    <div class="reader-ctrl-group">
+      <button id="rd-dec" class="reader-btn" type="button" title="Decrease font size">A-</button>
+      <span id="rd-size-label" class="reader-size-label">19px</span>
+      <button id="rd-inc" class="reader-btn" type="button" title="Increase font size">A+</button>
+    </div>
+    <div class="reader-ctrl-group">
+      <button class="reader-btn rd-font active" data-font="serif" type="button">Serif</button>
+      <button class="reader-btn rd-font" data-font="sans" type="button">Sans</button>
+      <button class="reader-btn rd-font" data-font="mono" type="button">Mono</button>
+    </div>
+    <div class="reader-ctrl-group">
+      <button class="reader-btn rd-theme active" data-theme="auto" type="button">Auto</button>
+      <button class="reader-btn rd-theme" data-theme="light" type="button">Light</button>
+      <button class="reader-btn rd-theme" data-theme="sepia" type="button">Sepia</button>
+      <button class="reader-btn rd-theme" data-theme="dark" type="button">Dark</button>
+    </div>
+    {original_link_html}
+  </header>
+  <article id="reader-article" class="reader-article">
+    <h1 class="reader-title">{}</h1>
+    <p class="reader-meta">{meta_line}</p>
+    <div class="reader-content">
+{blocks_html}
+    </div>
+  </article>
+</div>
+<script>
+(function() {{
+  var root = document.getElementById('reader-root');
+  var article = document.getElementById('reader-article');
+  var sizeLabel = document.getElementById('rd-size-label');
+  var decBtn = document.getElementById('rd-dec');
+  var incBtn = document.getElementById('rd-inc');
+  if (!root || !article) return;
+  var fontSize = 19;
+  function applySize() {{
+    article.style.fontSize = fontSize + 'px';
+    if (sizeLabel) sizeLabel.textContent = fontSize + 'px';
+  }}
+  applySize();
+  if (decBtn) decBtn.addEventListener('click', function() {{
+    fontSize = Math.max(14, fontSize - 2);
+    applySize();
+  }});
+  if (incBtn) incBtn.addEventListener('click', function() {{
+    fontSize = Math.min(28, fontSize + 2);
+    applySize();
+  }});
+  var fontBtns = document.querySelectorAll('.rd-font');
+  for (var i = 0; i < fontBtns.length; i++) {{
+    fontBtns[i].addEventListener('click', function() {{
+      var f = this.getAttribute('data-font') || 'serif';
+      root.classList.remove('reader-font-serif', 'reader-font-sans', 'reader-font-mono');
+      root.classList.add('reader-font-' + f);
+      for (var j = 0; j < fontBtns.length; j++) fontBtns[j].classList.remove('active');
+      this.classList.add('active');
+    }});
+  }}
+  var themeBtns = document.querySelectorAll('.rd-theme');
+  for (var k = 0; k < themeBtns.length; k++) {{
+    themeBtns[k].addEventListener('click', function() {{
+      var t = this.getAttribute('data-theme') || 'auto';
+      root.classList.remove('reader-theme-auto', 'reader-theme-light', 'reader-theme-sepia', 'reader-theme-dark');
+      root.classList.add('reader-theme-' + t);
+      document.body.classList.remove('reader-body-light', 'reader-body-sepia', 'reader-body-dark');
+      if (t !== 'auto') document.body.classList.add('reader-body-' + t);
+      for (var m = 0; m < themeBtns.length; m++) themeBtns[m].classList.remove('active');
+      this.classList.add('active');
+    }});
+  }}
+}})();
+</script>"#,
+                            escape_html(&doc.title),
+                        ),
+                    )
+                }
+                None => (
+                    "Reading Mode — Astralis".to_string(),
+                    r#"<section class="hero">
+  <span class="pill">Reading Mode</span>
+  <h1>Article Not Available</h1>
+  <p>Press <kbd>Alt+Shift+R</kbd> or choose <strong>Open in reading mode</strong> from the right-click menu on any web page to open a distraction-free reader view.</p>
+</section>"#
+                        .to_string(),
+                ),
+            }
+        }
         "incognito" => (
             "Private Browsing — Astralis".to_string(),
             r#"<section class="hero incognito-hero">
@@ -1570,6 +1813,7 @@ pub fn render_internal_page_with_ctx(
             | "bookmarks"
             | "history"
             | "source"
+            | "reader"
             | "incognito"
             | "settings"
             | "passwords"
@@ -1853,6 +2097,68 @@ th {{ color: var(--astralis-text-secondary, #b5bfd4); font-weight: 600; }}
   border-right: 1px solid var(--astralis-border, #2b3245);
 }}
 .src-table .src-code {{ white-space: pre-wrap; word-break: break-word; }}
+body.reader-body-light {{ background: #fbfbfa; color: #1f2328; }}
+body.reader-body-sepia {{ background: #f4ecd8; color: #3b2f20; }}
+body.reader-body-dark {{ background: #14171f; color: #e6ebf5; }}
+.reader-shell {{ max-width: 720px; margin: 0 auto; }}
+.reader-toolbar {{
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  margin-bottom: 28px;
+  border-radius: 10px;
+  border: 1px solid var(--astralis-border, #2b3245);
+  background: var(--astralis-panel-bg, #1a1e2a);
+}}
+.reader-theme-light .reader-toolbar {{ background: #f1f2f4; border-color: #d0d7de; }}
+.reader-theme-sepia .reader-toolbar {{ background: #eadec3; border-color: #d2c19d; }}
+.reader-theme-dark .reader-toolbar {{ background: #1d222e; border-color: #2f374a; }}
+.reader-ctrl-group {{ display: flex; align-items: center; gap: 4px; }}
+.reader-btn {{
+  cursor: pointer;
+  padding: 4px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--astralis-border, #2b3245);
+  background: transparent;
+  color: inherit;
+  font-size: 0.82rem;
+}}
+.reader-btn.active {{
+  background: var(--astralis-accent, #6366f1);
+  border-color: var(--astralis-accent, #6366f1);
+  color: #ffffff;
+}}
+.reader-size-label {{ font-size: 0.8rem; min-width: 34px; text-align: center; opacity: 0.8; }}
+.reader-orig-link {{ margin-left: auto; font-size: 0.84rem; text-decoration: none; font-weight: 600; }}
+.reader-article {{ line-height: 1.72; }}
+.reader-font-serif .reader-article {{ font-family: Georgia, "Times New Roman", Cambria, serif; }}
+.reader-font-sans .reader-article {{ font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }}
+.reader-font-mono .reader-article {{ font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }}
+.reader-title {{ margin: 0 0 10px; font-size: 2rem; line-height: 1.22; letter-spacing: -0.02em; }}
+.reader-meta {{ margin: 0 0 28px; font-size: 0.88rem; opacity: 0.72; }}
+.reader-content p {{ margin: 0 0 1.15em; }}
+.reader-content h2, .reader-content h3, .reader-content h4 {{ margin: 1.6em 0 0.6em; line-height: 1.3; }}
+.reader-content blockquote {{
+  margin: 1.2em 0;
+  padding: 0.2em 0 0.2em 1.1em;
+  border-left: 3px solid var(--astralis-accent, #6366f1);
+  opacity: 0.88;
+}}
+.reader-content pre {{
+  overflow-x: auto;
+  padding: 12px 14px;
+  border-radius: 8px;
+  background: rgba(127, 127, 127, 0.14);
+  font-size: 0.85em;
+}}
+.reader-content pre code {{ background: none; border: none; padding: 0; }}
+.reader-content ul, .reader-content ol {{ margin: 0 0 1.2em; padding-left: 1.5em; }}
+.reader-content li {{ margin-bottom: 0.4em; }}
+.reader-figure {{ margin: 1.5em 0; text-align: center; }}
+.reader-figure img {{ max-width: 100%; height: auto; border-radius: 8px; }}
+.reader-figure figcaption {{ margin-top: 6px; font-size: 0.82rem; opacity: 0.72; }}
 .footer {{ margin-top: 32px; text-align: center; }}
 </style>
 </head>
@@ -1864,6 +2170,22 @@ th {{ color: var(--astralis-text-secondary, #b5bfd4); font-weight: 600; }}
 </html>"#,
         escape_html(&title),
     )
+}
+
+fn is_safe_reader_image_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("data:image/") {
+        return !trimmed.to_ascii_lowercase().starts_with("data:image/svg+xml");
+    }
+    Url::parse(trimmed)
+        .map(|u| matches!(u.scheme(), "https" | "http"))
+        .unwrap_or(false)
+}
+
+fn is_safe_original_link_url(raw: &str) -> bool {
+    Url::parse(raw.trim())
+        .map(|u| matches!(u.scheme(), "https" | "http" | "file"))
+        .unwrap_or(false)
 }
 
 fn site_monogram_hue(host: &str) -> u16 {
@@ -2109,6 +2431,7 @@ mod tests {
             "bookmarks",
             "history",
             "source",
+            "reader",
             "settings",
             "passwords",
             "extensions",
@@ -2270,5 +2593,85 @@ mod tests {
         assert!(html.contains("Media &amp; DRM"));
         assert!(html.contains("org.w3.clearkey"));
         assert!(html.contains("Not configured"));
+    }
+
+    #[test]
+    fn renders_reader_document_safely_with_controls_and_ring_eviction() {
+        let profile = BrowserProfile::new_ephemeral().unwrap();
+        let rpc_ctx = RpcContext::new();
+
+        // Store 26 documents to verify ring eviction at MAX_READER_DOCS (24).
+        let mut ids = Vec::new();
+        for i in 0..26 {
+            let id = rpc_ctx.store_reader_document(ReaderDocument {
+                url: format!("https://example.org/article-{i}"),
+                title: format!("Article {i}"),
+                byline: None,
+                site_name: Some("example.org".into()),
+                reading_time_min: 2,
+                blocks: vec![ReaderBlock::Paragraph(format!("Body {i}"))],
+            });
+            ids.push(id);
+        }
+        assert!(rpc_ctx.get_reader_document(&ids[0]).is_none());
+        assert!(rpc_ctx.get_reader_document(&ids[1]).is_none());
+        assert!(rpc_ctx.get_reader_document(&ids[2]).is_some());
+        assert!(rpc_ctx.get_reader_document(&ids[25]).is_some());
+
+        // Store a full document with XSS payloads and all ReaderBlock variants.
+        let doc_id = rpc_ctx.store_reader_document(ReaderDocument {
+            url: "https://servo.org/blog/post".into(),
+            title: "Rust & <script>alert(1)</script>".into(),
+            byline: Some("Jane <b>Doe</b>".into()),
+            site_name: Some("Servo Blog".into()),
+            reading_time_min: 4,
+            blocks: vec![
+                ReaderBlock::Heading {
+                    level: 2,
+                    text: "Intro <img onerror=alert(1)>".into(),
+                },
+                ReaderBlock::Paragraph("Safe paragraph & text.".into()),
+                ReaderBlock::Blockquote("A wise quote.".into()),
+                ReaderBlock::Code("let x = 1 < 2;".into()),
+                ReaderBlock::List {
+                    ordered: true,
+                    items: vec!["One".into(), "Two".into()],
+                },
+                ReaderBlock::Image {
+                    src: "https://servo.org/pic.png".into(),
+                    alt: "Diagram".into(),
+                },
+                ReaderBlock::Image {
+                    src: "javascript:alert(1)".into(),
+                    alt: "Evil".into(),
+                },
+            ],
+        });
+
+        let html = render_internal_page_with_ctx(
+            &profile,
+            Some(&rpc_ctx),
+            "reader",
+            Some(&format!("id={doc_id}")),
+            false,
+        );
+        assert!(!html.contains("<script>alert(1)</script>"));
+        assert!(!html.contains("javascript:alert(1)"));
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(html.contains("Servo Blog · By Jane &lt;b&gt;Doe&lt;/b&gt; · 4 min read"));
+        assert!(html.contains("View Original"));
+        assert!(html.contains("https://servo.org/blog/post"));
+        assert!(html.contains("id=\"rd-dec\""));
+        assert!(html.contains("id=\"rd-inc\""));
+        assert!(html.contains("data-font=\"serif\""));
+        assert!(html.contains("data-font=\"sans\""));
+        assert!(html.contains("data-font=\"mono\""));
+        assert!(html.contains("data-theme=\"light\""));
+        assert!(html.contains("data-theme=\"sepia\""));
+        assert!(html.contains("data-theme=\"dark\""));
+        assert!(html.contains("<blockquote>A wise quote.</blockquote>"));
+        assert!(html.contains("<pre><code>let x = 1 &lt; 2;</code></pre>"));
+        assert!(html.contains("<ol>\n<li>One</li>\n<li>Two</li>\n</ol>"));
+        assert!(html.contains(r#"<img src="https://servo.org/pic.png""#));
     }
 }

@@ -4,6 +4,7 @@
 //! desktop `winit`/`egui` UI never blocks, waking the event loop via Servo's [`EventLoopWaker`]
 //! the instant background work completes.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -15,8 +16,8 @@ use astralis_theme::ChromeColors;
 use astralis_vault::{ImportOptions, ImportReport};
 use crossbeam_channel::{Receiver, unbounded};
 use egui::{
-    Align, Button, Color32, CornerRadius, Frame, Id, Key, Layout, Modal, RichText, ScrollArea,
-    Stroke, TextEdit, Vec2,
+    Align, Align2, Button, Color32, CornerRadius, FontId, Frame, Id, Key, Layout, Modal, RichText,
+    ScrollArea, Sense, Stroke, TextEdit, Vec2, pos2,
 };
 use servo::EventLoopWaker;
 
@@ -27,6 +28,7 @@ use crate::browser_import::{
 use crate::engine::BrowserEngine;
 use crate::profile::BrowserProfile;
 use crate::ui::file_dialog::{FileDialogOutcome, FileDialogRequest};
+use crate::ui::icons::{self, Icon};
 
 /// Active step inside the First-Run Setup Wizard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -225,7 +227,8 @@ impl FirstRunWizardState {
         } else {
             match profile.import_passwords_from_file(path, &ImportOptions::default()) {
                 Ok(rep) => {
-                    self.file_import_is_error = false;
+                    self.file_import_is_error =
+                        rep.failed > 0 && rep.imported == 0 && rep.updated == 0;
                     self.file_import_status =
                         Some(format_password_import_status(display_name, &rep));
                     if rep.imported > 0 || rep.updated > 0 {
@@ -308,11 +311,12 @@ impl FirstRunWizardState {
 
             // --- Modal Header ---
             ui.horizontal(|ui| {
-                let heading = if self.is_initial_setup {
-                    "✦ Welcome to Astralis"
+                let (header_icon, heading) = if self.is_initial_setup {
+                    (Icon::Sparkle, "Welcome to Astralis")
                 } else {
-                    "⬇ Import from Another Browser"
+                    (Icon::Import, "Import from Another Browser")
                 };
+                icons::inline_icon(ui, header_icon, 18.0, colors.accent);
                 ui.heading(RichText::new(heading).color(colors.text_primary));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if self.is_initial_setup {
@@ -545,11 +549,15 @@ impl FirstRunWizardState {
                                 }
 
                                 if let Some(ref note) = entry.profile.passwords_note {
-                                    ui.label(
-                                        RichText::new(format!("ℹ {note}"))
-                                            .small()
-                                            .color(colors.text_muted),
-                                    );
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        icons::inline_icon(ui, Icon::Info, 12.0, colors.text_muted);
+                                        ui.label(
+                                            RichText::new(note)
+                                                .small()
+                                                .color(colors.text_muted),
+                                        );
+                                    });
                                 }
                             });
                     }
@@ -594,11 +602,27 @@ impl FirstRunWizardState {
                 outcome.file_dialog = Some(FileDialogRequest::first_run_import_file());
             }
 
+            let rescan_enabled = !self.discovering && !self.importing;
+            let rescan_text = if rescan_enabled {
+                colors.text_primary
+            } else {
+                colors.text_muted.gamma_multiply(0.5)
+            };
             if ui
-                .add_enabled(
-                    !self.discovering && !self.importing,
-                    Button::new("↻ Rescan").corner_radius(CornerRadius::same(8)),
-                )
+                .add_enabled_ui(rescan_enabled, |ui| {
+                    icons::icon_text_button(
+                        ui,
+                        Icon::Reload,
+                        13.0,
+                        "Rescan",
+                        rescan_text,
+                        rescan_text,
+                        colors.input_bg,
+                        colors.tab_hover_bg,
+                        8,
+                    )
+                })
+                .inner
                 .clicked()
             {
                 *rescan_now = true;
@@ -606,12 +630,24 @@ impl FirstRunWizardState {
         });
 
         // Collapsible manual path fallback (auto-expands if OS file dialog is unavailable).
-        let toggle_label = if self.show_manual_file_path {
-            "▾ Manual file path…"
+        let toggle_icon = if self.show_manual_file_path {
+            Icon::ChevronDown
         } else {
-            "▸ Manual file path…"
+            Icon::ChevronRight
         };
-        if ui.small_button(toggle_label).clicked() {
+        if icons::icon_text_button(
+            ui,
+            toggle_icon,
+            11.0,
+            "Manual file path…",
+            colors.text_secondary,
+            colors.text_muted,
+            Color32::TRANSPARENT,
+            colors.tab_hover_bg,
+            6,
+        )
+        .clicked()
+        {
             self.show_manual_file_path = !self.show_manual_file_path;
         }
         if self.show_manual_file_path {
@@ -645,22 +681,37 @@ impl FirstRunWizardState {
 
         // Structured summary after automatic browser import
         if let Some(ref summary) = self.import_summary {
+            let has_password_issues = summary.passwords_locked_app_bound > 0
+                || summary.passwords_locked_keyring > 0
+                || summary.passwords_failed > 0;
+            let finished_with_issues = summary.total_imported() == 0 && has_password_issues;
+            let (banner_color, banner_icon, banner_title) = if finished_with_issues {
+                (colors.warning, Icon::Warning, "Import finished with issues")
+            } else {
+                (colors.success, Icon::Check, "Import complete")
+            };
+
             Frame::NONE
-                .fill(colors.success.gamma_multiply(0.12))
-                .stroke(Stroke::new(0.75, colors.success))
+                .fill(banner_color.gamma_multiply(0.12))
+                .stroke(Stroke::new(0.75, banner_color))
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(egui::Margin::same(8))
                 .show(ui, |ui| {
-                    ui.label(RichText::new("Import complete").strong().color(colors.success));
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        icons::inline_icon(ui, banner_icon, 14.0, banner_color);
+                        ui.label(RichText::new(banner_title).strong().color(banner_color));
+                    });
                     ui.label(
                         RichText::new(format!(
-                            "Bookmarks: {} imported ({} skipped) · History: {} imported, {} updated · Passwords: {} imported ({} skipped)",
+                            "Bookmarks: {} imported ({} skipped) · History: {} imported, {} updated · Passwords: {} imported ({} skipped, {} failed)",
                             summary.bookmarks_imported,
                             summary.bookmarks_skipped,
                             summary.history_imported,
                             summary.history_updated,
                             summary.passwords_imported,
                             summary.passwords_skipped,
+                            summary.passwords_failed,
                         ))
                         .small(),
                     );
@@ -675,23 +726,27 @@ impl FirstRunWizardState {
                     }
                 });
 
-            // Honest amber guidance for App-Bound Encryption (v20) or locked OS keyring / NSS.
-            if summary.passwords_locked_app_bound > 0 || summary.passwords_locked_keyring > 0 {
+            // Honest amber guidance for App-Bound Encryption (v20), locked OS keyring / NSS, or failed decrypts.
+            if has_password_issues {
                 Frame::NONE
                     .fill(colors.warning.gamma_multiply(0.14))
                     .stroke(Stroke::new(1.0, colors.warning))
                     .corner_radius(CornerRadius::same(8))
                     .inner_margin(egui::Margin::same(8))
                     .show(ui, |ui| {
-                        ui.label(
-                            RichText::new("⚠ Some passwords could not be decrypted automatically")
-                                .strong()
-                                .color(colors.warning),
-                        );
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            icons::inline_icon(ui, Icon::Warning, 14.0, colors.warning);
+                            ui.label(
+                                RichText::new("Some passwords could not be imported automatically")
+                                    .strong()
+                                    .color(colors.warning),
+                            );
+                        });
                         if summary.passwords_locked_app_bound > 0 {
                             ui.label(
                                 RichText::new(format!(
-                                    "• {} password(s) use Windows Chrome/Edge App-Bound Encryption (v20), \
+                                    "• {} password(s) use Windows App-Bound Encryption (v20) in Chrome/Edge/Brave, \
                                      which blocks direct reading by other apps. Export them as CSV from \
                                      chrome://password-manager/settings or edge://wallet/passwords, then click below.",
                                     summary.passwords_locked_app_bound
@@ -702,9 +757,21 @@ impl FirstRunWizardState {
                         if summary.passwords_locked_keyring > 0 {
                             ui.label(
                                 RichText::new(format!(
-                                    "• {} password(s) are locked by the OS keyring or Firefox NSS master key. \
-                                     Export them as CSV from that browser and import via the button below.",
-                                    summary.passwords_locked_keyring
+                                    "• {} password(s) are protected by {}. Export them as CSV from that browser \
+                                     and import via the button below.",
+                                    summary.passwords_locked_keyring,
+                                    platform_keyring_guidance()
+                                ))
+                                .small(),
+                            );
+                        }
+                        if summary.passwords_failed > 0 {
+                            ui.label(
+                                RichText::new(format!(
+                                    "• {} password entry(ies) failed to decrypt or read ({}). You can export your \
+                                     passwords as CSV from that browser and import them in one click below.",
+                                    summary.passwords_failed,
+                                    platform_failure_guidance()
                                 ))
                                 .small(),
                             );
@@ -721,9 +788,16 @@ impl FirstRunWizardState {
                     });
             }
 
-            if let Some(first_warning) = summary.warnings.first() {
+            let mut seen_warnings = HashSet::new();
+            for warn_msg in summary
+                .warnings
+                .iter()
+                .map(String::as_str)
+                .filter(|w| !w.trim().is_empty() && seen_warnings.insert(*w))
+                .take(3)
+            {
                 ui.label(
-                    RichText::new(format!("Note: {first_warning}"))
+                    RichText::new(format!("Note: {warn_msg}"))
                         .small()
                         .color(colors.text_muted),
                 );
@@ -737,14 +811,18 @@ impl FirstRunWizardState {
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(egui::Margin::same(8))
                 .show(ui, |ui| {
-                    ui.label(
-                        RichText::new(
-                            "⚠ Safari data requires macOS Full Disk Access (System Settings → Privacy & Security → Full Disk Access), \
-                             or you can export Safari Bookmarks HTML / Passwords CSV and click 'Import Chrome CSV / File…'.",
-                        )
-                        .small()
-                        .color(colors.warning),
-                    );
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        icons::inline_icon(ui, Icon::Warning, 13.0, colors.warning);
+                        ui.label(
+                            RichText::new(
+                                "Safari data requires macOS Full Disk Access (System Settings > Privacy & Security > Full Disk Access), \
+                                 or you can export Safari Bookmarks HTML / Passwords CSV and click 'Import Chrome CSV / File…'.",
+                            )
+                            .small()
+                            .color(colors.warning),
+                        );
+                    });
                 });
         }
 
@@ -763,12 +841,14 @@ impl FirstRunWizardState {
                     *finish_setup = true;
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let next_btn = Button::new(
-                        RichText::new("Next: Appearance & Privacy →").color(Color32::WHITE),
+                    if accent_next_button(
+                        ui,
+                        "Next: Appearance & Privacy",
+                        !self.importing,
+                        colors,
                     )
-                    .fill(colors.accent)
-                    .corner_radius(CornerRadius::same(8));
-                    if ui.add_enabled(!self.importing, next_btn).clicked() {
+                    .clicked()
+                    {
                         self.step = FirstRunStep::AppearancePrivacy;
                     }
                 });
@@ -912,26 +992,43 @@ impl FirstRunWizardState {
             .corner_radius(CornerRadius::same(8))
             .inner_margin(egui::Margin::same(8))
             .show(ui, |ui| {
-                ui.label(
-                    RichText::new("✓ Global Privacy Control (Sec-GPC: 1) enabled by default")
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    icons::inline_icon(ui, Icon::Check, 12.0, colors.success);
+                    ui.label(
+                        RichText::new("Global Privacy Control (Sec-GPC: 1) enabled by default")
+                            .small()
+                            .color(colors.success),
+                    );
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    icons::inline_icon(ui, Icon::Check, 12.0, colors.success);
+                    ui.label(
+                        RichText::new(format!(
+                            "All local stores encrypted at rest (XChaCha20-Poly1305) · Keyring: {}",
+                            engine.profile.keyring_backend
+                        ))
                         .small()
-                        .color(colors.success),
-                );
-                ui.label(
-                    RichText::new(format!(
-                        "✓ All local stores encrypted at rest (XChaCha20-Poly1305) · Keyring: {}",
-                        engine.profile.keyring_backend
-                    ))
-                    .small()
-                    .color(colors.text_secondary),
-                );
+                        .color(colors.text_secondary),
+                    );
+                });
             });
 
         ui.separator();
         ui.horizontal(|ui| {
-            if ui
-                .add(Button::new("← Back").corner_radius(CornerRadius::same(8)))
-                .clicked()
+            if icons::icon_text_button(
+                ui,
+                Icon::Back,
+                13.0,
+                "Back",
+                colors.text_primary,
+                colors.text_primary,
+                colors.input_bg,
+                colors.tab_hover_bg,
+                8,
+            )
+            .clicked()
             {
                 self.step = FirstRunStep::Import;
             }
@@ -945,6 +1042,90 @@ impl FirstRunWizardState {
             });
         });
     }
+}
+
+fn platform_keyring_guidance() -> &'static str {
+    #[cfg(target_os = "linux")]
+    {
+        "a locked Linux keyring (GNOME Keyring / Secret Service or KDE KWallet) or a Firefox Primary Password"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "macOS Keychain access restrictions or a Firefox Primary Password"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "Windows DPAPI / App-Bound Encryption (v20) or a Firefox Primary Password"
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        "the OS keyring or a Firefox Primary Password"
+    }
+}
+
+fn platform_failure_guidance() -> &'static str {
+    #[cfg(target_os = "linux")]
+    {
+        "e.g. locked GNOME Keyring or KDE KWallet, Firefox Primary Password, or an incompatible browser encryption key"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "e.g. denied/locked macOS Keychain access, Firefox Primary Password, or an incompatible browser encryption key"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "e.g. Windows App-Bound Encryption (v20), DPAPI mismatch, Firefox Primary Password, or a locked browser database"
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        "e.g. OS keyring lock, Firefox Primary Password, or an unreadable database"
+    }
+}
+
+fn accent_next_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    enabled: bool,
+    colors: ChromeColors,
+) -> egui::Response {
+    let font_id = FontId::proportional(13.0);
+    let text_color = if enabled {
+        Color32::WHITE
+    } else {
+        Color32::WHITE.gamma_multiply(0.55)
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font_id.clone(), text_color);
+    let pad_x = 12.0;
+    let gap = 6.0;
+    let icon_size = 13.0;
+    let width = pad_x + galley.size().x + gap + icon_size + pad_x;
+    let height = (galley.size().y + 10.0).max(26.0);
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), sense);
+    let fill = if !enabled {
+        colors.accent.gamma_multiply(0.45)
+    } else if response.hovered() || response.is_pointer_button_down_on() {
+        colors.accent.lerp_to_gamma(Color32::WHITE, 0.12)
+    } else {
+        colors.accent
+    };
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(8), fill);
+    let text_pos = pos2(rect.min.x + pad_x, rect.center().y);
+    ui.painter()
+        .text(text_pos, Align2::LEFT_CENTER, label, font_id, text_color);
+    let icon_center = pos2(
+        rect.min.x + pad_x + galley.size().x + gap + icon_size * 0.5,
+        rect.center().y,
+    );
+    icons::paint_icon(ui.painter(), icon_center, icon_size, Icon::Forward, text_color);
+    response
 }
 
 /// Formats a concise user-facing status string summarizing a password [`ImportReport`].

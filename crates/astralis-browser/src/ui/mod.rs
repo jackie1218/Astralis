@@ -3,10 +3,14 @@
 
 pub mod app;
 pub mod chrome;
+pub mod context_menu;
 pub mod devtools;
 pub mod file_dialog;
 pub mod first_run;
+pub mod icons;
 pub mod input;
+pub mod qr;
+pub mod tls_inspect;
 
 use anyhow::Result;
 

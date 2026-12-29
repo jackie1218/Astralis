@@ -33,6 +33,7 @@ use servo::{JSValue, LoadStatus, UserScript, WebViewId};
 use url::Url;
 
 use crate::engine::{BrowserEngine, EngineNetworkRecord, TabMetadata};
+use crate::ui::icons::{self, Icon};
 
 /// Polling interval for console logs, network activity, and element picker updates while open.
 const DEVTOOLS_POLL_INTERVAL: Duration = Duration::from_millis(600);
@@ -1382,6 +1383,59 @@ pub fn build_page_source_script() -> String {
         .to_string()
 }
 
+/// Builds a JS script that resolves the DOM element at viewport CSS coordinates `(css_x, css_y)`,
+/// highlights it on the page, and returns its dot-separated child-index path as JSON.
+pub fn build_element_path_at_point_script(css_x: f32, css_y: f32) -> String {
+    let x = if css_x.is_finite() { css_x } else { 0.0 };
+    let y = if css_y.is_finite() { css_y } else { 0.0 };
+    format!(
+        r#"{}
+(function() {{
+  try {{
+    function pathFor(el) {{
+      if (globalThis.__astralisDevTools && globalThis.__astralisDevTools.pathForElement) {{
+        return globalThis.__astralisDevTools.pathForElement(el);
+      }}
+      if (!el || !document.documentElement || el === document.documentElement) return "0";
+      const indices = [];
+      let cur = el;
+      while (cur && cur !== document.documentElement && cur.parentElement) {{
+        const parent = cur.parentElement;
+        let idx = -1;
+        for (let i = 0; i < parent.children.length; i++) {{
+          if (parent.children[i] === cur) {{ idx = i; break; }}
+        }}
+        if (idx < 0) break;
+        indices.push(idx);
+        cur = parent;
+      }}
+      indices.reverse();
+      return "0" + (indices.length ? "." + indices.join(".") : "");
+    }}
+    const overlay = document.getElementById("__astralis_devtools_overlay");
+    let prevDisplay = null;
+    if (overlay) {{
+      prevDisplay = overlay.style.display;
+      overlay.style.display = "none";
+    }}
+    const el = document.elementFromPoint({x:.2}, {y:.2}) || document.body || document.documentElement;
+    if (overlay) {{
+      overlay.style.display = prevDisplay || "";
+    }}
+    if (!el) return JSON.stringify({{ path: null }});
+    const path = pathFor(el);
+    if (globalThis.__astralisDevTools && globalThis.__astralisDevTools.highlightElement) {{
+      globalThis.__astralisDevTools.highlightElement(el);
+    }}
+    return JSON.stringify({{ path: path }});
+  }} catch (_e) {{
+    return JSON.stringify({{ path: null }});
+  }}
+}})();"#,
+        devtools_capture_shim_script()
+    )
+}
+
 // ---------------------------------------------------------------------------
 // JSON Response Parsers
 // ---------------------------------------------------------------------------
@@ -1460,6 +1514,16 @@ pub fn parse_page_source_result(val: &JSValue) -> Option<(String, String)> {
     let s = extract_json_string(val)?;
     let parsed: RawSource = serde_json::from_str(s).ok()?;
     Some((parsed.url, parsed.html))
+}
+
+/// Parses an element-at-point JSON payload returned by [`build_element_path_at_point_script`].
+pub fn parse_element_path_json(json: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct RawPath {
+        path: Option<String>,
+    }
+    let parsed: RawPath = serde_json::from_str(json).ok()?;
+    parsed.path.filter(|p| !p.trim().is_empty())
 }
 
 /// Merges `BrowserEngine`-observed requests with page-level `fetch`/`XHR` and
@@ -1556,6 +1620,7 @@ pub fn short_url_name(raw: &str) -> String {
 enum DevToolsEvent {
     DomTree(Option<DomNodeSnapshot>),
     ElementInspected(Option<ElementInspection>),
+    PickedAtPoint(String),
     RuntimePolled(RuntimePollPayload),
     ReplResult {
         expr: String,
@@ -1627,6 +1692,7 @@ pub struct DevToolsPanel {
     dom_tree: Option<DomNodeSnapshot>,
     dom_filter: String,
     selected_path: Option<String>,
+    pending_reveal_path: Option<String>,
     inspected: Option<ElementInspection>,
     picker_active: bool,
     style_filter: String,
@@ -1687,6 +1753,7 @@ impl DevToolsPanel {
             dom_tree: None,
             dom_filter: String::new(),
             selected_path: None,
+            pending_reveal_path: None,
             inspected: None,
             picker_active: false,
             style_filter: String::new(),
@@ -1716,6 +1783,11 @@ impl DevToolsPanel {
         }
     }
 
+    /// Returns `true` if async JS evaluation results are queued for processing.
+    pub fn has_pending_events(&self) -> bool {
+        !self.rx.is_empty()
+    }
+
     /// Toggles DevTools visibility (`F12` / `Ctrl/Cmd+Shift+I`).
     pub fn toggle(&mut self) {
         self.open = !self.open;
@@ -1735,6 +1807,50 @@ impl DevToolsPanel {
             self.focus_repl_requested = true;
             self.last_poll = Instant::now() - DEVTOOLS_POLL_INTERVAL;
             self.last_tab_id = None;
+        }
+    }
+
+    /// Opens DevTools on the Elements tab and selects/highlights the DOM element at viewport
+    /// CSS coordinates `(css_x, css_y)` (triggered by the right-click "Inspect" menu action).
+    pub fn inspect_at_point(&mut self, engine: &BrowserEngine, css_x: f32, css_y: f32) {
+        let active_meta = engine.active_tab_metadata();
+        let cur_tab = active_meta.as_ref().map(|m| m.id);
+        let cur_url = active_meta
+            .as_ref()
+            .and_then(|m| m.url.as_ref())
+            .map(|u| u.as_str().to_string());
+        let cur_status = active_meta.as_ref().map(|m| m.load_status);
+
+        if cur_tab != self.last_tab_id || cur_url != self.last_url {
+            self.dom_tree = None;
+            self.inspected = None;
+            self.repl_logs.clear();
+        }
+        // Sync tab/URL immediately so opening DevTools from a closed state does not
+        // trigger the `tab_or_url_changed` reset in `render()` and wipe `selected_path`.
+        self.last_tab_id = cur_tab;
+        self.last_url = cur_url;
+        self.last_load_status = cur_status;
+        self.open = true;
+        self.active_tab = DevToolsTab::Elements;
+        self.picker_active = false;
+        self.last_poll = Instant::now() - DEVTOOLS_POLL_INTERVAL;
+
+        if let Some(wv) = engine.active_webview() {
+            let tx = self.tx.clone();
+            engine.eval_js_with_ui_notify(
+                &wv,
+                build_element_path_at_point_script(css_x, css_y),
+                move |res| {
+                    let path = res
+                        .ok()
+                        .and_then(|val| {
+                            extract_json_string(&val).and_then(parse_element_path_json)
+                        })
+                        .unwrap_or_else(|| "0".to_string());
+                    let _ = tx.send(DevToolsEvent::PickedAtPoint(path));
+                },
+            );
         }
     }
 
@@ -1767,6 +1883,7 @@ impl DevToolsPanel {
             self.last_tab_id = cur_tab;
             self.last_url = cur_url;
             self.selected_path = None;
+            self.pending_reveal_path = None;
             self.inspected = None;
             self.picker_active = false;
             self.repl_logs.clear();
@@ -1828,6 +1945,13 @@ impl DevToolsPanel {
                 DevToolsEvent::ElementInspected(info) => {
                     self.inspected = info;
                 }
+                DevToolsEvent::PickedAtPoint(path) => {
+                    self.selected_path = Some(path.clone());
+                    self.pending_reveal_path = Some(path.clone());
+                    self.active_tab = DevToolsTab::Elements;
+                    self.request_dom_tree(engine);
+                    self.request_inspect_element(engine, &path, true);
+                }
                 DevToolsEvent::RuntimePolled(payload) => {
                     self.page_logs = payload.logs;
                     self.page_network = payload.network;
@@ -1835,6 +1959,7 @@ impl DevToolsPanel {
                     self.picker_active = payload.picker_active;
                     if let Some(picked) = payload.picked_path {
                         self.selected_path = Some(picked.clone());
+                        self.pending_reveal_path = Some(picked.clone());
                         self.active_tab = DevToolsTab::Elements;
                         self.request_dom_tree(engine);
                         self.request_inspect_element(engine, &picked, true);
@@ -1853,7 +1978,7 @@ impl DevToolsPanel {
                         self.repl_logs.push(ConsoleEntry {
                             id: 0,
                             level: "repl-out".to_string(),
-                            text: format!("← ({}) {}", result.value_type, result.value),
+                            text: format!("<= ({}) {}", result.value_type, result.value),
                             timestamp_ms: now_ms,
                             source: "REPL".to_string(),
                         });
@@ -1862,7 +1987,7 @@ impl DevToolsPanel {
                             id: 0,
                             level: "error".to_string(),
                             text: format!(
-                                "✖ {}",
+                                "Error: {}",
                                 result.error.unwrap_or_else(|| "Evaluation error".to_string())
                             ),
                             timestamp_ms: now_ms,
@@ -2023,9 +2148,22 @@ impl DevToolsPanel {
         // Top DevTools tab strip
         ui.horizontal(|ui| {
             // Interactive Element Picker button
-            let picker_btn = ui
-                .selectable_label(self.picker_active, "🔍")
-                .on_hover_text("Select an element in the page to inspect");
+            let picker_color = if self.picker_active {
+                colors.accent
+            } else {
+                colors.text_primary
+            };
+            let picker_btn = icons::icon_selectable_button(
+                ui,
+                self.picker_active,
+                Icon::Search,
+                14.0,
+                Vec2::new(24.0, 22.0),
+                picker_color,
+                colors.tab_active_bg,
+                colors.tab_hover_bg,
+            )
+            .on_hover_text("Select an element in the page to inspect");
             if picker_btn.clicked()
                 && let Some(wv) = engine.active_webview()
             {
@@ -2059,7 +2197,18 @@ impl DevToolsPanel {
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("×").on_hover_text("Close DevTools (F12)").clicked() {
+                if icons::icon_button_with_tooltip(
+                    ui,
+                    Icon::Close,
+                    12.0,
+                    Vec2::new(24.0, 22.0),
+                    colors.text_primary,
+                    colors.tab_hover_bg,
+                    true,
+                    "Close DevTools (F12)",
+                )
+                .clicked()
+                {
                     self.open = false;
                     self.picker_active = false;
                     if let Some(wv) = engine.active_webview() {
@@ -2067,18 +2216,42 @@ impl DevToolsPanel {
                     }
                 }
 
-                let (dock_label, dock_tip) = match self.dock {
-                    DevToolsDock::Bottom => ("⬓ Right", "Dock DevTools to right"),
-                    DevToolsDock::Right => ("⬒ Bottom", "Dock DevTools to bottom"),
+                let (dock_icon, dock_label, dock_tip) = match self.dock {
+                    DevToolsDock::Bottom => (Icon::DockRight, "Right", "Dock DevTools to right"),
+                    DevToolsDock::Right => (Icon::DockBottom, "Bottom", "Dock DevTools to bottom"),
                 };
-                if ui.button(dock_label).on_hover_text(dock_tip).clicked() {
+                if icons::icon_text_button(
+                    ui,
+                    dock_icon,
+                    13.0,
+                    dock_label,
+                    colors.text_primary,
+                    colors.text_primary,
+                    Color32::TRANSPARENT,
+                    colors.tab_hover_bg,
+                    6,
+                )
+                .on_hover_text(dock_tip)
+                .clicked()
+                {
                     self.dock = match self.dock {
                         DevToolsDock::Bottom => DevToolsDock::Right,
                         DevToolsDock::Right => DevToolsDock::Bottom,
                     };
                 }
 
-                if ui.button("↻").on_hover_text("Refresh DevTools data").clicked() {
+                if icons::icon_button_with_tooltip(
+                    ui,
+                    Icon::Reload,
+                    13.0,
+                    Vec2::new(24.0, 22.0),
+                    colors.text_primary,
+                    colors.tab_hover_bg,
+                    true,
+                    "Refresh DevTools data",
+                )
+                .clicked()
+                {
                     self.refresh_active_tab(engine);
                 }
             });
@@ -2146,6 +2319,8 @@ impl DevToolsPanel {
         let side_by_side = self.dock == DevToolsDock::Bottom && avail.x >= 680.0;
 
         let mut clicked_path: Option<String> = None;
+        let mut revealed = false;
+        let reveal_target = self.pending_reveal_path.clone();
 
         if side_by_side {
             let left_w = (avail.x * 0.52).max(260.0);
@@ -2166,8 +2341,10 @@ impl DevToolsPanel {
                                         0,
                                         &filter,
                                         self.selected_path.as_deref(),
+                                        reveal_target.as_deref(),
                                         colors,
                                         &mut clicked_path,
+                                        &mut revealed,
                                     );
                                 } else {
                                     ui.label(
@@ -2203,8 +2380,10 @@ impl DevToolsPanel {
                             0,
                             &filter,
                             self.selected_path.as_deref(),
+                            reveal_target.as_deref(),
                             colors,
                             &mut clicked_path,
+                            &mut revealed,
                         );
                     } else {
                         ui.label(
@@ -2217,8 +2396,12 @@ impl DevToolsPanel {
             self.render_element_inspector_pane(ui, engine, colors);
         }
 
+        if revealed {
+            self.pending_reveal_path = None;
+        }
         if let Some(path) = clicked_path {
             self.selected_path = Some(path.clone());
+            self.pending_reveal_path = None;
             self.request_inspect_element(engine, &path, true);
         }
     }
@@ -2529,7 +2712,7 @@ impl DevToolsPanel {
                 TextEdit::singleline(&mut self.repl_input)
                     .id(repl_id)
                     .font(FontId::monospace(12.5))
-                    .hint_text("Evaluate JavaScript in active tab (Enter to run, ↑/↓ history)…"),
+                    .hint_text("Evaluate JavaScript in active tab (Enter to run, Up/Down history)…"),
             );
             if self.focus_repl_requested {
                 self.focus_repl_requested = false;
@@ -3239,20 +3422,29 @@ fn format_dom_node_label(node: &DomNodeSnapshot) -> String {
     s
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_dom_node(
     ui: &mut Ui,
     node: &DomNodeSnapshot,
     depth: usize,
     filter: &str,
     selected_path: Option<&str>,
+    pending_reveal_path: Option<&str>,
     colors: ChromeColors,
     clicked_path: &mut Option<String>,
+    revealed: &mut bool,
 ) {
     if !dom_node_matches_filter(node, filter) {
         return;
     }
 
     let is_selected = selected_path == Some(node.path.as_str());
+    let should_reveal_self = pending_reveal_path == Some(node.path.as_str());
+    let is_reveal_ancestor = pending_reveal_path.is_some_and(|target| {
+        target.len() > node.path.len()
+            && target.starts_with(node.path.as_str())
+            && target.as_bytes().get(node.path.len()) == Some(&b'.')
+    });
     let label = format_dom_node_label(node);
 
     if node.children.is_empty() {
@@ -3272,49 +3464,63 @@ fn render_dom_node(
                 )
                 .frame(is_selected),
             );
+            if should_reveal_self {
+                resp.scroll_to_me(Some(Align::Center));
+                *revealed = true;
+            }
             if resp.clicked() {
                 *clicked_path = Some(node.path.clone());
             }
         });
     } else {
         let id = ui.make_persistent_id(format!("dom_node_{}", node.path));
-        egui::collapsing_header::CollapsingState::load_with_default_open(
+        let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
             ui.ctx(),
             id,
             depth < 2 || !filter.is_empty(),
-        )
-        .show_header(ui, |ui| {
-            let resp = ui.add(
-                Button::selectable(
-                    is_selected,
-                    RichText::new(label)
-                        .monospace()
-                        .small()
-                        .color(if is_selected {
-                            colors.text_primary
-                        } else {
-                            colors.accent
-                        }),
-                )
-                .frame(is_selected),
-            );
-            if resp.clicked() {
-                *clicked_path = Some(node.path.clone());
-            }
-        })
-        .body(|ui| {
-            for child in &node.children {
-                render_dom_node(
-                    ui,
-                    child,
-                    depth + 1,
-                    filter,
-                    selected_path,
-                    colors,
-                    clicked_path,
+        );
+        if is_reveal_ancestor {
+            state.set_open(true);
+        }
+        state
+            .show_header(ui, |ui| {
+                let resp = ui.add(
+                    Button::selectable(
+                        is_selected,
+                        RichText::new(label)
+                            .monospace()
+                            .small()
+                            .color(if is_selected {
+                                colors.text_primary
+                            } else {
+                                colors.accent
+                            }),
+                    )
+                    .frame(is_selected),
                 );
-            }
-        });
+                if should_reveal_self {
+                    resp.scroll_to_me(Some(Align::Center));
+                    *revealed = true;
+                }
+                if resp.clicked() {
+                    *clicked_path = Some(node.path.clone());
+                }
+            })
+            .body(|ui| {
+                for child in &node.children {
+                    render_dom_node(
+                        ui,
+                        child,
+                        depth + 1,
+                        filter,
+                        selected_path,
+                        pending_reveal_path,
+                        colors,
+                        clicked_path,
+                        revealed,
+                    );
+                }
+            });
     }
 }
 
@@ -3693,5 +3899,25 @@ mod tests {
         assert_eq!(format_bytes(512), "512 B");
         assert_eq!(format_bytes(2048), "2.0 KiB");
         assert_eq!(short_url_name("https://example.com/assets/main.js?v=1"), "main.js?v=1");
+    }
+
+    #[test]
+    fn builds_and_parses_element_path_at_point_script() {
+        let js = build_element_path_at_point_script(128.5, 240.25);
+        assert!(js.contains("document.elementFromPoint(128.50, 240.25)"));
+        assert!(js.contains("__astralis_devtools_overlay"));
+        assert!(js.contains("highlightElement"));
+
+        // Non-finite coordinates are sanitized to 0.00.
+        let safe_js = build_element_path_at_point_script(f32::NAN, f32::INFINITY);
+        assert!(safe_js.contains("document.elementFromPoint(0.00, 0.00)"));
+
+        assert_eq!(
+            parse_element_path_json(r#"{"path":"0.1.3.2"}"#).as_deref(),
+            Some("0.1.3.2")
+        );
+        assert_eq!(parse_element_path_json(r#"{"path":null}"#), None);
+        assert_eq!(parse_element_path_json(r#"{"path":""}"#), None);
+        assert_eq!(parse_element_path_json("invalid"), None);
     }
 }
