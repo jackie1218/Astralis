@@ -123,9 +123,7 @@ window.W = { T, uleb, sleb, f32bytes, f64bytes, str, vec, sec, funcType, body, b
 </body>
 </html>"#;
 
-#[test]
-fn wasm_compliance_suite() {
-    let harness = SpecHarness::new();
+pub fn run(harness: &SpecHarness) {
     let mut suite = SpecSuiteRunner::new("wasm_compliance");
 
     // -------------------------------------------------------------------------

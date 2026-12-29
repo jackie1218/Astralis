@@ -1,0 +1,14 @@
+pub mod browser_features_compliance;
+pub mod css_compliance;
+pub mod html5_compliance;
+pub mod spec_astralis_features;
+pub mod spec_crypto_security;
+pub mod spec_css_layout;
+pub mod spec_ecmascript_platform;
+pub mod spec_graphics_events_observers;
+pub mod spec_html_dom;
+pub mod spec_network_storage;
+pub mod v0111_regressions;
+pub mod wasm_compliance;
+pub mod webgl_compliance;
+pub mod webgpu_compliance;

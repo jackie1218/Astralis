@@ -2,9 +2,7 @@
 
 use astralis_web_tests::{SpecHarness, SpecSuiteRunner};
 
-#[test]
-fn spec_html_dom_suite() {
-    let harness = SpecHarness::new();
+pub fn run(harness: &SpecHarness) {
     let mut suite = SpecSuiteRunner::new("spec_html_dom");
 
     suite.run("html5_doctype_standards_vs_quirks_mode", || {

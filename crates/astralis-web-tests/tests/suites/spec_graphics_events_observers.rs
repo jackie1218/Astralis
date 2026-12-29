@@ -3,9 +3,7 @@
 
 use astralis_web_tests::{SpecHarness, SpecSuiteRunner, assert_approx_eq};
 
-#[test]
-fn spec_graphics_events_observers_suite() {
-    let harness = SpecHarness::new();
+pub fn run(harness: &SpecHarness) {
     let mut suite = SpecSuiteRunner::new("spec_graphics_events_observers");
 
     suite.run("canvas_2d_pixels_transforms_and_paths", || {

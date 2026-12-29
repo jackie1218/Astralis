@@ -3,9 +3,7 @@
 
 use astralis_web_tests::{SpecHarness, SpecSuiteRunner, assert_approx_eq};
 
-#[test]
-fn spec_css_layout_suite() {
-    let harness = SpecHarness::new();
+pub fn run(harness: &SpecHarness) {
     let mut suite = SpecSuiteRunner::new("spec_css_layout");
 
     suite.run("css_selectors_level4_is_where_not_nth_child_and_attrs", || {

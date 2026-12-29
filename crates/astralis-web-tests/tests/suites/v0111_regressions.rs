@@ -357,9 +357,7 @@ fn wait_for_completed_download(
     Ok((info, body, fin))
 }
 
-#[test]
-fn v0111_regressions_suite() {
-    let harness = SpecHarness::new();
+pub fn run(harness: &SpecHarness) {
     let mut suite = SpecSuiteRunner::new("v0111_regressions");
 
     // =========================================================================

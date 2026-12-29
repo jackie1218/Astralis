@@ -813,12 +813,16 @@ pub fn safe_js_string(s: &str) -> String {
 ///
 /// Features:
 /// - Top-frame only (`window.top === window.self`).
-/// - Recursive open Shadow DOM and same-origin `<iframe>` input collection (bounded depth & node count).
+/// - Recursive open Shadow DOM and same-origin `<iframe>` input collection (bounded depth & node count)
+///   with cheap attribute pre-filtering so non-login pages never trigger `getComputedStyle` /
+///   `getBoundingClientRect` reflows on plain text inputs.
 /// - Visibility, interactability, honeypot, OTP/CAPTCHA, and search-bar rejection.
 /// - Form-scoped & container-scoped classification (`login`, `password-step`, `username-step`, `none`).
-/// - Debounced 300ms `MutationObserver` (`childList` + `subtree` only, ignoring unrelated attribute churn).
-/// - Capture-phase `focusin` (`composedPath()[0]`), `submit`, submit-button `click`, and `Enter`
-///   tracking kept inside closure state and exposed via `globalThis.__astralisAutofill.probe(drainSubmit)`.
+/// - Zero `MutationObserver` overhead (probing is driven by engine lifecycle events in `chrome.rs`)
+///   and lazy listener attachment for same-origin iframes only when login inputs are detected.
+/// - O(1) fast-bail capture-phase `focusin` (`composedPath()[0]`), `submit`, submit-button `click`,
+///   and `Enter` tracking with zero-reflow credential capture exposed via
+///   `globalThis.__astralisAutofill.probe(drainSubmit)`.
 pub fn autofill_observer_user_script() -> UserScript {
     UserScript::new(AUTOFILL_OBSERVER_JS.to_string(), None)
 }
@@ -868,11 +872,18 @@ const AUTOFILL_OBSERVER_JS: &str = r##"(function() {
 
     const RE_NON_LOGIN = /\b(search|query|filter|keyword|find|lookup|captcha|recaptcha|hcaptcha|otp|totp|one[-_]?time|2fa|mfa|verification[-_ ]?code|security[-_ ]?code|promo|coupon|voucher|zip|postal|cvv|cvc|card[-_ ]?number)\b/i;
     const RE_USER_SIGNAL = /(email|e-mail|user(name)?|userid|log[-_ ]?in|sign[-_ ]?in|account|identifier|handle|member)/i;
-    const RE_SKIP_TYPE = /^(hidden|submit|button|reset|checkbox|radio|file|image|range|color|date|datetime-local|month|week|time|search)$/i;
+    const LOGIN_FORM_SELECTOR = 'input[type="password"], input[type="email"], input[autocomplete*="username" i], input[autocomplete*="password" i]';
 
     let pendingSubmit = null;
     let lastFocusedInput = null;
-    let debounceTimer = null;
+    let lastFocusedUserEl = null;
+    let lastFocusedPassEl = null;
+    let lastFocusedPlainUserEl = null;
+    let lastFocusedIsLogin = false;
+    let hasLoginCandidate = false;
+    let cachedUserEl = null;
+    let cachedPassEl = null;
+    let cachedFormMode = "none";
     let cachedSummary = null;
     const hookedDocs = new WeakSet();
 
@@ -892,14 +903,17 @@ const AUTOFILL_OBSERVER_JS: &str = r##"(function() {
       return attrs.filter(Boolean).join(" ");
     }
 
-    function isVisibleInteractable(el) {
+    function isCheaplyInteractableAttr(el) {
       if (!el || el.tagName !== "INPUT") return false;
       if (el.isConnected === false || el.disabled || el.readOnly || el.hidden) return false;
       const t = (el.type || "text").toLowerCase();
-      if (RE_SKIP_TYPE.test(t)) return false;
+      if (t !== "password" && t !== "email" && t !== "text" && t !== "tel") return false;
       if (el.getAttribute && el.getAttribute("aria-hidden") === "true") return false;
       if (el.closest && el.closest('[hidden], [inert], [aria-hidden="true"]')) return false;
+      return true;
+    }
 
+    function isVisuallyVisible(el) {
       const win = getWin(el);
       let style = null;
       try { style = win.getComputedStyle(el); } catch (_) {}
@@ -957,27 +971,43 @@ const AUTOFILL_OBSERVER_JS: &str = r##"(function() {
       return !isSearchOrNonLoginInput(el);
     }
 
-    function collectInputs(rootDoc) {
-      const out = [];
+    function collectInputs(rootDoc, attachLoginIframes) {
+      const rawPass = [];
+      const rawStrongUser = [];
+      const rawPlainText = [];
       let scanned = 0;
+      let order = 0;
 
       function walkRoot(root, depth) {
-        if (!root || depth > MAX_DEPTH || out.length >= MAX_INPUTS) return;
+        if (!root || depth > MAX_DEPTH) return;
         try {
           const inputs = root.querySelectorAll("input");
-          for (let i = 0; i < inputs.length && out.length < MAX_INPUTS; i++) {
+          for (let i = 0; i < inputs.length; i++) {
             const inp = inputs[i];
-            if (isVisibleInteractable(inp)) out.push(inp);
+            if (!isCheaplyInteractableAttr(inp)) continue;
+            const t = (inp.type || "text").toLowerCase();
+            if (t === "password") {
+              if (rawPass.length < MAX_INPUTS && isPasswordInput(inp)) {
+                rawPass.push({ el: inp, order: order++ });
+              }
+            } else if (!isSearchOrNonLoginInput(inp)) {
+              if (hasStrongUsernameSignal(inp)) {
+                if (rawStrongUser.length < MAX_INPUTS) {
+                  rawStrongUser.push({ el: inp, order: order++ });
+                }
+              } else if (rawPlainText.length < MAX_INPUTS) {
+                rawPlainText.push({ el: inp, order: order++ });
+              }
+            }
           }
         } catch (_) {}
 
         try {
           const frames = root.querySelectorAll("iframe");
-          for (let i = 0; i < frames.length && out.length < MAX_INPUTS; i++) {
+          for (let i = 0; i < frames.length; i++) {
             try {
               const subDoc = frames[i].contentDocument;
               if (subDoc) {
-                attachDocumentListeners(subDoc);
                 walkRoot(subDoc, depth + 1);
               }
             } catch (_) {}
@@ -987,7 +1017,7 @@ const AUTOFILL_OBSERVER_JS: &str = r##"(function() {
         try {
           const all = root.querySelectorAll("*");
           const limit = Math.min(all.length, MAX_SHADOW_SCAN - scanned);
-          for (let i = 0; i < limit && out.length < MAX_INPUTS; i++) {
+          for (let i = 0; i < limit; i++) {
             scanned++;
             const node = all[i];
             if (node && node.shadowRoot) {
@@ -998,7 +1028,66 @@ const AUTOFILL_OBSERVER_JS: &str = r##"(function() {
       }
 
       walkRoot(rootDoc, 0);
-      return out;
+
+      // Cheap attribute pre-filter: if no password or strong-username input exists anywhere,
+      // skip all getComputedStyle / getBoundingClientRect calls on plain text inputs.
+      if (rawPass.length === 0 && rawStrongUser.length === 0) {
+        return { inputs: [], visibleSet: new Set() };
+      }
+
+      const visibleEntries = [];
+      const visiblePass = [];
+      const visibleSet = new Set();
+
+      for (let i = 0; i < rawPass.length; i++) {
+        const item = rawPass[i];
+        if (isVisuallyVisible(item.el)) {
+          visiblePass.push(item.el);
+          visibleEntries.push(item);
+          visibleSet.add(item.el);
+          if (attachLoginIframes && item.el.ownerDocument && item.el.ownerDocument !== document) {
+            attachDocumentListeners(item.el.ownerDocument);
+          }
+        }
+      }
+
+      for (let i = 0; i < rawStrongUser.length; i++) {
+        const item = rawStrongUser[i];
+        if (isVisuallyVisible(item.el)) {
+          visibleEntries.push(item);
+          visibleSet.add(item.el);
+          if (attachLoginIframes && item.el.ownerDocument && item.el.ownerDocument !== document) {
+            attachDocumentListeners(item.el.ownerDocument);
+          }
+        }
+      }
+
+      // Plain text/tel inputs are only checked for visibility when a visible password input
+      // exists in the same form/container.
+      if (visiblePass.length > 0 && rawPlainText.length > 0) {
+        for (let i = 0; i < rawPlainText.length; i++) {
+          const item = rawPlainText[i];
+          let pairedWithPass = false;
+          for (let j = 0; j < visiblePass.length; j++) {
+            if (sameContainer(item.el, visiblePass[j])) {
+              pairedWithPass = true;
+              break;
+            }
+          }
+          if (pairedWithPass && isVisuallyVisible(item.el)) {
+            visibleEntries.push(item);
+            visibleSet.add(item.el);
+          }
+        }
+      }
+
+      visibleEntries.sort(function(a, b) { return a.order - b.order; });
+      const out = [];
+      const maxOut = Math.min(visibleEntries.length, MAX_INPUTS);
+      for (let i = 0; i < maxOut; i++) {
+        out.push(visibleEntries[i].el);
+      }
+      return { inputs: out, visibleSet: visibleSet };
     }
 
     function deepActiveElement() {
@@ -1021,6 +1110,19 @@ const AUTOFILL_OBSERVER_JS: &str = r##"(function() {
         break;
       }
       return cur || null;
+    }
+
+    function isInForm(el, form) {
+      if (!el || !form) return false;
+      if (el.form) return el.form === form;
+      let cur = el.parentNode || el.host;
+      let hops = 0;
+      while (cur && hops < 10) {
+        if (cur === form) return true;
+        cur = cur.parentNode || cur.host;
+        hops++;
+      }
+      return false;
     }
 
     function sameContainer(a, b) {
@@ -1121,7 +1223,9 @@ const AUTOFILL_OBSERVER_JS: &str = r##"(function() {
     }
 
     function classifyForm() {
-      const inputs = collectInputs(document);
+      const collected = collectInputs(document, true);
+      const inputs = collected.inputs;
+      const visibleSet = collected.visibleSet;
       const active = deepActiveElement();
       const passInputs = [];
       const otherInputs = [];
@@ -1162,18 +1266,22 @@ const AUTOFILL_OBSERVER_JS: &str = r##"(function() {
 
       let focusedKind = "none";
       let focusedRectCss = null;
-      const focusCandidate = (active && active.tagName === "INPUT") ? active : null;
-      if (focusCandidate && isVisibleInteractable(focusCandidate)) {
+      const focusCandidate = (active && active.tagName === "INPUT" && isCheaplyInteractableAttr(active)) ? active : null;
+      if (focusCandidate) {
         if (isPasswordInput(focusCandidate)) {
-          focusedKind = "password";
-          focusedRectCss = viewportRectCss(focusCandidate);
+          if (visibleSet.has(focusCandidate) || isVisuallyVisible(focusCandidate)) {
+            focusedKind = "password";
+            focusedRectCss = viewportRectCss(focusCandidate);
+          }
         } else if (
           focusCandidate === userEl ||
           hasStrongUsernameSignal(focusCandidate) ||
           (passEl && isPlausibleUsernameInput(focusCandidate) && sameContainer(focusCandidate, passEl))
         ) {
-          focusedKind = "username";
-          focusedRectCss = viewportRectCss(focusCandidate);
+          if (visibleSet.has(focusCandidate) || isVisuallyVisible(focusCandidate)) {
+            focusedKind = "username";
+            focusedRectCss = viewportRectCss(focusCandidate);
+          }
         }
       }
 
@@ -1188,37 +1296,123 @@ const AUTOFILL_OBSERVER_JS: &str = r##"(function() {
       };
     }
 
+    function isUsableCachedInput(el, triggerForm) {
+      if (!el || el.isConnected === false) return false;
+      if (!isCheaplyInteractableAttr(el)) return false;
+      if (triggerForm && triggerForm.tagName === "FORM" && !isInForm(el, triggerForm)) {
+        return false;
+      }
+      return true;
+    }
+
     function captureCurrentCredentials(triggerForm) {
       try {
-        const state = classifyForm();
-        let userVal = "";
-        let passVal = "";
+        let passEl = null;
+        let userEl = null;
+        let formMode = cachedFormMode;
+        const hasForm = Boolean(triggerForm && triggerForm.tagName === "FORM");
 
-        if (triggerForm && triggerForm.tagName === "FORM") {
-          const formInputs = Array.prototype.slice.call(triggerForm.querySelectorAll("input"));
-          const formPass = formInputs.find(function(el) { return isVisibleInteractable(el) && isPasswordInput(el); });
-          const formUser = formInputs.find(function(el) {
-            return isVisibleInteractable(el) && el !== formPass && isPlausibleUsernameInput(el);
-          });
-          if (formPass) passVal = formPass.value || "";
-          if (formUser) userVal = (formUser.value || "").trim();
+        if (hasForm) {
+          const formInputs = triggerForm.querySelectorAll("input");
+          let firstPass = null;
+          let nonEmptyPass = null;
+          let firstStrong = null;
+          let nonEmptyStrong = null;
+          let firstPlausible = null;
+          let nonEmptyPlausible = null;
+
+          for (let i = 0; i < formInputs.length; i++) {
+            const el = formInputs[i];
+            if (!isCheaplyInteractableAttr(el)) continue;
+            if (isPasswordInput(el)) {
+              if (!firstPass) firstPass = el;
+              if (!nonEmptyPass && (el.value || "").length > 0) nonEmptyPass = el;
+            } else if (isPlausibleUsernameInput(el)) {
+              const hasVal = (el.value || "").trim().length > 0;
+              if (hasStrongUsernameSignal(el)) {
+                if (!firstStrong) firstStrong = el;
+                if (!nonEmptyStrong && hasVal) nonEmptyStrong = el;
+              }
+              if (!firstPlausible) firstPlausible = el;
+              if (!nonEmptyPlausible && hasVal) nonEmptyPlausible = el;
+            }
+          }
+
+          if (isUsableCachedInput(cachedPassEl, triggerForm) && isPasswordInput(cachedPassEl) && (cachedPassEl.value || "").length > 0) {
+            passEl = cachedPassEl;
+          } else if (isUsableCachedInput(lastFocusedPassEl, triggerForm) && isPasswordInput(lastFocusedPassEl) && (lastFocusedPassEl.value || "").length > 0) {
+            passEl = lastFocusedPassEl;
+          } else {
+            passEl = nonEmptyPass || firstPass;
+          }
+
+          if (cachedUserEl !== passEl && isUsableCachedInput(cachedUserEl, triggerForm) && (cachedUserEl.value || "").trim().length > 0) {
+            userEl = cachedUserEl;
+          } else if (lastFocusedUserEl !== passEl && isUsableCachedInput(lastFocusedUserEl, triggerForm) && (lastFocusedUserEl.value || "").trim().length > 0) {
+            userEl = lastFocusedUserEl;
+          } else {
+            userEl = nonEmptyStrong || (passEl ? nonEmptyPlausible : null) || firstStrong || (passEl ? firstPlausible : null);
+          }
+
+          if (passEl) {
+            formMode = userEl ? "login" : "password-step";
+          } else if (userEl) {
+            formMode = "username-step";
+          } else {
+            formMode = "none";
+          }
         }
 
-        if (!passVal && state.passEl) passVal = state.passEl.value || "";
-        if (!userVal && state.userEl) userVal = (state.userEl.value || "").trim();
-        if (!userVal && lastFocusedInput && isPlausibleUsernameInput(lastFocusedInput) && !isPasswordInput(lastFocusedInput)) {
-          userVal = (lastFocusedInput.value || "").trim();
+        if (!passEl && isUsableCachedInput(cachedPassEl, triggerForm) && isPasswordInput(cachedPassEl)) {
+          passEl = cachedPassEl;
         }
+        if (!passEl && isUsableCachedInput(lastFocusedPassEl, triggerForm) && isPasswordInput(lastFocusedPassEl)) {
+          passEl = lastFocusedPassEl;
+        }
+
+        if (!userEl && cachedUserEl !== passEl && isUsableCachedInput(cachedUserEl, triggerForm)) {
+          if (passEl || hasStrongUsernameSignal(cachedUserEl)) {
+            userEl = cachedUserEl;
+          }
+        }
+        if (!userEl && lastFocusedUserEl !== passEl && isUsableCachedInput(lastFocusedUserEl, triggerForm) && hasStrongUsernameSignal(lastFocusedUserEl)) {
+          userEl = lastFocusedUserEl;
+        }
+        if (
+          !userEl &&
+          passEl &&
+          lastFocusedInput !== passEl &&
+          isUsableCachedInput(lastFocusedInput, triggerForm) &&
+          isPlausibleUsernameInput(lastFocusedInput) &&
+          !isPasswordInput(lastFocusedInput) &&
+          sameContainer(lastFocusedInput, passEl)
+        ) {
+          userEl = lastFocusedInput;
+        }
+        if (
+          !userEl &&
+          passEl &&
+          lastFocusedPlainUserEl !== passEl &&
+          isUsableCachedInput(lastFocusedPlainUserEl, triggerForm) &&
+          isPlausibleUsernameInput(lastFocusedPlainUserEl) &&
+          sameContainer(lastFocusedPlainUserEl, passEl)
+        ) {
+          userEl = lastFocusedPlainUserEl;
+        }
+
+        const passVal = passEl ? (passEl.value || "") : "";
+        const userVal = userEl ? (userEl.value || "").trim() : "";
 
         if (passVal.length > 0) {
+          const step = (formMode && formMode !== "none") ? formMode : (userEl ? "login" : "password-step");
           pendingSubmit = {
             username: userVal,
             password: passVal,
             origin: window.location.origin || "",
-            step: state.formMode || "login"
+            step: step
           };
         } else if (
-          state.formMode === "username-step" &&
+          (formMode === "username-step" || (!passEl && userEl && hasStrongUsernameSignal(userEl))) &&
           userVal.length > 0 &&
           (!pendingSubmit || !pendingSubmit.password)
         ) {
@@ -1232,15 +1426,16 @@ const AUTOFILL_OBSERVER_JS: &str = r##"(function() {
       } catch (_) {}
     }
 
-    function isSubmitControl(target) {
-      if (!target || !target.closest) return false;
-      const btn = target.closest('button, input[type="submit"], input[type="button"], [role="button"]');
-      if (!btn) return false;
+    function findSubmitControl(target) {
+      const el = (target && target.nodeType === 1) ? target : (target && target.parentElement);
+      if (!el || !el.closest) return null;
+      const btn = el.closest('button, input[type="submit"], input[type="button"], [role="button"]');
+      if (!btn) return null;
       if (btn.tagName === "BUTTON") {
         const t = (btn.getAttribute("type") || "submit").toLowerCase();
-        return t === "submit" || t === "button";
+        return (t === "submit" || t === "button") ? btn : null;
       }
-      return true;
+      return btn;
     }
 
     function attachDocumentListeners(doc) {
@@ -1249,71 +1444,83 @@ const AUTOFILL_OBSERVER_JS: &str = r##"(function() {
 
       doc.addEventListener("focusin", function(ev) {
         const target = (ev.composedPath && ev.composedPath()[0]) || ev.target;
-        if (target && target.tagName === "INPUT") {
-          lastFocusedInput = target;
+        if (!target || target.tagName !== "INPUT") return;
+        if (!isCheaplyInteractableAttr(target)) return;
+        lastFocusedInput = target;
+        if (isPasswordInput(target)) {
+          lastFocusedPassEl = target;
+          lastFocusedIsLogin = true;
+          hasLoginCandidate = true;
+        } else if (hasStrongUsernameSignal(target)) {
+          lastFocusedUserEl = target;
+          lastFocusedIsLogin = true;
+          hasLoginCandidate = true;
+        } else if (isPlausibleUsernameInput(target)) {
+          lastFocusedPlainUserEl = target;
+          lastFocusedIsLogin = false;
+        } else {
+          lastFocusedIsLogin = false;
         }
       }, { capture: true, passive: true });
 
       doc.addEventListener("submit", function(ev) {
         const target = (ev.composedPath && ev.composedPath()[0]) || ev.target;
+        if (!hasLoginCandidate && !lastFocusedIsLogin) {
+          if (!target || target.tagName !== "FORM") return;
+          if (!target.querySelector || !target.querySelector(LOGIN_FORM_SELECTOR)) return;
+        }
         captureCurrentCredentials(target);
       }, true);
 
       doc.addEventListener("click", function(ev) {
+        if (!hasLoginCandidate && !lastFocusedIsLogin) return;
         const target = (ev.composedPath && ev.composedPath()[0]) || ev.target;
-        if (isSubmitControl(target)) {
-          captureCurrentCredentials(target && target.form ? target.form : null);
+        const btn = findSubmitControl(target);
+        if (btn) {
+          captureCurrentCredentials(btn.form || (target && target.form) || null);
         }
       }, { capture: true, passive: true });
 
       doc.addEventListener("keydown", function(ev) {
         if (ev.key !== "Enter") return;
+        if (!hasLoginCandidate && !lastFocusedIsLogin) return;
         const target = (ev.composedPath && ev.composedPath()[0]) || ev.target;
-        if (target && target.tagName === "INPUT") {
+        if (target && target.tagName === "INPUT" && !isSearchOrNonLoginInput(target)) {
           captureCurrentCredentials(target.form || null);
         }
       }, { capture: true, passive: true });
     }
 
-    function hasRelevantMutation(mutations) {
-      for (let i = 0; i < mutations.length; i++) {
-        const added = mutations[i].addedNodes;
-        if (!added || added.length === 0) continue;
-        for (let j = 0; j < added.length; j++) {
-          const n = added[j];
-          if (!n || n.nodeType !== 1) continue;
-          const tag = n.tagName;
-          if (tag === "INPUT" || tag === "FORM" || tag === "IFRAME" || n.shadowRoot) {
-            return true;
-          }
-          if (n.querySelector && n.querySelector("input, form, iframe")) {
-            return true;
-          }
-        }
-      }
-      return false;
-    }
-
     attachDocumentListeners(document);
 
-    if (typeof MutationObserver === "function") {
-      const mo = new MutationObserver(function(mutations) {
-        if (!hasRelevantMutation(mutations)) return;
-        if (debounceTimer) clearTimeout(debounceTimer);
-        debounceTimer = setTimeout(function() {
-          debounceTimer = null;
-          cachedSummary = classifyForm();
-        }, 300);
-      });
-      const rootNode = document.documentElement || document;
-      if (rootNode) {
-        mo.observe(rootNode, { childList: true, subtree: true });
+    function updateCache(state) {
+      cachedSummary = state;
+      cachedUserEl = state.userEl || null;
+      cachedPassEl = state.passEl || null;
+      cachedFormMode = state.formMode || "none";
+      hasLoginCandidate = Boolean(cachedPassEl || cachedUserEl);
+
+      if (lastFocusedInput && lastFocusedInput.isConnected === false) {
+        lastFocusedInput = null;
+        lastFocusedIsLogin = false;
+      }
+      if (lastFocusedUserEl && lastFocusedUserEl.isConnected === false) {
+        lastFocusedUserEl = null;
+      }
+      if (lastFocusedPassEl && lastFocusedPassEl.isConnected === false) {
+        lastFocusedPassEl = null;
+      }
+      if (lastFocusedPlainUserEl && lastFocusedPlainUserEl.isConnected === false) {
+        lastFocusedPlainUserEl = null;
+      }
+      if (!hasLoginCandidate) {
+        lastFocusedIsLogin = false;
       }
     }
 
     function probe(drainSubmit) {
       const state = classifyForm();
-      cachedSummary = state;
+      updateCache(state);
       let drained = null;
       if (drainSubmit === true && pendingSubmit) {
         drained = pendingSubmit;
@@ -1387,7 +1594,6 @@ const AUTOFILL_FILL_BODY_JS: &str = r##"try {
   const MAX_INPUTS = 128;
   const RE_NON_LOGIN = /\b(search|query|filter|keyword|find|lookup|captcha|recaptcha|hcaptcha|otp|totp|one[-_]?time|2fa|mfa|verification[-_ ]?code|security[-_ ]?code|promo|coupon|voucher|zip|postal|cvv|cvc|card[-_ ]?number)\b/i;
   const RE_USER_SIGNAL = /(email|e-mail|user(name)?|userid|log[-_ ]?in|sign[-_ ]?in|account|identifier|handle|member)/i;
-  const RE_SKIP_TYPE = /^(hidden|submit|button|reset|checkbox|radio|file|image|range|color|date|datetime-local|month|week|time|search)$/i;
 
   function getWin(el) {
     return (el && el.ownerDocument && el.ownerDocument.defaultView) || window;
@@ -1404,13 +1610,17 @@ const AUTOFILL_FILL_BODY_JS: &str = r##"try {
     ].filter(Boolean).join(" ");
   }
 
-  function isVisibleInteractable(el) {
+  function isCheaplyInteractableAttr(el) {
     if (!el || el.tagName !== "INPUT") return false;
     if (el.isConnected === false || el.disabled || el.readOnly || el.hidden) return false;
     const t = (el.type || "text").toLowerCase();
-    if (RE_SKIP_TYPE.test(t)) return false;
+    if (t !== "password" && t !== "email" && t !== "text" && t !== "tel") return false;
     if (el.getAttribute && el.getAttribute("aria-hidden") === "true") return false;
     if (el.closest && el.closest('[hidden], [inert], [aria-hidden="true"]')) return false;
+    return true;
+  }
+
+  function isVisuallyVisible(el) {
     const win = getWin(el);
     let style = null;
     try { style = win.getComputedStyle(el); } catch (_) {}
@@ -1424,6 +1634,10 @@ const AUTOFILL_FILL_BODY_JS: &str = r##"try {
     if (!rect || rect.width < 2 || rect.height < 2) return false;
     if (el.tabIndex < 0 && (rect.right < 0 || rect.bottom < 0 || (style && parseFloat(style.opacity) < 0.05))) return false;
     return true;
+  }
+
+  function isVisibleInteractable(el) {
+    return isCheaplyInteractableAttr(el) && isVisuallyVisible(el);
   }
 
   function isPasswordInput(el) {
@@ -1518,19 +1732,35 @@ const AUTOFILL_FILL_BODY_JS: &str = r##"try {
   }
 
   function collectInputs(rootDoc) {
-    const out = [];
+    const rawPass = [];
+    const rawStrongUser = [];
+    const rawPlainText = [];
     let scanned = 0;
+    let order = 0;
     function walk(root, depth) {
-      if (!root || depth > MAX_DEPTH || out.length >= MAX_INPUTS) return;
+      if (!root || depth > MAX_DEPTH) return;
       try {
         const inputs = root.querySelectorAll("input");
-        for (let i = 0; i < inputs.length && out.length < MAX_INPUTS; i++) {
-          if (isVisibleInteractable(inputs[i])) out.push(inputs[i]);
+        for (let i = 0; i < inputs.length; i++) {
+          const inp = inputs[i];
+          if (!isCheaplyInteractableAttr(inp)) continue;
+          const t = (inp.type || "text").toLowerCase();
+          if (t === "password") {
+            if (rawPass.length < MAX_INPUTS && isPasswordInput(inp)) {
+              rawPass.push({ el: inp, order: order++ });
+            }
+          } else if (!isSearchOrNonLoginInput(inp)) {
+            if (hasStrongUsernameSignal(inp)) {
+              if (rawStrongUser.length < MAX_INPUTS) rawStrongUser.push({ el: inp, order: order++ });
+            } else if (rawPlainText.length < MAX_INPUTS) {
+              rawPlainText.push({ el: inp, order: order++ });
+            }
+          }
         }
       } catch (_) {}
       try {
         const frames = root.querySelectorAll("iframe");
-        for (let i = 0; i < frames.length && out.length < MAX_INPUTS; i++) {
+        for (let i = 0; i < frames.length; i++) {
           try {
             if (frames[i].contentDocument) walk(frames[i].contentDocument, depth + 1);
           } catch (_) {}
@@ -1539,13 +1769,49 @@ const AUTOFILL_FILL_BODY_JS: &str = r##"try {
       try {
         const all = root.querySelectorAll("*");
         const limit = Math.min(all.length, MAX_SHADOW_SCAN - scanned);
-        for (let i = 0; i < limit && out.length < MAX_INPUTS; i++) {
+        for (let i = 0; i < limit; i++) {
           scanned++;
           if (all[i] && all[i].shadowRoot) walk(all[i].shadowRoot, depth + 1);
         }
       } catch (_) {}
     }
     walk(rootDoc, 0);
+    if (rawPass.length === 0 && rawStrongUser.length === 0) return [];
+
+    const visibleEntries = [];
+    const visiblePass = [];
+    for (let i = 0; i < rawPass.length; i++) {
+      if (isVisuallyVisible(rawPass[i].el)) {
+        visiblePass.push(rawPass[i].el);
+        visibleEntries.push(rawPass[i]);
+      }
+    }
+    for (let i = 0; i < rawStrongUser.length; i++) {
+      if (isVisuallyVisible(rawStrongUser[i].el)) {
+        visibleEntries.push(rawStrongUser[i]);
+      }
+    }
+    if (visiblePass.length > 0 && rawPlainText.length > 0) {
+      for (let i = 0; i < rawPlainText.length; i++) {
+        const item = rawPlainText[i];
+        let pairedWithPass = false;
+        for (let j = 0; j < visiblePass.length; j++) {
+          if (sameContainer(item.el, visiblePass[j])) {
+            pairedWithPass = true;
+            break;
+          }
+        }
+        if (pairedWithPass && isVisuallyVisible(item.el)) {
+          visibleEntries.push(item);
+        }
+      }
+    }
+    visibleEntries.sort(function(a, b) { return a.order - b.order; });
+    const out = [];
+    const maxOut = Math.min(visibleEntries.length, MAX_INPUTS);
+    for (let i = 0; i < maxOut; i++) {
+      out.push(visibleEntries[i].el);
+    }
     return out;
   }
 
@@ -2814,6 +3080,8 @@ mod tests {
         assert!(observer.script().contains("__astralisAutofill"));
         assert!(observer.script().contains("shadowRoot"));
         assert!(observer.script().contains("composedPath"));
+        assert!(!observer.script().contains("MutationObserver"));
+        assert!(observer.script().contains("hasLoginCandidate"));
 
         let probe_no_drain = build_autofill_probe_script(false);
         assert!(probe_no_drain.contains("const __drain = false;"));

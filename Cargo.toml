@@ -138,6 +138,10 @@ opt-level = 3
 [profile.dev.package.tikv-jemalloc-sys]
 opt-level = 1
 
+[profile.release]
+opt-level = 3
+lto = "thin"
+
 [profile.checked-release]
 inherits = "release"
 debug-assertions = true

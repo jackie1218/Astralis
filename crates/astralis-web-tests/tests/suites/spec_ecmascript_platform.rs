@@ -3,9 +3,7 @@
 
 use astralis_web_tests::{SpecHarness, SpecSuiteRunner};
 
-#[test]
-fn spec_ecmascript_platform_suite() {
-    let harness = SpecHarness::new();
+pub fn run(harness: &SpecHarness) {
     let mut suite = SpecSuiteRunner::new("spec_ecmascript_platform");
 
     suite.run("ecmascript_es2023_builtins_and_structured_clone", || {

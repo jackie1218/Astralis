@@ -17,9 +17,7 @@
 use astralis_web_tests::{SpecHarness, SpecSuiteRunner};
 use base64::Engine as _;
 
-#[test]
-fn html5_compliance_suite() {
-    let harness = SpecHarness::new();
+pub fn run(harness: &SpecHarness) {
     let mut suite = SpecSuiteRunner::new("html5_compliance");
 
     suite.run("html5_semantic_elements_details_summary_and_dialog", || {

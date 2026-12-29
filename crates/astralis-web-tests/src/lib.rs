@@ -1,11 +1,11 @@
 //! Headless Servo Web-Spec Conformance & Astralis Integration Test Suite.
 //!
 //! Because `ServoBuilder::build()` initializes process-global SpiderMonkey state
-//! (`script::init()`), each integration test binary under `tests/` (`spec_*.rs`
-//! and `*_compliance.rs`) boots a single headless [`SpecHarness`] and runs all
-//! test cases in its domain through [`SpecSuiteRunner`]. Running
-//! `cargo test -p astralis-web-tests` executes all domain binaries in parallel
-//! OS processes with full isolation.
+//! (`script::init()`), the unified integration test binary (`tests/web_spec_suites.rs`)
+//! boots a single headless [`SpecHarness`] and executes all 14 domain suites under
+//! `tests/suites/` sequentially with fresh [`WebView`] instances through
+//! [`SpecSuiteRunner`]. Running `cargo test --release -p astralis-web-tests` links
+//! Servo once and verifies every domain suite.
 
 pub mod harness;
 pub mod server;

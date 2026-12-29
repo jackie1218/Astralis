@@ -3,9 +3,7 @@
 
 use astralis_web_tests::{SpecHarness, SpecSuiteRunner};
 
-#[test]
-fn spec_network_storage_suite() {
-    let harness = SpecHarness::new();
+pub fn run(harness: &SpecHarness) {
     let mut suite = SpecSuiteRunner::new("spec_network_storage");
     let ws_url = harness.server().ws_url();
 

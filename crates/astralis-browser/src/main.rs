@@ -45,8 +45,10 @@ fn main() -> ExitCode {
 
     // 4. Parse CLI flags and initialize logging.
     let cli = CliArgs::parse();
-    let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn"))
-        .try_init();
+    let _ = env_logger::Builder::from_env(
+        env_logger::Env::default().default_filter_or("warn,usvg=error"),
+    )
+    .try_init();
 
     match dispatch(cli) {
         Ok(()) => ExitCode::SUCCESS,

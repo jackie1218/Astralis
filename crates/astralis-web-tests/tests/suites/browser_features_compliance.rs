@@ -12,9 +12,7 @@
 
 use astralis_web_tests::{SpecHarness, SpecSuiteRunner};
 
-#[test]
-fn browser_features_compliance_suite() {
-    let harness = SpecHarness::new();
+pub fn run(harness: &SpecHarness) {
     let mut suite = SpecSuiteRunner::new("browser_features_compliance");
 
     suite.run("thetest_com_environment_and_privacy_matrix", || {

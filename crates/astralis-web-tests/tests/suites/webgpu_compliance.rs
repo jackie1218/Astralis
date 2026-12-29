@@ -55,9 +55,7 @@ fn assert_rgba_near(
     Ok(())
 }
 
-#[test]
-fn webgpu_compliance_suite() {
-    let harness = SpecHarness::new();
+pub fn run(harness: &SpecHarness) {
     let mut suite = SpecSuiteRunner::new("webgpu_compliance");
 
     suite.run("wgsl_abstract_float_math_builtins_compile_and_render", || {

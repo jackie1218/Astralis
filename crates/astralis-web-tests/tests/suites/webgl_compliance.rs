@@ -41,9 +41,7 @@ fn assert_rgba_near(actual: &JsonValue, expected: [u8; 4], tol: i32, label: &str
     Ok(())
 }
 
-#[test]
-fn webgl_compliance_suite() {
-    let harness = SpecHarness::new();
+pub fn run(harness: &SpecHarness) {
     let mut suite = SpecSuiteRunner::new("webgl_compliance");
 
     suite.run("webgl1_context_parameters_clear_scissor_and_readpixels", || {

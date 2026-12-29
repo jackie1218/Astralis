@@ -33,7 +33,7 @@ use astralis_web_tests::{
 };
 use http::{HeaderValue, StatusCode};
 use servo::protocol_handler::{
-    DoneChannel, FetchContext, HttpStatus, ProtocolHandler, ProtocolRegistry, Request,
+    DoneChannel, FetchContext, HttpStatus, ProtocolHandler, Request,
     ResourceFetchTiming, Response, ResponseBody,
 };
 use servo::user_contents::UserStyleSheet;
@@ -48,8 +48,8 @@ fn extension_fixture_dir(name: &str) -> PathBuf {
 }
 
 /// Servo custom [`ProtocolHandler`] serving `chrome-extension://<id>/<path>` via [`ExtensionRegistry`].
-struct ChromeExtensionProtocolHandler {
-    registry: Arc<ExtensionRegistry>,
+pub struct ChromeExtensionProtocolHandler {
+    pub registry: Arc<ExtensionRegistry>,
 }
 
 impl ProtocolHandler for ChromeExtensionProtocolHandler {
@@ -120,18 +120,7 @@ impl ProtocolHandler for ChromeExtensionProtocolHandler {
     }
 }
 
-#[test]
-fn spec_astralis_features_suite() {
-    let ext_registry = Arc::new(ExtensionRegistry::new());
-    let mut protocol_registry = ProtocolRegistry::default();
-    let _ = protocol_registry.register(
-        "chrome-extension",
-        ChromeExtensionProtocolHandler {
-            registry: ext_registry.clone(),
-        },
-    );
-
-    let harness = SpecHarness::new_with_protocol_registry(protocol_registry);
+pub fn run(harness: &SpecHarness, ext_registry: Arc<ExtensionRegistry>) {
     let mut suite = SpecSuiteRunner::new("spec_astralis_features");
 
     // -------------------------------------------------------------------------

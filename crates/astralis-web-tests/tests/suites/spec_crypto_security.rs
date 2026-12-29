@@ -4,9 +4,7 @@
 use astralis_web_tests::{SpecHarness, SpecSuiteRunner};
 use http::StatusCode;
 
-#[test]
-fn spec_crypto_security_suite() {
-    let harness = SpecHarness::new();
+pub fn run(harness: &SpecHarness) {
     let mut suite = SpecSuiteRunner::new("spec_crypto_security");
     let origin_b = harness.server().origin_b();
 

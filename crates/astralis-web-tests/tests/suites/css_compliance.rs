@@ -42,9 +42,7 @@ await Promise.all(imgs.map((img) => {
 await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
 "#;
 
-#[test]
-fn css_compliance_suite() {
-    let harness = SpecHarness::new();
+pub fn run(harness: &SpecHarness) {
     let mut suite = SpecSuiteRunner::new("css_compliance");
 
     // -------------------------------------------------------------------------
