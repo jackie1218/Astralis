@@ -45,6 +45,7 @@ webdriver_server = { package = "servo-webdriver-server", path = "servo/component
 
 # Cryptography & Security (aligned with Servo workspace versions)
 aes = { version = "0.9", features = ["zeroize"] }
+aes-gcm = { version = "0.11", features = ["aes", "alloc", "zeroize"] }
 argon2 = { version = "0.6", features = ["alloc"] }
 blake3 = "1"
 cbc = { version = "0.2", features = ["alloc", "zeroize"] }
@@ -111,6 +112,7 @@ glow = "0.17.0"
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "webp"] }
 keyboard-types = { version = "0.8.3", features = ["serde", "webdriver"] }
 raw-window-handle = "0.6"
+rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal", "wayland"] }
 winit = "0.30.13"
 
 # Keep local dev builds lean on disk & linker memory while preserving backtraces for Astralis crates

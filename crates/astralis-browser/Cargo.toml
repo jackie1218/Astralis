@@ -63,6 +63,7 @@ euclid = { workspace = true }
 glow = { workspace = true }
 keyboard-types = { workspace = true }
 raw-window-handle = { workspace = true }
+rfd = { workspace = true }
 winit = { workspace = true }
 
 # Networking, CLI, persistence & utilities
@@ -80,6 +81,7 @@ image = { workspace = true }
 log = { workspace = true }
 mime_guess = { workspace = true }
 parking_lot = { workspace = true }
+rusqlite = { workspace = true }
 rustls = { workspace = true }
 semver = { workspace = true }
 serde = { workspace = true }

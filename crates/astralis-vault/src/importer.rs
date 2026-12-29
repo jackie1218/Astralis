@@ -1,12 +1,18 @@
 use std::collections::HashMap;
-use std::io::Write;
-use std::path::Path;
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 
 use aes::Aes128;
+use aes_gcm::{AeadInOut, Aes256Gcm, Key as AesGcmKey, KeyInit as AesGcmKeyInit};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use cbc::cipher::block_padding::Pkcs7;
 use cbc::cipher::{BlockModeDecrypt, BlockModeEncrypt, KeyIvInit};
 use cbc::{Decryptor, Encryptor};
 use pbkdf2::pbkdf2_hmac;
+use rand::Rng;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
@@ -14,11 +20,12 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use url::Url;
 use uuid::Uuid;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::{Result, VaultError};
 use crate::format::{
-    PasskeyEntry, PasswordEntry, VAULT_SCHEMA_VERSION, VaultPayload, now_rfc3339,
+    AVAULT_MAGIC, PasskeyEntry, PasswordEntry, VAULT_SCHEMA_VERSION, VaultEnvelope, VaultPayload,
+    now_rfc3339, open_envelope,
 };
 use crate::vault::{Vault, normalize_origin};
 
@@ -28,8 +35,25 @@ const CHROMIUM_LINUX_V10_DEFAULT_SECRET: &str = "peanuts";
 const CHROMIUM_LINUX_ITERATIONS: u32 = 1;
 const CHROMIUM_MACOS_ITERATIONS: u32 = 1003;
 const CHROMIUM_CBC_IV: [u8; 16] = [0x20u8; 16];
+const CHROMIUM_GCM_NONCE_LEN: usize = 12;
+const CHROMIUM_GCM_TAG_LEN: usize = 16;
+/// Legacy pre-Chrome-80 Windows DPAPI blob magic (`dwVersion = 1`, `guidProvider = DF9D8CD0-...`).
+const CHROMIUM_DPAPI_PREFIX: &[u8] = &[0x01, 0x00, 0x00, 0x00, 0xD0, 0x8C, 0x9D, 0xDF];
 /// Seconds between Windows/WebKit epoch (1601-01-01) and Unix epoch (1970-01-01).
 const WEBKIT_TO_UNIX_EPOCH_SECS: i64 = 11_644_473_600;
+
+/// Supported Chromium-family desktop browsers for OS keyring / `Local State` key lookup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ChromiumBrowserBrand {
+    Chrome,
+    ChromeBeta,
+    ChromeCanary,
+    Chromium,
+    Brave,
+    Edge,
+    Vivaldi,
+    Opera,
+}
 
 /// Supported browser & password-manager import formats.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -53,6 +77,8 @@ pub enum ImportFormat {
     ChromiumSqlite,
     /// Astralis canonical vault JSON (`VaultPayload`).
     AstralisJson,
+    /// Encrypted Astralis `.avault` v1 vault envelope (`AVAULT1`).
+    AstralisAvault,
 }
 
 /// Strategy applied when an imported credential matches an existing entry (same origin & username).
@@ -68,7 +94,7 @@ pub enum ImportConflictPolicy {
 }
 
 /// Options controlling browser credential import behavior and Chromium decryption keys.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct ImportOptions {
     /// Expected input format (or [`ImportFormat::Auto`] to auto-detect).
     pub format: ImportFormat,
@@ -80,16 +106,53 @@ pub struct ImportOptions {
     pub chromium_v10_secret: Option<String>,
     /// Optional secret for Chromium macOS `v10` passwords (PBKDF2 1003 iterations).
     pub chromium_macos_secret: Option<String>,
+    /// Optional passphrase for decrypting an encrypted Astralis `.avault` v1 file.
+    pub avault_passphrase: Option<Zeroizing<String>>,
+    /// Optional 32-byte AES-256-GCM key unwrapped from Windows Chromium `Local State` via DPAPI.
+    pub chromium_windows_aes_key: Option<Zeroizing<[u8; 32]>>,
+}
+
+impl fmt::Debug for ImportOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ImportOptions")
+            .field("format", &self.format)
+            .field("conflict_policy", &self.conflict_policy)
+            .field(
+                "chromium_v11_secret",
+                &self.chromium_v11_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "chromium_v10_secret",
+                &self.chromium_v10_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "chromium_macos_secret",
+                &self.chromium_macos_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "avault_passphrase",
+                &self.avault_passphrase.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "chromium_windows_aes_key",
+                &self.chromium_windows_aes_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 /// Summary report returned after importing credentials into a [`Vault`].
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ImportReport {
     pub format_detected: ImportFormat,
     pub imported: usize,
     pub updated: usize,
     pub skipped: usize,
     pub failed: usize,
+    #[serde(default)]
+    pub locked_app_bound: usize,
+    #[serde(default)]
+    pub locked_keyring: usize,
     pub warnings: Vec<String>,
 }
 
@@ -97,11 +160,7 @@ impl ImportReport {
     fn new(format_detected: ImportFormat) -> Self {
         Self {
             format_detected,
-            imported: 0,
-            updated: 0,
-            skipped: 0,
-            failed: 0,
-            warnings: Vec::new(),
+            ..Self::default()
         }
     }
 }
@@ -123,6 +182,12 @@ pub fn detect_format(data: &[u8]) -> Result<ImportFormat> {
     if trimmed.starts_with('{') {
         let value: serde_json::Value = serde_json::from_str(trimmed)?;
         if let Some(obj) = value.as_object() {
+            if obj.get("magic").and_then(serde_json::Value::as_str) == Some(AVAULT_MAGIC)
+                && obj.contains_key("ciphertext_b64")
+                && obj.contains_key("kdf")
+            {
+                return Ok(ImportFormat::AstralisAvault);
+            }
             if obj.contains_key("schema_version")
                 && (obj.contains_key("passwords") || obj.contains_key("passkeys"))
             {
@@ -145,11 +210,7 @@ pub fn detect_format(data: &[u8]) -> Result<ImportFormat> {
         .has_headers(true)
         .flexible(true)
         .from_reader(trimmed.as_bytes());
-    let headers: Vec<String> = rdr
-        .headers()?
-        .iter()
-        .map(|h| h.trim().to_ascii_lowercase())
-        .collect();
+    let headers: Vec<String> = rdr.headers()?.iter().map(normalize_header).collect();
 
     let has = |col: &str| headers.iter().any(|h| h == col);
 
@@ -159,7 +220,9 @@ pub fn detect_format(data: &[u8]) -> Result<ImportFormat> {
     if has("httprealm") || has("formactionorigin") || has("timepasswordchanged") {
         return Ok(ImportFormat::FirefoxCsv);
     }
-    if has("otpauth") || (has("title") && has("url") && has("username") && has("password")) {
+    if has("otpauth")
+        || (!has("name") && has("title") && has("url") && has("username") && has("password"))
+    {
         return Ok(ImportFormat::SafariCsv);
     }
     if has("url") && has("username") && has("password") {
@@ -173,13 +236,31 @@ pub fn detect_format(data: &[u8]) -> Result<ImportFormat> {
 }
 
 /// Imports credentials from a file on disk into `vault`.
+///
+/// For Chromium SQLite databases (`Login Data`), automatically uses [`import_chromium_sqlite_path`]
+/// so active WAL sidecar files (`-wal`/`-shm`) are replayed cleanly in an isolated, wiped temp copy.
 pub fn import_file(
     vault: &mut Vault,
     path: impl AsRef<Path>,
     options: &ImportOptions,
 ) -> Result<ImportReport> {
-    let data = std::fs::read(path.as_ref())?;
+    let path = path.as_ref();
+    if matches!(
+        options.format,
+        ImportFormat::Auto | ImportFormat::ChromiumSqlite
+    ) && file_starts_with_sqlite_magic(path)?
+    {
+        return import_chromium_sqlite_path(vault, path, options);
+    }
+    let data = fs::read(path)?;
     import_bytes(vault, &data, options)
+}
+
+fn file_starts_with_sqlite_magic(path: &Path) -> Result<bool> {
+    let mut file = File::open(path)?;
+    let mut header = [0u8; 16];
+    let n = file.read(&mut header)?;
+    Ok(n == SQLITE_HEADER_MAGIC.len() && header == SQLITE_HEADER_MAGIC)
 }
 
 /// Imports credentials from raw bytes into `vault` using the specified [`ImportOptions`].
@@ -205,6 +286,7 @@ pub fn import_bytes(
         ImportFormat::BitwardenCsv => import_bitwarden_csv(vault, data, options.conflict_policy),
         ImportFormat::ChromiumSqlite => import_chromium_sqlite(vault, data, options),
         ImportFormat::AstralisJson => import_astralis_json(vault, data, options.conflict_policy),
+        ImportFormat::AstralisAvault => import_astralis_avault(vault, data, options),
     }
 }
 
@@ -223,6 +305,42 @@ pub fn encrypt_chromium_v11_linux(plaintext: &str, secret: &str) -> Vec<u8> {
     encrypt_chromium_prefixed(b"v11", plaintext.as_bytes(), secret, CHROMIUM_LINUX_ITERATIONS)
 }
 
+/// Encrypts a plaintext password using Windows Chromium `v10` AES-256-GCM
+/// (`b"v10" || 12-byte random nonce || ciphertext || 16-byte GCM tag`).
+pub fn encrypt_chromium_v10_windows_aes_gcm(plaintext: &str, key: &[u8; 32]) -> Result<Vec<u8>> {
+    encrypt_chromium_windows_aes_gcm_prefixed(b"v10", plaintext.as_bytes(), key)
+}
+
+/// Encrypts a plaintext password using Windows Chromium `v11` AES-256-GCM
+/// (`b"v11" || 12-byte random nonce || ciphertext || 16-byte GCM tag`).
+pub fn encrypt_chromium_v11_windows_aes_gcm(plaintext: &str, key: &[u8; 32]) -> Result<Vec<u8>> {
+    encrypt_chromium_windows_aes_gcm_prefixed(b"v11", plaintext.as_bytes(), key)
+}
+
+fn encrypt_chromium_windows_aes_gcm_prefixed(
+    prefix: &[u8; 3],
+    plaintext: &[u8],
+    key: &[u8; 32],
+) -> Result<Vec<u8>> {
+    let mut nonce_bytes = [0u8; CHROMIUM_GCM_NONCE_LEN];
+    rand::rng().fill_bytes(&mut nonce_bytes);
+
+    let key_arr: AesGcmKey<Aes256Gcm> = (*key).into();
+    let cipher = Aes256Gcm::new(&key_arr);
+    let nonce = nonce_bytes.into();
+
+    let mut ct = plaintext.to_vec();
+    cipher
+        .encrypt_in_place(&nonce, b"", &mut ct)
+        .map_err(|_| VaultError::Crypto("Chromium AES-256-GCM encryption failed".into()))?;
+
+    let mut out = Vec::with_capacity(prefix.len() + CHROMIUM_GCM_NONCE_LEN + ct.len());
+    out.extend_from_slice(prefix);
+    out.extend_from_slice(&nonce_bytes);
+    out.extend_from_slice(&ct);
+    Ok(out)
+}
+
 fn encrypt_chromium_prefixed(
     prefix: &[u8; 3],
     plaintext: &[u8],
@@ -239,61 +357,477 @@ fn encrypt_chromium_prefixed(
     out
 }
 
+/// Extracts the raw Windows DPAPI ciphertext blob from a Chromium `Local State` JSON file's
+/// `os_crypt.encrypted_key` field (stripping the leading `"DPAPI"` prefix).
+///
+/// Returns `Ok(None)` if `os_crypt.encrypted_key` is absent, empty, or does not carry a `DPAPI` prefix.
+pub fn extract_chromium_local_state_dpapi_blob(local_state_bytes: &[u8]) -> Result<Option<Vec<u8>>> {
+    let text = strip_bom(local_state_bytes)?;
+    let value: serde_json::Value = serde_json::from_str(text)?;
+    let Some(encoded) = value
+        .get("os_crypt")
+        .and_then(|v| v.get("encrypted_key"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    let decoded = BASE64_STANDARD
+        .decode(encoded)
+        .map_err(|e| VaultError::Base64(format!("invalid os_crypt.encrypted_key base64: {e}")))?;
+    let Some(dpapi_blob) = decoded.strip_prefix(b"DPAPI") else {
+        return Ok(None);
+    };
+    if dpapi_blob.is_empty() {
+        return Err(VaultError::InvalidFormat(
+            "Chromium Local State DPAPI key blob is empty".into(),
+        ));
+    }
+    Ok(Some(dpapi_blob.to_vec()))
+}
+
+/// Returns `true` if a Chromium `Local State` JSON file contains a Windows App-Bound Encryption key
+/// (`os_crypt.app_bound_encrypted_key` starting with the `"APPB"` magic prefix after base64 decoding).
+pub fn local_state_has_app_bound_key(local_state_bytes: &[u8]) -> bool {
+    let Ok(text) = strip_bom(local_state_bytes) else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+        return false;
+    };
+    let Some(encoded) = value
+        .get("os_crypt")
+        .and_then(|v| v.get("app_bound_encrypted_key"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    BASE64_STANDARD
+        .decode(encoded)
+        .is_ok_and(|decoded| decoded.starts_with(b"APPB"))
+}
+
+/// Resolves OS-native Chromium decryption keys into [`ImportOptions`] for the given browser brand
+/// and user-data directory.
+///
+/// - **Linux**: Queries Freedesktop Secret Service over D-Bus for Chromium's `v11` master secret.
+/// - **macOS**: Queries Apple Keychain for the brand's `<Browser> Safe Storage` password.
+/// - **Windows**: Reads `<user_data_dir>/Local State`, extracts the DPAPI blob, and unwraps the
+///   32-byte AES-256-GCM key via Win32 `CryptUnprotectData` (`CRYPTPROTECT_UI_FORBIDDEN`).
+///
+/// Note: Only invoke this when the user explicitly initiates password import, as querying OS
+/// keyrings on desktop platforms may prompt the user to unlock their keyring.
+pub fn resolve_chromium_import_options(
+    brand: ChromiumBrowserBrand,
+    user_data_dir: &Path,
+) -> ImportOptions {
+    let mut options = ImportOptions::default();
+
+    #[cfg(target_os = "linux")]
+    {
+        let _ = user_data_dir;
+        options.chromium_v11_secret = linux_chromium_secret_service_lookup(brand);
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = user_data_dir;
+        options.chromium_macos_secret = macos_chromium_keychain_lookup(brand);
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let _ = brand;
+        options.chromium_windows_aes_key = windows_chromium_local_state_key_lookup(user_data_dir);
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (brand, user_data_dir);
+    }
+
+    options
+}
+
+#[cfg(target_os = "linux")]
+fn linux_chromium_secret_service_lookup(brand: ChromiumBrowserBrand) -> Option<String> {
+    use std::time::Duration;
+
+    use dbus_secret_service::{EncryptionType, SecretService};
+
+    let (app_ids, label_hint): (&[&str], &str) = match brand {
+        ChromiumBrowserBrand::Chrome => (&["chrome", "google-chrome"], "chrome safe storage"),
+        ChromiumBrowserBrand::ChromeBeta => (
+            &["chrome", "google-chrome-beta", "chrome-beta"],
+            "chrome safe storage",
+        ),
+        ChromiumBrowserBrand::ChromeCanary => (
+            &["chrome", "google-chrome-unstable", "chrome-canary"],
+            "chrome safe storage",
+        ),
+        ChromiumBrowserBrand::Chromium => {
+            (&["chromium", "chromium-browser"], "chromium safe storage")
+        },
+        ChromiumBrowserBrand::Brave => (&["brave", "brave-browser"], "brave safe storage"),
+        ChromiumBrowserBrand::Edge => (&["microsoft-edge", "edge"], "microsoft edge safe storage"),
+        ChromiumBrowserBrand::Vivaldi => (&["vivaldi", "vivaldi-stable"], "vivaldi safe storage"),
+        ChromiumBrowserBrand::Opera => (&["opera"], "opera safe storage"),
+    };
+
+    let timeout = Duration::from_secs(3);
+    let ss = SecretService::connect_with_connection_timeout(EncryptionType::Dh, timeout)
+        .or_else(|_| SecretService::connect_with_connection_timeout(EncryptionType::Plain, timeout))
+        .ok()?;
+
+    let extract_from_items =
+        |items: &dbus_secret_service::SearchItemsResult<dbus_secret_service::Item<'_>>,
+         require_safe_storage_label: bool|
+         -> Option<String> {
+            let try_item = |item: &dbus_secret_service::Item<'_>, unlock: bool| -> Option<String> {
+                if require_safe_storage_label {
+                    let label = item.get_label().ok()?.to_ascii_lowercase();
+                    if !label.contains("safe storage") && !label.contains(label_hint) {
+                        return None;
+                    }
+                }
+                if unlock {
+                    let _ = item.unlock();
+                }
+                let secret_bytes = Zeroizing::new(item.get_secret().ok()?);
+                if secret_bytes.is_empty() {
+                    return None;
+                }
+                String::from_utf8(secret_bytes.to_vec()).ok()
+            };
+
+            for item in &items.unlocked {
+                if let Some(secret) = try_item(item, false) {
+                    return Some(secret);
+                }
+            }
+            for item in &items.locked {
+                if let Some(secret) = try_item(item, true) {
+                    return Some(secret);
+                }
+            }
+            None
+        };
+
+    // Primary Chromium libsecret schema lookup.
+    for &app_id in app_ids {
+        let query = HashMap::from([
+            ("xdg:schema", "chrome_libsecret_os_crypt_password_v2"),
+            ("application", app_id),
+        ]);
+        if let Ok(results) = ss.search_items(query)
+            && let Some(secret) = extract_from_items(&results, false)
+        {
+            return Some(secret);
+        }
+    }
+
+    // Fallback lookup by `application` attribute with Safe Storage label verification.
+    for &app_id in app_ids {
+        let query = HashMap::from([("application", app_id)]);
+        if let Ok(results) = ss.search_items(query)
+            && let Some(secret) = extract_from_items(&results, true)
+        {
+            return Some(secret);
+        }
+    }
+
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn macos_chromium_keychain_lookup(brand: ChromiumBrowserBrand) -> Option<String> {
+    let candidates: &[(&str, &str)] = match brand {
+        ChromiumBrowserBrand::Chrome => &[("Chrome Safe Storage", "Chrome")],
+        ChromiumBrowserBrand::ChromeBeta => &[
+            ("Chrome Safe Storage", "Chrome"),
+            ("Chrome Beta Safe Storage", "Chrome Beta"),
+        ],
+        ChromiumBrowserBrand::ChromeCanary => &[
+            ("Chrome Canary Safe Storage", "Chrome Canary"),
+            ("Chrome Canary Safe Storage", "Chrome"),
+            ("Chrome Safe Storage", "Chrome"),
+        ],
+        ChromiumBrowserBrand::Chromium => &[("Chromium Safe Storage", "Chromium")],
+        ChromiumBrowserBrand::Brave => &[("Brave Safe Storage", "Brave")],
+        ChromiumBrowserBrand::Edge => &[("Microsoft Edge Safe Storage", "Microsoft Edge")],
+        ChromiumBrowserBrand::Vivaldi => &[("Vivaldi Safe Storage", "Vivaldi")],
+        ChromiumBrowserBrand::Opera => &[("Opera Safe Storage", "Opera")],
+    };
+
+    for &(service, account) in candidates {
+        let Ok(entry) = keyring::Entry::new(service, account) else {
+            continue;
+        };
+        match entry.get_password() {
+            Ok(secret) if !secret.is_empty() => return Some(secret),
+            Err(keyring::Error::BadEncoding(raw)) if !raw.is_empty() => {
+                let raw = Zeroizing::new(raw);
+                if let Ok(secret) = String::from_utf8(raw.to_vec()) {
+                    return Some(secret);
+                }
+            },
+            _ => {},
+        }
+    }
+
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn windows_chromium_local_state_key_lookup(user_data_dir: &Path) -> Option<Zeroizing<[u8; 32]>> {
+    let local_state_path = user_data_dir.join("Local State");
+    let bytes = fs::read(local_state_path).ok()?;
+    let dpapi_blob = extract_chromium_local_state_dpapi_blob(&bytes).ok()??;
+    let raw_key = windows_dpapi_unprotect(&dpapi_blob).ok()?;
+    if raw_key.len() != 32 {
+        return None;
+    }
+    let mut key = Zeroizing::new([0u8; 32]);
+    key.copy_from_slice(&raw_key);
+    Some(key)
+}
+
+#[cfg(target_os = "windows")]
+fn windows_dpapi_unprotect(blob: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    #[repr(C)]
+    struct DataBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+
+    #[link(name = "crypt32")]
+    unsafe extern "system" {
+        fn CryptUnprotectData(
+            p_data_in: *const DataBlob,
+            ppsz_data_descr: *mut *mut u16,
+            p_optional_entropy: *const DataBlob,
+            pv_reserved: *mut c_void,
+            p_prompt_struct: *mut c_void,
+            dw_flags: u32,
+            p_data_out: *mut DataBlob,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+    }
+
+    let cb_data = u32::try_from(blob.len())
+        .map_err(|_| VaultError::Crypto("DPAPI blob exceeds maximum Win32 buffer size".into()))?;
+    if cb_data == 0 {
+        return Ok(Zeroizing::new(Vec::new()));
+    }
+
+    let mut input_copy = Zeroizing::new(blob.to_vec());
+    let data_in = DataBlob {
+        cb_data,
+        pb_data: input_copy.as_mut_ptr(),
+    };
+    let mut data_out = DataBlob {
+        cb_data: 0,
+        pb_data: ptr::null_mut(),
+    };
+
+    // SAFETY: `data_in` references a valid byte slice for the call duration, `data_out` is a
+    // stack-allocated out-parameter, and `CRYPTPROTECT_UI_FORBIDDEN` suppresses UI prompts.
+    let ok = unsafe {
+        CryptUnprotectData(
+            &data_in,
+            ptr::null_mut(),
+            ptr::null(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut data_out,
+        )
+    };
+
+    if ok == 0 {
+        return Err(VaultError::KeyringLocked(
+            "Windows DPAPI CryptUnprotectData failed (wrong user session or locked credentials)"
+                .into(),
+        ));
+    }
+
+    if data_out.pb_data.is_null() {
+        return Ok(Zeroizing::new(Vec::new()));
+    }
+
+    let out_len = data_out.cb_data as usize;
+    // SAFETY: On success, `CryptUnprotectData` allocates `out_len` bytes via `LocalAlloc` at
+    // `data_out.pb_data` which must be freed via `LocalFree`. We copy into a `Zeroizing` buffer,
+    // zeroize the Win32 allocation in place, and free it.
+    let result = unsafe {
+        let slice = std::slice::from_raw_parts_mut(data_out.pb_data, out_len);
+        let copied = Zeroizing::new(slice.to_vec());
+        slice.zeroize();
+        LocalFree(data_out.pb_data.cast::<c_void>());
+        copied
+    };
+
+    Ok(result)
+}
+
 /// Decrypts a Chromium `password_value` SQLite BLOB.
 ///
 /// Supports:
-/// - Plaintext UTF-8 passwords (no `v10`/`v11` prefix)
+/// - Plaintext UTF-8 passwords (no `v10`/`v11`/`v20`/DPAPI prefix)
+/// - Windows `v10`/`v11` AES-256-GCM (`options.chromium_windows_aes_key`)
+/// - Windows `v20` App-Bound Encryption detection (`Err(VaultError::AppBoundEncrypted)`)
+/// - Windows legacy pre-Chrome-80 DPAPI blobs (`01 00 00 00 D0 8C 9D DF`, on Windows)
+/// - macOS `v10` (`options.chromium_macos_secret`, 1003 PBKDF2-HMAC-SHA1 iterations)
 /// - Linux `v10` (`peanuts` or `options.chromium_v10_secret`, 1 PBKDF2-HMAC-SHA1 iteration)
 /// - Linux `v11` (`options.chromium_v11_secret`, 1 PBKDF2-HMAC-SHA1 iteration)
-/// - macOS `v10` (`options.chromium_macos_secret`, 1003 PBKDF2-HMAC-SHA1 iterations)
 pub fn decrypt_chromium_password(blob: &[u8], options: &ImportOptions) -> Result<String> {
     if blob.is_empty() {
         return Ok(String::new());
     }
 
-    if let Some(ciphertext) = blob.strip_prefix(b"v10") {
+    if blob.starts_with(b"v20") {
+        return Err(VaultError::AppBoundEncrypted);
+    }
+
+    if let Some(payload) = blob.strip_prefix(b"v10") {
+        // 1. Windows AES-256-GCM (authenticated AEAD — zero false positives).
+        if let Some(ref win_key) = options.chromium_windows_aes_key {
+            if payload.len() >= CHROMIUM_GCM_NONCE_LEN + CHROMIUM_GCM_TAG_LEN
+                && let Ok(plain) = decrypt_chromium_aes256_gcm(payload, win_key)
+            {
+                return Ok(plain);
+            }
+            if options.chromium_macos_secret.is_none() && options.chromium_v10_secret.is_none() {
+                return Err(VaultError::Crypto(
+                    "failed to decrypt Chromium v10 password with Windows AES-256-GCM key".into(),
+                ));
+            }
+        }
+
+        // 2. macOS v10 (1003 PBKDF2-HMAC-SHA1 iterations) before Linux peanuts fallback.
+        if let Some(mac_secret) = options.chromium_macos_secret.as_deref()
+            && let Ok(plain) =
+                decrypt_chromium_aes128_cbc(payload, mac_secret, CHROMIUM_MACOS_ITERATIONS)
+        {
+            return Ok(plain);
+        }
+
+        // 3. Linux v10 ("peanuts" or explicit v10 secret, 1 iteration).
         let v10_secret = options
             .chromium_v10_secret
             .as_deref()
             .unwrap_or(CHROMIUM_LINUX_V10_DEFAULT_SECRET);
         if let Ok(plain) =
-            decrypt_chromium_aes128_cbc(ciphertext, v10_secret, CHROMIUM_LINUX_ITERATIONS)
+            decrypt_chromium_aes128_cbc(payload, v10_secret, CHROMIUM_LINUX_ITERATIONS)
         {
             return Ok(plain);
         }
-        if let Some(mac_secret) = options.chromium_macos_secret.as_deref()
-            && let Ok(plain) =
-                decrypt_chromium_aes128_cbc(ciphertext, mac_secret, CHROMIUM_MACOS_ITERATIONS)
+
+        if options.chromium_windows_aes_key.is_none()
+            && options.chromium_macos_secret.is_none()
+            && options.chromium_v10_secret.is_none()
         {
-            return Ok(plain);
+            return Err(VaultError::KeyringLocked(
+                "Chromium v10 password requires OS keyring or Local State decryption key".into(),
+            ));
         }
+
         return Err(VaultError::Crypto(
             "failed to decrypt Chromium v10 password blob".into(),
         ));
     }
 
-    if let Some(ciphertext) = blob.strip_prefix(b"v11") {
-        if let Some(v11_secret) = options.chromium_v11_secret.as_deref() {
-            return decrypt_chromium_aes128_cbc(ciphertext, v11_secret, CHROMIUM_LINUX_ITERATIONS);
+    if let Some(payload) = blob.strip_prefix(b"v11") {
+        // 1. Windows AES-256-GCM if supplied (v11 prefix).
+        if let Some(ref win_key) = options.chromium_windows_aes_key {
+            if payload.len() >= CHROMIUM_GCM_NONCE_LEN + CHROMIUM_GCM_TAG_LEN
+                && let Ok(plain) = decrypt_chromium_aes256_gcm(payload, win_key)
+            {
+                return Ok(plain);
+            }
+            if options.chromium_v11_secret.is_none() {
+                return Err(VaultError::Crypto(
+                    "failed to decrypt Chromium v11 password with Windows AES-256-GCM key".into(),
+                ));
+            }
         }
-        // Attempt fallback with default Linux key if no custom v11 secret was provided.
+
+        // 2. Linux v11 secret from Secret Service.
+        if let Some(v11_secret) = options.chromium_v11_secret.as_deref() {
+            return decrypt_chromium_aes128_cbc(payload, v11_secret, CHROMIUM_LINUX_ITERATIONS);
+        }
+
+        // 3. Fallback with default Linux key if no custom v11 secret was provided.
         if let Ok(plain) = decrypt_chromium_aes128_cbc(
-            ciphertext,
+            payload,
             CHROMIUM_LINUX_V10_DEFAULT_SECRET,
             CHROMIUM_LINUX_ITERATIONS,
         ) {
             return Ok(plain);
         }
-        return Err(VaultError::Crypto(
+
+        return Err(VaultError::KeyringLocked(
             "Chromium v11 password requires chromium_v11_secret from OS Secret Service".into(),
         ));
     }
 
+    if blob.starts_with(CHROMIUM_DPAPI_PREFIX) {
+        #[cfg(target_os = "windows")]
+        {
+            let plain_bytes = windows_dpapi_unprotect(blob)?;
+            return String::from_utf8(plain_bytes.to_vec()).map_err(|_| {
+                VaultError::Crypto("decrypted Windows DPAPI password is not valid UTF-8".into())
+            });
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            return Err(VaultError::KeyringLocked(
+                "legacy Windows DPAPI-encrypted password requires the originating Windows account"
+                    .into(),
+            ));
+        }
+    }
+
     String::from_utf8(blob.to_vec()).map_err(|_| {
         VaultError::Crypto(
-            "unrecognized encrypted Chromium password blob (not plaintext, v10, or v11)".into(),
+            "unrecognized encrypted Chromium password blob (not plaintext, v10, v11, v20, or DPAPI)"
+                .into(),
         )
     })
+}
+
+fn decrypt_chromium_aes256_gcm(payload: &[u8], key: &[u8; 32]) -> Result<String> {
+    if payload.len() < CHROMIUM_GCM_NONCE_LEN + CHROMIUM_GCM_TAG_LEN {
+        return Err(VaultError::Crypto(
+            "invalid AES-256-GCM ciphertext length".into(),
+        ));
+    }
+    let nonce_bytes: [u8; CHROMIUM_GCM_NONCE_LEN] = payload[..CHROMIUM_GCM_NONCE_LEN]
+        .try_into()
+        .map_err(|_| VaultError::Crypto("invalid AES-256-GCM nonce length".into()))?;
+    let key_arr: AesGcmKey<Aes256Gcm> = (*key).into();
+    let cipher = Aes256Gcm::new(&key_arr);
+    let nonce = nonce_bytes.into();
+
+    let mut plain_bytes = Zeroizing::new(payload[CHROMIUM_GCM_NONCE_LEN..].to_vec());
+    cipher
+        .decrypt_in_place(&nonce, b"", &mut *plain_bytes)
+        .map_err(|_| VaultError::Crypto("AES-256-GCM authentication/key error".into()))?;
+
+    String::from_utf8(plain_bytes.to_vec())
+        .map_err(|_| VaultError::Crypto("decrypted Chromium password is not valid UTF-8".into()))
 }
 
 fn decrypt_chromium_aes128_cbc(ciphertext: &[u8], secret: &str, iterations: u32) -> Result<String> {
@@ -321,14 +855,22 @@ fn decrypt_chromium_aes128_cbc(ciphertext: &[u8], secret: &str, iterations: u32)
 fn strip_bom(data: &[u8]) -> Result<&str> {
     let s = std::str::from_utf8(data)
         .map_err(|e| VaultError::InvalidFormat(format!("import data is not valid UTF-8: {e}")))?;
-    Ok(s.trim_start_matches('\u{feff}'))
+    Ok(s.trim_start_matches('\u{feff}').trim_start())
+}
+
+fn normalize_header(header: &str) -> String {
+    header
+        .trim()
+        .trim_start_matches('\u{feff}')
+        .trim()
+        .to_ascii_lowercase()
 }
 
 fn header_index_map(headers: &csv::StringRecord) -> HashMap<String, usize> {
     headers
         .iter()
         .enumerate()
-        .map(|(i, h)| (h.trim().to_ascii_lowercase(), i))
+        .map(|(i, h)| (normalize_header(h), i))
         .collect()
 }
 
@@ -341,7 +883,26 @@ fn get_col<'a>(
         if let Some(&idx) = map.get(*name)
             && let Some(val) = record.get(idx)
         {
-            return val.trim();
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return trimmed;
+            }
+        }
+    }
+    ""
+}
+
+fn get_col_raw<'a>(
+    record: &'a csv::StringRecord,
+    map: &HashMap<String, usize>,
+    names: &[&str],
+) -> &'a str {
+    for name in names {
+        if let Some(&idx) = map.get(*name)
+            && let Some(val) = record.get(idx)
+            && !val.is_empty()
+        {
+            return val;
         }
     }
     ""
@@ -373,10 +934,10 @@ fn import_chrome_csv(
         };
 
         let url = get_col(&record, &map, &["url"]);
-        let username = get_col(&record, &map, &["username"]);
-        let password = get_col(&record, &map, &["password"]);
+        let username = get_col_raw(&record, &map, &["username"]);
+        let password = get_col_raw(&record, &map, &["password"]);
         let title = get_col(&record, &map, &["name", "title"]);
-        let notes = get_col(&record, &map, &["note", "notes"]);
+        let notes = get_col_raw(&record, &map, &["note", "notes"]);
 
         if url.is_empty() && username.is_empty() && password.is_empty() {
             report.skipped += 1;
@@ -426,8 +987,8 @@ fn import_firefox_csv(
         };
 
         let url = get_col(&record, &map, &["url", "formactionorigin"]);
-        let username = get_col(&record, &map, &["username"]);
-        let password = get_col(&record, &map, &["password"]);
+        let username = get_col_raw(&record, &map, &["username"]);
+        let password = get_col_raw(&record, &map, &["password"]);
         let created = parse_unix_millis_rfc3339(get_col(&record, &map, &["timecreated"]));
         let updated = parse_unix_millis_rfc3339(get_col(&record, &map, &["timepasswordchanged"]));
 
@@ -503,6 +1064,7 @@ fn import_firefox_logins_json(
         let Some(password) = login.password else {
             if login.encrypted_password.is_some() || login.encrypted_username.is_some() {
                 report.failed += 1;
+                report.locked_keyring += 1;
                 report.warnings.push(format!(
                     "Firefox logins.json entry {} ({}) is NSS-encrypted; export plaintext CSV from Firefox Lockwise or decrypt with key4.db first",
                     idx + 1,
@@ -560,11 +1122,11 @@ fn import_safari_csv(
             },
         };
 
-        let title = get_col(&record, &map, &["title"]);
+        let title = get_col(&record, &map, &["title", "name"]);
         let url = get_col(&record, &map, &["url"]);
-        let username = get_col(&record, &map, &["username"]);
-        let password = get_col(&record, &map, &["password"]);
-        let notes = get_col(&record, &map, &["notes"]);
+        let username = get_col_raw(&record, &map, &["username"]);
+        let password = get_col_raw(&record, &map, &["password"]);
+        let notes = get_col_raw(&record, &map, &["notes", "note"]);
         let otp_raw = get_col(&record, &map, &["otpauth"]);
         let totp_secret = extract_totp_secret(otp_raw);
 
@@ -748,7 +1310,7 @@ fn import_bitwarden_csv(
 
         let folder = get_col(&record, &map, &["folder"]);
         let name = get_col(&record, &map, &["name"]);
-        let notes = get_col(&record, &map, &["notes"]);
+        let notes = get_col_raw(&record, &map, &["notes"]);
         let uri_raw = get_col(&record, &map, &["login_uri"]);
         // Bitwarden CSV separates multiple URIs by commas or newlines; use the first non-empty URI.
         let url = uri_raw
@@ -756,8 +1318,8 @@ fn import_bitwarden_csv(
             .map(str::trim)
             .find(|s| !s.is_empty())
             .unwrap_or("");
-        let username = get_col(&record, &map, &["login_username"]);
-        let password = get_col(&record, &map, &["login_password"]);
+        let username = get_col_raw(&record, &map, &["login_username"]);
+        let password = get_col_raw(&record, &map, &["login_password"]);
         let totp_secret = extract_totp_secret(get_col(&record, &map, &["login_totp"]));
         let tags = if folder.is_empty() {
             Vec::new()
@@ -787,26 +1349,202 @@ fn import_bitwarden_csv(
     Ok(report)
 }
 
+fn sqlite_sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn make_file_writable_restricted(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    {
+        #[allow(clippy::permissions_set_readonly_false)]
+        {
+            let mut perms = fs::metadata(path)?.permissions();
+            if perms.readonly() {
+                perms.set_readonly(false);
+                fs::set_permissions(path, perms)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn secure_wipe_file(path: &Path) {
+    if !path.is_file() {
+        return;
+    }
+    let _ = make_file_writable_restricted(path);
+    if let Ok(mut file) = OpenOptions::new().write(true).open(path)
+        && let Ok(meta) = file.metadata()
+    {
+        let mut remaining = meta.len();
+        let zeros = [0u8; 8192];
+        while remaining > 0 {
+            let chunk = remaining.min(zeros.len() as u64) as usize;
+            if file.write_all(&zeros[..chunk]).is_err() {
+                break;
+            }
+            remaining -= chunk as u64;
+        }
+        let _ = file.flush();
+        let _ = file.sync_all();
+    }
+    let _ = fs::remove_file(path);
+}
+
+/// RAII temporary copy of a Chromium SQLite database (plus optional `-wal`/`-shm` sidecars)
+/// inside a `0700` temp directory that zero-overwrites and unlinks every copied file on drop.
+struct SecureSqliteTempCopy {
+    dir: tempfile::TempDir,
+    db_path: PathBuf,
+}
+
+impl SecureSqliteTempCopy {
+    fn create_temp_dir(parent: Option<&Path>) -> Result<tempfile::TempDir> {
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("astralis-vault-sqlite-");
+        let dir = match parent {
+            Some(p) => builder.tempdir_in(p)?,
+            None => builder.tempdir()?,
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(dir)
+    }
+
+    fn from_path_in(db_path: &Path, parent: Option<&Path>) -> Result<Self> {
+        let dir = Self::create_temp_dir(parent)?;
+        let copied_db = dir.path().join("login_data.sqlite");
+
+        fs::copy(db_path, &copied_db)?;
+        make_file_writable_restricted(&copied_db)?;
+
+        let guard = Self {
+            dir,
+            db_path: copied_db,
+        };
+
+        if !file_starts_with_sqlite_magic(&guard.db_path)? {
+            return Err(VaultError::InvalidFormat(
+                "input is not a valid SQLite 3 database".into(),
+            ));
+        }
+
+        for suffix in ["-wal", "-shm"] {
+            let src = sqlite_sidecar_path(db_path, suffix);
+            if src.is_file() {
+                let dst = sqlite_sidecar_path(&guard.db_path, suffix);
+                match fs::copy(&src, &dst) {
+                    Ok(_) => {
+                        let _ = make_file_writable_restricted(&dst);
+                    },
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
+                    Err(e) => return Err(VaultError::Io(e)),
+                }
+            }
+        }
+
+        Ok(guard)
+    }
+
+    fn from_bytes(data: &[u8]) -> Result<Self> {
+        if !data.starts_with(SQLITE_HEADER_MAGIC) {
+            return Err(VaultError::InvalidFormat(
+                "input is not a valid SQLite 3 database".into(),
+            ));
+        }
+        let dir = Self::create_temp_dir(None)?;
+        let copied_db = dir.path().join("login_data.sqlite");
+        {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&copied_db)?;
+            make_file_writable_restricted(&copied_db)?;
+            file.write_all(data)?;
+            file.flush()?;
+        }
+        Ok(Self {
+            dir,
+            db_path: copied_db,
+        })
+    }
+
+    fn open_connection(&self) -> Result<Connection> {
+        // Open read-write on the isolated copy so SQLite cleanly replays any copied `-wal` frames
+        // even when the source database is actively locked by a running browser.
+        Connection::open_with_flags(
+            &self.db_path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .or_else(|_| {
+            Connection::open_with_flags(
+                &self.db_path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+        })
+        .map_err(VaultError::Sqlite)
+    }
+}
+
+impl Drop for SecureSqliteTempCopy {
+    fn drop(&mut self) {
+        if let Ok(entries) = fs::read_dir(self.dir.path()) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() {
+                    secure_wipe_file(&path);
+                }
+            }
+        }
+    }
+}
+
+/// Imports passwords from a Chromium SQLite `Login Data` database on disk in a WAL-safe manner.
+///
+/// Copies `db_path` along with any `<db_path>-wal` and `<db_path>-shm` sidecar files into a
+/// restricted (`0700`) temporary directory, clears read-only attributes so SQLite replays active
+/// WAL frames cleanly even while Chrome/Edge/Brave is running, and securely zero-overwrites and
+/// unlinks all copied temp files on drop.
+pub fn import_chromium_sqlite_path(
+    vault: &mut Vault,
+    db_path: &Path,
+    options: &ImportOptions,
+) -> Result<ImportReport> {
+    let temp_copy = SecureSqliteTempCopy::from_path_in(db_path, None)?;
+    let conn = temp_copy.open_connection()?;
+    let report = import_chromium_sqlite_conn(vault, &conn, options);
+    // Explicitly close SQLite handles before `SecureSqliteTempCopy::drop` wipes & unlinks files.
+    drop(conn);
+    report
+}
+
 fn import_chromium_sqlite(
     vault: &mut Vault,
     data: &[u8],
     options: &ImportOptions,
 ) -> Result<ImportReport> {
-    if !data.starts_with(SQLITE_HEADER_MAGIC) {
-        return Err(VaultError::InvalidFormat(
-            "input is not a valid SQLite 3 database".into(),
-        ));
-    }
+    let temp_copy = SecureSqliteTempCopy::from_bytes(data)?;
+    let conn = temp_copy.open_connection()?;
+    let report = import_chromium_sqlite_conn(vault, &conn, options);
+    drop(conn);
+    report
+}
 
-    let mut tmp = tempfile::NamedTempFile::new()?;
-    tmp.write_all(data)?;
-    tmp.flush()?;
-
-    let conn = Connection::open_with_flags(
-        tmp.path(),
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-
+fn import_chromium_sqlite_conn(
+    vault: &mut Vault,
+    conn: &Connection,
+    options: &ImportOptions,
+) -> Result<ImportReport> {
     // Inspect available columns on `logins` table
     let mut columns = Vec::new();
     {
@@ -914,6 +1652,26 @@ fn import_chromium_sqlite(
 
         let password = match decrypt_chromium_password(&password_blob, options) {
             Ok(p) => p,
+            Err(VaultError::AppBoundEncrypted) => {
+                report.locked_app_bound += 1;
+                report.failed += 1;
+                report.warnings.push(format!(
+                    "Chromium SQLite row {} ({}) is protected by Windows App-Bound Encryption (v20) and cannot be decrypted externally; export passwords as CSV from the browser's Password Manager and import the CSV into Astralis",
+                    idx + 1,
+                    url
+                ));
+                continue;
+            },
+            Err(VaultError::KeyringLocked(reason)) => {
+                report.locked_keyring += 1;
+                report.failed += 1;
+                report.warnings.push(format!(
+                    "Chromium SQLite row {} ({}) decryption skipped (keyring locked/unavailable): {reason}",
+                    idx + 1,
+                    url
+                ));
+                continue;
+            },
             Err(e) => {
                 report.failed += 1;
                 report.warnings.push(format!(
@@ -951,18 +1709,45 @@ fn import_astralis_json(
     policy: ImportConflictPolicy,
 ) -> Result<ImportReport> {
     let text = strip_bom(data)?;
-    let payload: VaultPayload = serde_json::from_str(text)?;
+    let mut payload: VaultPayload = serde_json::from_str(text)?;
     if payload.schema_version != VAULT_SCHEMA_VERSION {
         return Err(VaultError::UnsupportedVersion(payload.schema_version));
     }
 
     let mut report = ImportReport::new(ImportFormat::AstralisJson);
-    for entry in payload.passwords {
+    for entry in std::mem::take(&mut payload.passwords) {
         apply_password_entry(vault, entry, policy, &mut report);
     }
-    for passkey in payload.passkeys {
+    for passkey in std::mem::take(&mut payload.passkeys) {
         apply_passkey_entry(vault, passkey, policy, &mut report);
     }
+    payload.zeroize();
+    Ok(report)
+}
+
+fn import_astralis_avault(
+    vault: &mut Vault,
+    data: &[u8],
+    options: &ImportOptions,
+) -> Result<ImportReport> {
+    let text = strip_bom(data)?;
+    let passphrase = options.avault_passphrase.as_deref().ok_or_else(|| {
+        VaultError::InvalidInput(
+            "importing an encrypted .avault file requires a passphrase (options.avault_passphrase)"
+                .into(),
+        )
+    })?;
+    let envelope = VaultEnvelope::from_json_str(text)?;
+    let mut payload = open_envelope(&envelope, passphrase.as_bytes())?;
+
+    let mut report = ImportReport::new(ImportFormat::AstralisAvault);
+    for entry in std::mem::take(&mut payload.passwords) {
+        apply_password_entry(vault, entry, options.conflict_policy, &mut report);
+    }
+    for passkey in std::mem::take(&mut payload.passkeys) {
+        apply_passkey_entry(vault, passkey, options.conflict_policy, &mut report);
+    }
+    payload.zeroize();
     Ok(report)
 }
 
@@ -997,6 +1782,7 @@ fn build_password_entry(
     let origin = parsed_url
         .as_ref()
         .map(normalize_origin)
+        .filter(|s| !s.is_empty())
         .unwrap_or_else(|| trimmed_url.clone());
     let resolved_title = if !title.trim().is_empty() {
         title.trim().to_string()
@@ -1028,14 +1814,28 @@ fn build_password_entry(
 fn normalized_entry_key(entry: &PasswordEntry) -> String {
     if !entry.origin.trim().is_empty() {
         if let Ok(u) = Url::parse(entry.origin.trim()) {
-            return normalize_origin(&u);
+            let norm = normalize_origin(&u);
+            if !norm.is_empty() {
+                return norm;
+            }
         }
         return entry.origin.trim().to_ascii_lowercase();
     }
-    if let Ok(u) = Url::parse(entry.url.trim()) {
-        return normalize_origin(&u);
+    if !entry.url.trim().is_empty() {
+        if let Ok(u) = Url::parse(entry.url.trim()) {
+            let norm = normalize_origin(&u);
+            if !norm.is_empty() {
+                return norm;
+            }
+        }
+        return entry.url.trim().to_ascii_lowercase();
     }
-    entry.url.trim().to_ascii_lowercase()
+    let title = entry.title.trim().to_ascii_lowercase();
+    if !title.is_empty() {
+        format!("title:{title}")
+    } else {
+        String::new()
+    }
 }
 
 fn apply_password_entry(
@@ -1168,4 +1968,55 @@ fn webkit_micros_to_rfc3339(micros: i64) -> Option<String> {
         .ok()?
         .format(&Rfc3339)
         .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secure_sqlite_temp_copy_uses_0700_dir_and_leaves_zero_files_on_drop() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let tmp_parent = tempfile::tempdir().unwrap();
+        let db_path = src_dir.path().join("Login Data");
+
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE logins (
+                 origin_url VARCHAR NOT NULL,
+                 username_value VARCHAR,
+                 password_value BLOB
+             );
+             INSERT INTO logins VALUES ('https://wal.example', 'u', X'7077');",
+        )
+        .unwrap();
+
+        let copied_dir_path;
+        {
+            let copy = SecureSqliteTempCopy::from_path_in(&db_path, Some(tmp_parent.path()))
+                .expect("WAL copy must succeed while writer connection is open");
+            copied_dir_path = copy.dir.path().to_path_buf();
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = fs::metadata(&copied_dir_path).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o700);
+            }
+
+            let read_conn = copy.open_connection().unwrap();
+            let count: i64 = read_conn
+                .query_row("SELECT COUNT(*) FROM logins", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(count, 1);
+            drop(read_conn);
+        }
+
+        // After drop, temp dir and every copied file (-wal/-shm/sqlite) must be completely gone.
+        assert!(!copied_dir_path.exists());
+        assert_eq!(fs::read_dir(tmp_parent.path()).unwrap().count(), 0);
+        drop(conn);
+    }
 }

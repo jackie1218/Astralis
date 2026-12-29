@@ -45,6 +45,9 @@ const MAX_HISTORY_ENTRIES: usize = 2000;
 /// Default bookmark folder shown on the horizontal Bookmarks Bar.
 pub const DEFAULT_BOOKMARK_FOLDER: &str = "Bookmarks Bar";
 
+/// Encrypted settings key tracking whether the first-run setup wizard has been completed or skipped.
+pub const FIRST_RUN_COMPLETED_SETTING_KEY: &str = "first_run_completed";
+
 fn default_bookmark_folder() -> String {
     DEFAULT_BOOKMARK_FOLDER.to_string()
 }
@@ -65,6 +68,21 @@ pub struct HistoryEntry {
     pub visited_at_unix: i64,
     #[serde(default = "default_visit_count")]
     pub visit_count: u64,
+}
+
+/// Summary counts returned by [`BrowserProfile::import_bookmarks_batch`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BookmarkImportStats {
+    pub imported: usize,
+    pub skipped: usize,
+}
+
+/// Summary counts returned by [`BrowserProfile::import_history_batch`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HistoryImportStats {
+    pub imported: usize,
+    pub updated: usize,
+    pub skipped: usize,
 }
 
 /// An aggregated most-frequently-visited webpage derived from encrypted browsing history.
@@ -379,22 +397,13 @@ impl BrowserProfile {
                                 vpath.display()
                             );
                             backup_unreadable_path(&vpath);
-                            let v = Vault::new();
-                            if let Err(save_err) = v.save(&vpath, &vault_passphrase) {
-                                warn!(
-                                    "Could not persist recovered vault '{}': {save_err}",
-                                    vpath.display()
-                                );
-                            }
-                            v
+                            Vault::new()
                         }
                     }
                 } else {
-                    let v = Vault::new();
-                    if let Err(err) = v.save(&vpath, &vault_passphrase) {
-                        warn!("Could not persist initial vault '{}': {err}", vpath.display());
-                    }
-                    v
+                    // Defer creating `vault.avault` until the first credential mutation so fresh
+                    // launches avoid a synchronous 64 MiB Argon2id derivation for an empty vault.
+                    Vault::new()
                 };
 
                 (
@@ -584,20 +593,209 @@ impl BrowserProfile {
         Ok(())
     }
 
-    /// Imports passwords from an external browser export (Chrome/Firefox/Safari/Bitwarden/SQLite)
+    /// Exports all saved passwords as a Chrome/Edge/Brave-compatible RFC 4180 CSV file (`0600` on Unix).
+    pub fn export_passwords_csv_file(&self, path: &Path) -> Result<()> {
+        self.vault
+            .read()
+            .export_chrome_csv_file(path)
+            .with_context(|| format!("failed to export passwords CSV to '{}'", path.display()))?;
+        Ok(())
+    }
+
+    /// Exports the current vault payload as canonical Astralis JSON (`0600` on Unix).
+    pub fn export_vault_json_file(&self, path: &Path) -> Result<()> {
+        self.vault
+            .read()
+            .export_canonical_json_file(path)
+            .with_context(|| format!("failed to export vault JSON to '{}'", path.display()))?;
+        Ok(())
+    }
+
+    /// Imports passwords from an external browser export (Chrome/Firefox/Safari/Bitwarden/SQLite/AVAULT)
     /// into the vault and persists the updated vault if not incognito.
     pub fn import_passwords_from_file(
         &self,
         path: &Path,
         options: &ImportOptions,
     ) -> Result<ImportReport> {
+        let mut effective_options = options.clone();
+        if effective_options.avault_passphrase.is_none() {
+            effective_options.avault_passphrase = Some(self.vault_passphrase.clone());
+        }
         let report = {
             let mut vault = self.vault.write();
-            import_file(&mut vault, path, options)
+            import_file(&mut vault, path, &effective_options)
                 .with_context(|| format!("failed to import passwords from '{}'", path.display()))?
         };
-        self.save_vault()?;
+        if report.imported > 0 || report.updated > 0 {
+            self.save_vault()?;
+        }
         Ok(report)
+    }
+
+    /// Bulk-imports browsing history entries into the encrypted history store with idempotent
+    /// deduplication and top-visited preservation.
+    ///
+    /// - Filters strictly to canonical `http`/`https` URLs.
+    /// - Merges duplicates idempotently (`visit_count = existing.visit_count.max(cand.visit_count)`,
+    ///   newest `visited_at_unix`, and newest non-empty title) so re-importing never inflates counts.
+    /// - When capping to `MAX_HISTORY_ENTRIES` (2000), preserves the top 200 most-visited sites
+    ///   plus the 1,800 most recent other sites, sorted ascending by `visited_at_unix`.
+    pub fn import_history_batch(
+        &self,
+        candidates: Vec<HistoryEntry>,
+    ) -> Result<HistoryImportStats> {
+        if self.is_incognito {
+            return Ok(HistoryImportStats {
+                skipped: candidates.len(),
+                ..Default::default()
+            });
+        }
+        if candidates.is_empty() {
+            return Ok(HistoryImportStats::default());
+        }
+
+        // Collapse existing history entries by canonical URL, preserving total visit counts
+        // across previously separate non-consecutive visits.
+        let mut merged: std::collections::HashMap<String, HistoryEntry> =
+            std::collections::HashMap::new();
+        for existing in self.list_history() {
+            let Some((canonical_url, _host)) = canonicalize_history_url(&existing.url) else {
+                continue;
+            };
+            let visits = existing.visit_count.max(1);
+            let trimmed_title = existing.title.trim();
+            let has_title = !trimmed_title.is_empty()
+                && trimmed_title != existing.url
+                && trimmed_title != canonical_url;
+
+            merged
+                .entry(canonical_url.clone())
+                .and_modify(|acc| {
+                    acc.visit_count = acc.visit_count.saturating_add(visits);
+                    if existing.visited_at_unix >= acc.visited_at_unix {
+                        acc.visited_at_unix = existing.visited_at_unix;
+                        if has_title {
+                            acc.title = trimmed_title.to_string();
+                        }
+                    } else if (acc.title.is_empty() || acc.title == acc.url) && has_title {
+                        acc.title = trimmed_title.to_string();
+                    }
+                })
+                .or_insert_with(|| HistoryEntry {
+                    url: canonical_url.clone(),
+                    title: if has_title {
+                        trimmed_title.to_string()
+                    } else {
+                        canonical_url
+                    },
+                    visited_at_unix: existing.visited_at_unix,
+                    visit_count: visits,
+                });
+        }
+
+        // Pre-merge incoming candidates by canonical URL using idempotent max visit counts so
+        // duplicate rows inside a single batch don't double-count stats.
+        let mut incoming: std::collections::HashMap<String, HistoryEntry> =
+            std::collections::HashMap::new();
+        let mut stats = HistoryImportStats::default();
+        for cand in candidates {
+            let Some((canonical_url, _host)) = canonicalize_history_url(&cand.url) else {
+                stats.skipped += 1;
+                continue;
+            };
+            let visits = cand.visit_count.max(1);
+            let trimmed_title = cand.title.trim();
+            let meaningful_title = (!trimmed_title.is_empty()
+                && trimmed_title != cand.url
+                && trimmed_title != canonical_url)
+                .then(|| trimmed_title.to_string());
+
+            incoming
+                .entry(canonical_url.clone())
+                .and_modify(|acc| {
+                    acc.visit_count = acc.visit_count.max(visits);
+                    if cand.visited_at_unix >= acc.visited_at_unix {
+                        acc.visited_at_unix = cand.visited_at_unix;
+                        if let Some(ref t) = meaningful_title {
+                            acc.title = t.clone();
+                        }
+                    } else if (acc.title.is_empty() || acc.title == acc.url)
+                        && let Some(ref t) = meaningful_title
+                    {
+                        acc.title = t.clone();
+                    }
+                })
+                .or_insert_with(|| HistoryEntry {
+                    url: canonical_url.clone(),
+                    title: meaningful_title.unwrap_or(canonical_url),
+                    visited_at_unix: cand.visited_at_unix,
+                    visit_count: visits,
+                });
+        }
+
+        for (canonical_url, cand) in incoming {
+            let cand_has_title = !cand.title.is_empty() && cand.title != canonical_url;
+            if let Some(existing) = merged.get_mut(&canonical_url) {
+                let mut changed = false;
+                let new_visits = existing.visit_count.max(cand.visit_count);
+                if new_visits != existing.visit_count {
+                    existing.visit_count = new_visits;
+                    changed = true;
+                }
+                let existing_has_title = !existing.title.is_empty() && existing.title != existing.url;
+                if cand.visited_at_unix > existing.visited_at_unix {
+                    existing.visited_at_unix = cand.visited_at_unix;
+                    changed = true;
+                    if cand_has_title && existing.title != cand.title {
+                        existing.title = cand.title;
+                    }
+                } else if cand_has_title && !existing_has_title {
+                    existing.title = cand.title;
+                    changed = true;
+                }
+                if changed {
+                    stats.updated += 1;
+                } else {
+                    stats.skipped += 1;
+                }
+            } else {
+                merged.insert(canonical_url, cand);
+                stats.imported += 1;
+            }
+        }
+
+        if stats.imported > 0 || stats.updated > 0 {
+            let mut entries: Vec<HistoryEntry> = merged.into_values().collect();
+            if entries.len() > MAX_HISTORY_ENTRIES {
+                const PRESERVED_TOP_VISITED: usize = 200;
+                entries.sort_by(|a, b| {
+                    b.visit_count
+                        .cmp(&a.visit_count)
+                        .then_with(|| b.visited_at_unix.cmp(&a.visited_at_unix))
+                        .then_with(|| a.url.cmp(&b.url))
+                });
+                let top_n = PRESERVED_TOP_VISITED.min(entries.len());
+                let mut rest = entries.split_off(top_n);
+                rest.sort_by(|a, b| {
+                    b.visited_at_unix
+                        .cmp(&a.visited_at_unix)
+                        .then_with(|| b.visit_count.cmp(&a.visit_count))
+                        .then_with(|| a.url.cmp(&b.url))
+                });
+                rest.truncate(MAX_HISTORY_ENTRIES.saturating_sub(top_n));
+                entries.extend(rest);
+            }
+            entries.sort_by(|a, b| {
+                a.visited_at_unix
+                    .cmp(&b.visited_at_unix)
+                    .then_with(|| a.url.cmp(&b.url))
+            });
+            self.history.set_typed("entries", &entries)?;
+            self.history.save()?;
+        }
+
+        Ok(stats)
     }
 
     /// Records a visited URL into encrypted browsing history unless incognito/private or internal.
@@ -1064,36 +1262,106 @@ impl BrowserProfile {
         out
     }
 
+    /// Bulk-imports bookmarks into the encrypted bookmarks store in a single atomic save.
+    ///
+    /// Deduplicates via [`normalize_bookmark_url`], rejects empty URLs and unsafe active schemes
+    /// (`javascript:`, `vbscript:`, `data:`), and normalizes folder names.
+    pub fn import_bookmarks_batch(
+        &self,
+        candidates: Vec<BookmarkEntry>,
+    ) -> Result<BookmarkImportStats> {
+        if candidates.is_empty() {
+            return Ok(BookmarkImportStats::default());
+        }
+
+        let mut list = self.list_bookmarks();
+        let mut seen: std::collections::HashSet<String> = list
+            .iter()
+            .map(|b| normalize_bookmark_url(&b.url))
+            .filter(|u| !u.is_empty())
+            .collect();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+
+        let mut stats = BookmarkImportStats::default();
+        for mut candidate in candidates {
+            candidate.url = candidate.url.trim().to_string();
+            if !is_safe_bookmark_url(&candidate.url) {
+                stats.skipped += 1;
+                continue;
+            }
+            let norm = normalize_bookmark_url(&candidate.url);
+            if norm.is_empty() || !seen.insert(norm) {
+                stats.skipped += 1;
+                continue;
+            }
+            if candidate.id.trim().is_empty() {
+                candidate.id = uuid::Uuid::new_v4().to_string();
+            }
+            let trimmed_title = candidate.title.trim();
+            candidate.title = if trimmed_title.is_empty() {
+                candidate.url.clone()
+            } else {
+                trimmed_title.to_string()
+            };
+            candidate.folder = normalize_folder_name(&candidate.folder);
+            if candidate.created_at_unix <= 0 {
+                candidate.created_at_unix = now;
+            }
+            list.push(candidate);
+            stats.imported += 1;
+        }
+
+        if stats.imported > 0 {
+            self.bookmarks.set_typed("entries", &list)?;
+            self.bookmarks.save()?;
+        }
+        Ok(stats)
+    }
+
     /// Imports bookmarks from standard Netscape Bookmark File HTML format.
     ///
-    /// Preserves folder hierarchy, skips unsafe `javascript:`/`vbscript:` entries and
+    /// Preserves folder hierarchy, skips unsafe `javascript:`/`vbscript:`/`data:` entries and
     /// duplicate URLs, persists to the encrypted bookmarks store, and returns the count
     /// of newly imported bookmarks.
     pub fn import_bookmarks_html(&self, html: &str) -> Result<usize> {
         let parsed = parse_netscape_bookmarks_html(html);
-        if parsed.is_empty() {
-            return Ok(0);
-        }
+        self.import_bookmarks_batch(parsed).map(|s| s.imported)
+    }
 
-        let mut list = self.list_bookmarks();
-        let mut seen: std::collections::HashSet<String> =
-            list.iter().map(|b| normalize_bookmark_url(&b.url)).collect();
-
-        let mut imported = 0usize;
-        for candidate in parsed {
-            let norm = normalize_bookmark_url(&candidate.url);
-            if norm.is_empty() || !seen.insert(norm) {
-                continue;
-            }
-            list.push(candidate);
-            imported += 1;
+    /// Returns `true` when the first-run setup wizard should NOT be shown automatically.
+    ///
+    /// Always returns `true` for ephemeral/incognito profiles, when persisted as `true`, OR for
+    /// existing upgraded profiles that already contain saved settings, bookmarks, history, or
+    /// vault credentials.
+    pub fn first_run_completed(&self) -> bool {
+        if self.is_incognito {
+            return true;
         }
-
-        if imported > 0 {
-            self.bookmarks.set_typed("entries", &list)?;
-            self.bookmarks.save()?;
+        if let Ok(Some(flag)) = self
+            .settings
+            .get_typed::<bool>(FIRST_RUN_COMPLETED_SETTING_KEY)
+        {
+            return flag;
         }
-        Ok(imported)
+        if !self.settings.is_empty()
+            || !self.list_bookmarks().is_empty()
+            || !self.list_history().is_empty()
+        {
+            return true;
+        }
+        let vault = self.vault.read();
+        !vault.passwords().is_empty() || !vault.passkeys().is_empty()
+    }
+
+    /// Persists whether the first-run onboarding wizard has been completed or dismissed.
+    pub fn set_first_run_completed(&self, completed: bool) -> Result<()> {
+        if self.is_incognito {
+            return Ok(());
+        }
+        self.settings
+            .set_typed(FIRST_RUN_COMPLETED_SETTING_KEY, &completed)?;
+        self.settings.save()?;
+        Ok(())
     }
 
     /// Returns the persisted Bookmarks Bar visibility preference (`None` if never explicitly set).
@@ -1237,7 +1505,13 @@ impl BrowserProfile {
             if let Err(err) = self.ext_storage_kv.save() {
                 warn!("Failed to save encrypted extension storage on shutdown: {err}");
             }
-            if let Err(err) = self.save_vault() {
+            let should_save_vault = self.vault_path.as_ref().is_some_and(|p| p.exists()) || {
+                let v = self.vault.read();
+                !v.passwords().is_empty() || !v.passkeys().is_empty()
+            };
+            if should_save_vault
+                && let Err(err) = self.save_vault()
+            {
                 warn!("Failed to save encrypted vault on shutdown: {err}");
             }
         }
@@ -1341,6 +1615,26 @@ pub fn normalize_bookmark_url(raw: &str) -> String {
     Url::parse(trimmed)
         .map(|u| u.as_str().to_string())
         .unwrap_or_else(|_| trimmed.to_string())
+}
+
+/// Returns `true` if `raw` is a non-empty bookmark URL that does not use an unsafe active scheme
+/// (`javascript:`, `vbscript:`, or `data:`).
+pub fn is_safe_bookmark_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Ok(parsed) = Url::parse(trimmed) {
+        return !matches!(
+            parsed.scheme().to_ascii_lowercase().as_str(),
+            "javascript" | "vbscript" | "data" | "place"
+        );
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    !lower.starts_with("javascript:")
+        && !lower.starts_with("vbscript:")
+        && !lower.starts_with("data:")
+        && !lower.starts_with("place:")
 }
 
 fn normalize_folder_name(raw: &str) -> String {
@@ -2062,5 +2356,137 @@ mod tests {
         );
         profile.set_widevine_cdm_path(Some("   "));
         assert_eq!(profile.widevine_cdm_path(), None);
+    }
+
+    #[test]
+    fn first_run_completed_persists_and_skips_upgraded_and_incognito_profiles() {
+        // 1. Ephemeral/incognito profiles always skip the first-run wizard.
+        let incog = BrowserProfile::new_ephemeral().unwrap();
+        assert!(incog.first_run_completed());
+        incog.set_first_run_completed(false).unwrap();
+        assert!(incog.first_run_completed());
+
+        // 2. Fresh persistent profile starts with first_run_completed == false and does NOT
+        // eagerly write an empty `vault.avault` via Argon2id on open.
+        let tmp = TempDir::new().unwrap();
+        let fresh_dir = tmp.path().join("fresh_prof");
+        let fresh_cfg = tmp.path().join("fresh_cfg");
+        {
+            let fresh = BrowserProfile::open_at(fresh_dir.clone(), fresh_cfg.clone()).unwrap();
+            assert!(!fresh.first_run_completed());
+            assert!(
+                !fresh_dir.join("vault.avault").exists(),
+                "fresh empty profile should defer Argon2id vault creation until first write"
+            );
+            fresh.set_first_run_completed(true).unwrap();
+            assert!(fresh.first_run_completed());
+        }
+
+        // Re-opening preserves `first_run_completed == true`.
+        let reopened = BrowserProfile::open_at(fresh_dir, fresh_cfg).unwrap();
+        assert!(reopened.first_run_completed());
+
+        // 3. Existing upgraded profile with pre-existing bookmarks/settings/history (without
+        // `first_run_completed` key set) automatically reports `first_run_completed() == true`.
+        let upgraded_dir = tmp.path().join("upgraded_prof");
+        let upgraded_cfg = tmp.path().join("upgraded_cfg");
+        {
+            let p = BrowserProfile::open_at(upgraded_dir.clone(), upgraded_cfg.clone()).unwrap();
+            p.add_bookmark("Existing".into(), "https://servo.org/".into())
+                .unwrap();
+        }
+        let upgraded = BrowserProfile::open_at(upgraded_dir, upgraded_cfg).unwrap();
+        assert!(upgraded.first_run_completed());
+    }
+
+    #[test]
+    fn import_bookmarks_batch_and_history_batch_are_idempotent_and_preserve_top_visited() {
+        let tmp = TempDir::new().unwrap();
+        let profile = BrowserProfile::open_at(
+            tmp.path().join("batch_prof"),
+            tmp.path().join("batch_cfg"),
+        )
+        .unwrap();
+
+        // Bookmarks batch: skips unsafe schemes & duplicate URLs.
+        let bm_candidates = vec![
+            BookmarkEntry {
+                id: String::new(),
+                title: "Rust".into(),
+                url: "https://www.rust-lang.org/".into(),
+                created_at_unix: 1_700_000_000,
+                folder: "Bookmarks Bar".into(),
+                pinned: true,
+            },
+            BookmarkEntry {
+                id: String::new(),
+                title: "Evil JS".into(),
+                url: "javascript:alert(1)".into(),
+                created_at_unix: 1_700_000_001,
+                folder: "Bookmarks Bar".into(),
+                pinned: false,
+            },
+            BookmarkEntry {
+                id: String::new(),
+                title: "Evil Data".into(),
+                url: "data:text/html,<script>alert(1)</script>".into(),
+                created_at_unix: 1_700_000_002,
+                folder: "Bookmarks Bar".into(),
+                pinned: false,
+            },
+            BookmarkEntry {
+                id: String::new(),
+                title: "Rust Dup".into(),
+                url: "https://www.rust-lang.org".into(),
+                created_at_unix: 1_700_000_003,
+                folder: "Other".into(),
+                pinned: false,
+            },
+        ];
+        let bm_stats1 = profile.import_bookmarks_batch(bm_candidates.clone()).unwrap();
+        assert_eq!(bm_stats1.imported, 1);
+        assert_eq!(bm_stats1.skipped, 3);
+        let bm_stats2 = profile.import_bookmarks_batch(bm_candidates).unwrap();
+        assert_eq!(bm_stats2.imported, 0);
+        assert_eq!(bm_stats2.skipped, 4);
+
+        // History batch: over MAX_HISTORY_ENTRIES (2000), older high-visit top-5 sites MUST be preserved!
+        let mut hist_candidates = Vec::new();
+        for rank in 0..5u64 {
+            hist_candidates.push(HistoryEntry {
+                url: format!("https://top{rank}.example.org/"),
+                title: format!("Top Site {rank}"),
+                visited_at_unix: 1_600_000_000 + rank as i64,
+                visit_count: 500 - rank * 20,
+            });
+        }
+        // Add 2,100 newer single-visit sites that would evict older entries under naive FIFO trimming.
+        for i in 0..2_100i64 {
+            hist_candidates.push(HistoryEntry {
+                url: format!("https://recent-{i}.example.com/page"),
+                title: format!("Recent {i}"),
+                visited_at_unix: 1_700_000_000 + i,
+                visit_count: 1,
+            });
+        }
+        let h1 = profile.import_history_batch(hist_candidates.clone()).unwrap();
+        assert_eq!(h1.imported, 2_105);
+        assert_eq!(profile.list_history().len(), MAX_HISTORY_ENTRIES);
+
+        let top5 = profile.top_visited_sites(5);
+        assert_eq!(top5.len(), 5);
+        assert_eq!(top5[0].url, "https://top0.example.org/");
+        assert_eq!(top5[0].visit_count, 500);
+        assert_eq!(top5[4].url, "https://top4.example.org/");
+        assert_eq!(top5[4].visit_count, 420);
+
+        // Re-importing the exact top-5 entries is 100% idempotent (counts do not double).
+        let h2 = profile
+            .import_history_batch(hist_candidates[..5].to_vec())
+            .unwrap();
+        assert_eq!(h2.imported, 0);
+        assert_eq!(h2.updated, 0);
+        assert_eq!(h2.skipped, 5);
+        assert_eq!(profile.top_visited_sites(5)[0].visit_count, 500);
     }
 }

@@ -4,6 +4,8 @@
 pub mod app;
 pub mod chrome;
 pub mod devtools;
+pub mod file_dialog;
+pub mod first_run;
 pub mod input;
 
 use anyhow::Result;

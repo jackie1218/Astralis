@@ -26,7 +26,9 @@ use astralis_updater::{
     AutoUpdater, UpdateCheckResult, UpdateConfig, UpdateInfo, apply_update,
     current_update_target_path,
 };
-use astralis_vault::{ImportOptions, PasswordEntry, PasswordGenOptions, Vault};
+use astralis_vault::{
+    ImportConflictPolicy, ImportOptions, PasswordEntry, PasswordGenOptions, Vault,
+};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use dpi::PhysicalSize;
 use egui::text::{CCursor, CCursorRange};
@@ -40,8 +42,8 @@ use egui_glow::CallbackFn;
 use euclid::{Point2D, Rect, Scale, Size2D};
 use parking_lot::Mutex;
 use servo::{
-    DeviceIndependentPixel, DevicePixel, EmbedderControl, LoadStatus, OffscreenRenderingContext,
-    SimpleDialog, WebViewId,
+    DeviceIndependentPixel, DevicePixel, EmbedderControl, EventLoopWaker, LoadStatus,
+    OffscreenRenderingContext, SimpleDialog, WebViewId,
 };
 use url::Url;
 
@@ -55,6 +57,10 @@ use crate::ui::devtools::{
     DevToolsPanel, FindMatchResult, build_find_clear_script, build_find_in_page_script,
     build_find_step_script, build_page_source_script, parse_find_result, parse_page_source_result,
 };
+use crate::ui::file_dialog::{
+    FileDialogKind, FileDialogOutcome, FileDialogRequest, FileDialogResult,
+};
+use crate::ui::first_run::{FirstRunWizardState, format_password_import_status};
 
 /// Active tab inside the collapsible right side-drawer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,10 +75,17 @@ pub enum DrawerTab {
 }
 
 /// Window-level actions requested by chrome UI interactions to be executed by the `winit` shell.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ChromeWindowActions {
     pub toggle_fullscreen: bool,
     pub open_new_window: bool,
+    pub file_dialog: Option<FileDialogRequest>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct FileDialogPostEffects {
+    refresh_extensions: bool,
+    reload_internal_pages: bool,
 }
 
 /// State for the Bookmark Quick-Edit popover/modal.
@@ -326,10 +339,13 @@ pub struct BrowserChrome {
     last_webview_blit_rect: Arc<Mutex<Option<euclid::default::Rect<i32>>>>,
     cache: ChromeMetadataCache,
 
-    // --- Bookmarks Bar, Quick-Edit & Delete Browsing Data Modals ---
+    // --- Bookmarks Bar, Quick-Edit, First-Run & Delete Browsing Data Modals ---
     pub bookmarks_bar_visible: bool,
     bookmark_editor: Option<BookmarkEditorState>,
     delete_data_modal: Option<DeleteBrowsingDataModalState>,
+    first_run_wizard: Option<FirstRunWizardState>,
+    waker: Option<Box<dyn EventLoopWaker>>,
+    file_dialog_busy: bool,
 
     // --- Find-in-Page Bar State ---
     pub find_open: bool,
@@ -356,6 +372,7 @@ pub struct BrowserChrome {
     bm_new_folder: String,
     bm_new_pinned: bool,
     bm_html_path: String,
+    show_manual_bm_paths: bool,
     bm_status_msg: Option<String>,
 
     // --- History Drawer State ---
@@ -368,8 +385,11 @@ pub struct BrowserChrome {
     pw_new_url: String,
     pw_new_username: String,
     pw_new_password: String,
+    pw_conflict_policy: ImportConflictPolicy,
+    pw_export_passphrase: String,
     pw_import_path: String,
     pw_export_path: String,
+    show_manual_pw_paths: bool,
     pw_status_msg: Option<String>,
 
     // --- Extensions Drawer State ---
@@ -409,6 +429,9 @@ impl BrowserChrome {
             bookmarks_bar_visible,
             bookmark_editor: None,
             delete_data_modal: None,
+            first_run_wizard: None,
+            waker: None,
+            file_dialog_busy: false,
             find_open: false,
             find_focus_requested: false,
             find_query: String::new(),
@@ -427,6 +450,7 @@ impl BrowserChrome {
             bm_new_folder: DEFAULT_BOOKMARK_FOLDER.to_string(),
             bm_new_pinned: true,
             bm_html_path: String::new(),
+            show_manual_bm_paths: false,
             bm_status_msg: None,
             hist_search: String::new(),
             hist_status_msg: None,
@@ -435,8 +459,11 @@ impl BrowserChrome {
             pw_new_url: String::new(),
             pw_new_username: String::new(),
             pw_new_password: String::new(),
+            pw_conflict_policy: ImportConflictPolicy::SkipDuplicates,
+            pw_export_passphrase: String::new(),
             pw_import_path: String::new(),
             pw_export_path: String::new(),
+            show_manual_pw_paths: false,
             pw_status_msg: None,
             ext_load_path: String::new(),
             ext_status_msg: None,
@@ -449,6 +476,19 @@ impl BrowserChrome {
             updater_busy: false,
             updater_rx: None,
         }
+    }
+
+    /// Installs the `winit` event-loop waker so background browser discovery and import threads
+    /// wake the UI immediately upon completion without polling.
+    pub fn set_event_loop_waker(&mut self, waker: Box<dyn EventLoopWaker>) {
+        self.waker = Some(waker);
+    }
+
+    /// Opens the First-Run Setup Wizard (`is_initial_setup = true`) or the standalone
+    /// "Import from another browser…" modal (`is_initial_setup = false`).
+    pub fn open_first_run_wizard(&mut self, profile: Arc<BrowserProfile>, is_initial_setup: bool) {
+        let waker = self.waker.as_ref().map(|w| w.clone_box());
+        self.first_run_wizard = Some(FirstRunWizardState::new(profile, is_initial_setup, waker));
     }
 
     /// Toggles the right side-drawer on `tab` (closes if already showing `tab`).
@@ -560,9 +600,23 @@ impl BrowserChrome {
         });
     }
 
-    /// Returns `true` when an Astralis chrome modal (Bookmark editor or Delete browsing data) is open.
+    /// Returns `true` when an Astralis chrome modal (Bookmark editor, Delete browsing data,
+    /// or First-Run Setup / Browser Importer) is open.
     pub fn has_modal_open(&self) -> bool {
-        self.bookmark_editor.is_some() || self.delete_data_modal.is_some()
+        self.bookmark_editor.is_some()
+            || self.delete_data_modal.is_some()
+            || self.first_run_wizard.is_some()
+    }
+
+    /// Returns `true` when any background chrome channel has unread results ready for repainting.
+    pub fn has_pending_async_events(&self) -> bool {
+        self.updater_rx.as_ref().is_some_and(|rx| !rx.is_empty())
+            || !self.find_rx.is_empty()
+            || !self.view_source_rx.is_empty()
+            || self
+                .first_run_wizard
+                .as_ref()
+                .is_some_and(FirstRunWizardState::has_pending_results)
     }
 
     /// Returns `true` when overlays, DevTools, Find bar, or background async channels require a full `egui` pass.
@@ -570,10 +624,234 @@ impl BrowserChrome {
         self.has_modal_open()
             || self.devtools.open
             || self.find_open
+            || self.file_dialog_busy
             || self.updater_busy
             || self.updater_rx.is_some()
             || !self.find_rx.is_empty()
             || !self.view_source_rx.is_empty()
+            || self
+                .first_run_wizard
+                .as_ref()
+                .is_some_and(|w| w.is_busy() || w.has_pending_results())
+    }
+
+    /// Processes a completed native OS file/folder dialog result delivered from the `winit` shell.
+    pub fn handle_file_dialog_result(&mut self, result: FileDialogResult, engine: &BrowserEngine) {
+        let effects = self.apply_file_dialog_result(result, &engine.profile);
+        if effects.refresh_extensions {
+            engine.refresh_extension_user_contents();
+        }
+        if effects.reload_internal_pages {
+            engine.reload_internal_pages();
+        }
+    }
+
+    fn apply_file_dialog_result(
+        &mut self,
+        result: FileDialogResult,
+        profile: &BrowserProfile,
+    ) -> FileDialogPostEffects {
+        self.file_dialog_busy = false;
+        let mut effects = FileDialogPostEffects::default();
+
+        match result.kind {
+            FileDialogKind::ImportPasswords => match result.outcome {
+                FileDialogOutcome::Selected(path) => {
+                    let opts = ImportOptions {
+                        conflict_policy: self.pw_conflict_policy,
+                        ..ImportOptions::default()
+                    };
+                    let display_name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("selected file");
+                    match profile.import_passwords_from_file(&path, &opts) {
+                        Ok(rep) => {
+                            self.cache.invalidate_vault();
+                            self.pw_status_msg =
+                                Some(format_password_import_status(display_name, &rep));
+                            if rep.imported > 0 || rep.updated > 0 {
+                                effects.reload_internal_pages = true;
+                            }
+                        }
+                        Err(err) => {
+                            self.pw_status_msg = Some(format!("Import error: {err}"));
+                        }
+                    }
+                }
+                FileDialogOutcome::Cancelled => {}
+                FileDialogOutcome::Unavailable(msg) => {
+                    self.show_manual_pw_paths = true;
+                    self.pw_status_msg = Some(msg);
+                }
+            },
+            FileDialogKind::ExportPasswordsCsv => match result.outcome {
+                FileDialogOutcome::Selected(path) => match profile.export_passwords_csv_file(&path)
+                {
+                    Ok(()) => {
+                        self.pw_status_msg = Some(format!(
+                            "Exported Chrome-compatible CSV to '{}'.",
+                            path.display()
+                        ));
+                    }
+                    Err(err) => {
+                        self.pw_status_msg = Some(format!("CSV export error: {err}"));
+                    }
+                },
+                FileDialogOutcome::Cancelled => {}
+                FileDialogOutcome::Unavailable(msg) => {
+                    self.show_manual_pw_paths = true;
+                    self.pw_status_msg = Some(msg);
+                }
+            },
+            FileDialogKind::ExportVaultAvault => match result.outcome {
+                FileDialogOutcome::Selected(path) => {
+                    let custom = self.pw_export_passphrase.trim().to_string();
+                    let pass_opt = (!custom.is_empty()).then_some(custom.as_str());
+                    match profile.export_vault_file(&path, pass_opt) {
+                        Ok(()) => {
+                            let mode = if pass_opt.is_some() {
+                                "custom passphrase"
+                            } else {
+                                "profile keyring key"
+                            };
+                            self.pw_export_passphrase.clear();
+                            self.pw_status_msg = Some(format!(
+                                "Exported encrypted .avault ({mode}) to '{}'.",
+                                path.display()
+                            ));
+                        }
+                        Err(err) => {
+                            self.pw_status_msg = Some(format!(".avault export error: {err}"));
+                        }
+                    }
+                }
+                FileDialogOutcome::Cancelled => {}
+                FileDialogOutcome::Unavailable(msg) => {
+                    self.show_manual_pw_paths = true;
+                    self.pw_status_msg = Some(msg);
+                }
+            },
+            FileDialogKind::ExportVaultJson => match result.outcome {
+                FileDialogOutcome::Selected(path) => match profile.export_vault_json_file(&path) {
+                    Ok(()) => {
+                        self.pw_status_msg =
+                            Some(format!("Exported canonical vault JSON to '{}'.", path.display()));
+                    }
+                    Err(err) => {
+                        self.pw_status_msg = Some(format!("JSON export error: {err}"));
+                    }
+                },
+                FileDialogOutcome::Cancelled => {}
+                FileDialogOutcome::Unavailable(msg) => {
+                    self.show_manual_pw_paths = true;
+                    self.pw_status_msg = Some(msg);
+                }
+            },
+            FileDialogKind::ImportBookmarksHtml => match result.outcome {
+                FileDialogOutcome::Selected(path) => {
+                    match fs::read_to_string(&path)
+                        .map_err(|e| anyhow::anyhow!(e))
+                        .and_then(|html| profile.import_bookmarks_html(&html))
+                    {
+                        Ok(n) => {
+                            self.cache.invalidate_bookmarks();
+                            self.bm_status_msg = Some(format!(
+                                "Imported {n} bookmark(s) from '{}'.",
+                                path.display()
+                            ));
+                            if n > 0 {
+                                effects.reload_internal_pages = true;
+                            }
+                        }
+                        Err(err) => {
+                            self.bm_status_msg = Some(format!("Bookmarks import failed: {err}"));
+                        }
+                    }
+                }
+                FileDialogOutcome::Cancelled => {}
+                FileDialogOutcome::Unavailable(msg) => {
+                    self.show_manual_bm_paths = true;
+                    self.bm_status_msg = Some(msg);
+                }
+            },
+            FileDialogKind::ExportBookmarksHtml => match result.outcome {
+                FileDialogOutcome::Selected(path) => {
+                    let html = profile.export_bookmarks_html();
+                    match fs::write(&path, html) {
+                        Ok(()) => {
+                            self.bm_status_msg = Some(format!(
+                                "Exported bookmarks HTML to '{}'.",
+                                path.display()
+                            ));
+                        }
+                        Err(err) => {
+                            self.bm_status_msg = Some(format!("Bookmarks export failed: {err}"));
+                        }
+                    }
+                }
+                FileDialogOutcome::Cancelled => {}
+                FileDialogOutcome::Unavailable(msg) => {
+                    self.show_manual_bm_paths = true;
+                    self.bm_status_msg = Some(msg);
+                }
+            },
+            FileDialogKind::FirstRunImportFile => {
+                if let Some(ref mut wizard) = self.first_run_wizard {
+                    let eff = wizard.handle_file_dialog_outcome(result.outcome, profile);
+                    if eff.invalidate_bookmarks {
+                        self.cache.invalidate_bookmarks();
+                    }
+                    if eff.invalidate_vault {
+                        self.cache.invalidate_vault();
+                    }
+                    if eff.reload_internal_pages {
+                        effects.reload_internal_pages = true;
+                    }
+                }
+            }
+            FileDialogKind::LoadExtensionFile | FileDialogKind::LoadExtensionFolder => {
+                match result.outcome {
+                    FileDialogOutcome::Selected(path) => {
+                        match profile.install_extension_from_path(&path) {
+                            Ok(ext_id) => {
+                                self.cache.invalidate_extensions();
+                                self.ext_status_msg =
+                                    Some(format!("Installed extension '{ext_id}'."));
+                                self.ext_load_path.clear();
+                                effects.refresh_extensions = true;
+                                effects.reload_internal_pages = true;
+                            }
+                            Err(err) => {
+                                self.ext_status_msg = Some(format!("Install failed: {err}"));
+                            }
+                        }
+                    }
+                    FileDialogOutcome::Cancelled => {}
+                    FileDialogOutcome::Unavailable(msg) => {
+                        self.ext_status_msg = Some(msg);
+                    }
+                }
+            }
+            FileDialogKind::PickWidevineCdm => match result.outcome {
+                FileDialogOutcome::Selected(path) => {
+                    let path_str = path.to_string_lossy().into_owned();
+                    self.drm_cdm_path_input = path_str.clone();
+                    profile.set_widevine_cdm_path(Some(&path_str));
+                    let updated =
+                        crate::drm::detect_drm_status(profile.widevine_cdm_path().as_deref());
+                    self.drm_status_msg =
+                        Some(format!("Widevine status: {}", updated.widevine_badge()));
+                    self.cached_drm_status = Some(updated);
+                }
+                FileDialogOutcome::Cancelled => {}
+                FileDialogOutcome::Unavailable(msg) => {
+                    self.drm_status_msg = Some(msg);
+                }
+            },
+        }
+
+        effects
     }
 
     /// Returns the last painted WebView ID tracked by [`BrowserChrome::render`].
@@ -663,7 +941,15 @@ impl BrowserChrome {
 
         // 2. Collapsible Right Side-Drawer (Bookmarks, History, Vault, Extensions, Themes, Security, System).
         if let Some(drawer_tab) = self.active_drawer {
-            self.render_side_drawer(ui, engine, drawer_tab, active_meta.as_ref(), colors, is_incognito);
+            self.render_side_drawer(
+                ui,
+                engine,
+                drawer_tab,
+                active_meta.as_ref(),
+                colors,
+                is_incognito,
+                &mut window_actions.file_dialog,
+            );
         }
 
         // 3. Dockable Chrome DevTools-style Developer Toolset (Bottom or Right).
@@ -751,11 +1037,36 @@ impl BrowserChrome {
             });
         }
 
-        // 6. Chrome & web content modals (Bookmark editor, delete browsing data, alert/confirm/prompt, permissions).
+        // 6. Chrome & web content modals (First-Run/Importer, Bookmark editor, delete browsing data, alert/confirm/prompt, permissions).
+        if let Some(mut wizard) = self.first_run_wizard.take() {
+            let outcome = wizard.render(ui.ctx(), engine, colors, self.file_dialog_busy);
+            if outcome.invalidate_bookmarks {
+                self.cache.invalidate_bookmarks();
+            }
+            if outcome.invalidate_vault {
+                self.cache.invalidate_vault();
+            }
+            if outcome.invalidate_theme {
+                self.cache.invalidate_theme();
+            }
+            if outcome.reload_internal_pages {
+                engine.reload_internal_pages();
+            }
+            if window_actions.file_dialog.is_none() && outcome.file_dialog.is_some() {
+                window_actions.file_dialog = outcome.file_dialog;
+            }
+            if outcome.keep_open {
+                self.first_run_wizard = Some(wizard);
+            }
+        }
         self.render_bookmark_editor_modal(ui.ctx(), engine);
         self.render_delete_browsing_data_modal(ui.ctx(), engine, colors);
         self.render_active_dialogs(ui.ctx(), engine);
         self.render_permission_prompts(ui.ctx(), engine);
+
+        if window_actions.file_dialog.is_some() {
+            self.file_dialog_busy = true;
+        }
 
         window_actions
     }
@@ -1536,6 +1847,12 @@ impl BrowserChrome {
                         self.toggle_drawer(DrawerTab::Extensions);
                         close_popup = true;
                     }
+                    if overflow_menu_row(ui, "⬇", "Import from another browser…", "›", colors)
+                        .clicked()
+                    {
+                        self.open_first_run_wizard(Arc::clone(&engine.profile), false);
+                        close_popup = true;
+                    }
                     #[cfg(target_os = "macos")]
                     let del_sc = "⌘⇧⌫";
                     #[cfg(not(target_os = "macos"))]
@@ -2031,6 +2348,7 @@ impl BrowserChrome {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_side_drawer(
         &mut self,
         ui: &mut Ui,
@@ -2039,6 +2357,7 @@ impl BrowserChrome {
         active_meta: Option<&TabMetadata>,
         colors: ChromeColors,
         is_incognito: bool,
+        file_dialog_out: &mut Option<FileDialogRequest>,
     ) {
         let frame = Frame::default()
             .fill(colors.panel_bg)
@@ -2078,14 +2397,30 @@ impl BrowserChrome {
 
                 ScrollArea::vertical().show(ui, |ui| match active_tab {
                     DrawerTab::Bookmarks => {
-                        self.render_bookmarks_drawer(ui, engine, active_meta, colors);
+                        self.render_bookmarks_drawer(
+                            ui,
+                            engine,
+                            active_meta,
+                            colors,
+                            file_dialog_out,
+                        );
                     }
                     DrawerTab::History => self.render_history_drawer(ui, engine, colors),
-                    DrawerTab::Passwords => self.render_passwords_drawer(ui, engine, active_meta),
-                    DrawerTab::Extensions => self.render_extensions_drawer(ui, engine),
+                    DrawerTab::Passwords => self.render_passwords_drawer(
+                        ui,
+                        engine,
+                        active_meta,
+                        colors,
+                        file_dialog_out,
+                    ),
+                    DrawerTab::Extensions => {
+                        self.render_extensions_drawer(ui, engine, file_dialog_out);
+                    }
                     DrawerTab::Themes => self.render_themes_drawer(ui, engine, colors, is_incognito),
                     DrawerTab::Security => self.render_security_drawer(ui, engine),
-                    DrawerTab::System => self.render_system_drawer(ui, engine, colors),
+                    DrawerTab::System => {
+                        self.render_system_drawer(ui, engine, colors, file_dialog_out);
+                    }
                 });
             });
     }
@@ -2096,6 +2431,7 @@ impl BrowserChrome {
         engine: &Rc<BrowserEngine>,
         active_meta: Option<&TabMetadata>,
         colors: ChromeColors,
+        file_dialog_out: &mut Option<FileDialogRequest>,
     ) {
         self.cache.ensure_bookmarks(&engine.profile);
 
@@ -2280,8 +2616,50 @@ impl BrowserChrome {
         });
 
         ui.separator();
-        ui.collapsing("Import / Export Netscape HTML", |ui| {
-            ui.label("HTML file path:");
+        ui.label(RichText::new("Import & Export Bookmarks").strong());
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button("Auto-Import from Browser…")
+                .on_hover_text("Discover and import bookmarks, history, and passwords from Chrome, Edge, Brave, Firefox, or Safari")
+                .clicked()
+            {
+                self.open_first_run_wizard(Arc::clone(&engine.profile), false);
+            }
+            if ui
+                .add_enabled(
+                    !self.file_dialog_busy,
+                    Button::new("Import Bookmarks HTML…"),
+                )
+                .on_hover_text("Pick a Netscape Bookmarks HTML file to import")
+                .clicked()
+            {
+                *file_dialog_out = Some(FileDialogRequest::import_bookmarks_html());
+            }
+            if ui
+                .add_enabled(
+                    !self.file_dialog_busy,
+                    Button::new("Export Bookmarks HTML…"),
+                )
+                .on_hover_text("Save all bookmarks to a Netscape Bookmarks HTML file")
+                .clicked()
+            {
+                *file_dialog_out = Some(FileDialogRequest::export_bookmarks_html());
+            }
+        });
+        if let Some(ref msg) = self.bm_status_msg {
+            ui.label(RichText::new(msg).small().color(colors.text_secondary));
+        }
+
+        let manual_bm_label = if self.show_manual_bm_paths {
+            "▾ Manual file path…"
+        } else {
+            "▸ Manual file path…"
+        };
+        if ui.small_button(manual_bm_label).clicked() {
+            self.show_manual_bm_paths = !self.show_manual_bm_paths;
+        }
+        if self.show_manual_bm_paths {
+            ui.label(RichText::new("HTML file path:").small());
             ui.text_edit_singleline(&mut self.bm_html_path);
             ui.horizontal(|ui| {
                 if ui.button("Import HTML").clicked() && !self.bm_html_path.trim().is_empty() {
@@ -2292,8 +2670,13 @@ impl BrowserChrome {
                     {
                         Ok(n) => {
                             self.cache.invalidate_bookmarks();
-                            self.bm_status_msg =
-                                Some(format!("Imported {n} bookmark(s) from '{}'.", path.display()));
+                            if n > 0 {
+                                engine.reload_internal_pages();
+                            }
+                            self.bm_status_msg = Some(format!(
+                                "Imported {n} bookmark(s) from '{}'.",
+                                path.display()
+                            ));
                         }
                         Err(err) => {
                             self.bm_status_msg = Some(format!("Import failed: {err}"));
@@ -2314,7 +2697,7 @@ impl BrowserChrome {
                     }
                 }
             });
-        });
+        }
     }
 
     fn render_history_drawer(
@@ -2516,11 +2899,13 @@ impl BrowserChrome {
         ui: &mut Ui,
         engine: &Rc<BrowserEngine>,
         active_meta: Option<&TabMetadata>,
+        colors: ChromeColors,
+        file_dialog_out: &mut Option<FileDialogRequest>,
     ) {
         ui.heading("Passwords & Passkeys");
 
         if let Some(ref msg) = self.pw_status_msg {
-            ui.label(RichText::new(msg).small());
+            ui.label(RichText::new(msg).small().color(colors.text_secondary));
         }
 
         // Quick autofill section for current site
@@ -2670,22 +3055,113 @@ impl BrowserChrome {
         }
 
         ui.separator();
-        ui.collapsing("Import / Export Vault", |ui| {
-            ui.label("Import (Chrome/Firefox/Safari/Bitwarden/Chromium SQLite):");
+        ui.label(RichText::new("Import & Export Vault").strong());
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button("Auto-Import from Browser…")
+                .on_hover_text("Discover and import passwords, bookmarks, and history from Chrome, Edge, Brave, Firefox, or Safari")
+                .clicked()
+            {
+                self.open_first_run_wizard(Arc::clone(&engine.profile), false);
+            }
+            if ui
+                .add_enabled(!self.file_dialog_busy, Button::new("Import Passwords…"))
+                .on_hover_text(
+                    "Import from Chrome/Edge/Brave/Opera/Vivaldi CSV, Firefox CSV/logins.json, \
+                     Safari CSV, Bitwarden JSON/CSV, .avault backup, or Chromium Login Data",
+                )
+                .clicked()
+            {
+                *file_dialog_out = Some(FileDialogRequest::import_passwords());
+            }
+        });
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Duplicates:").small().color(colors.text_secondary));
+            for (policy, label) in [
+                (ImportConflictPolicy::SkipDuplicates, "Skip duplicates"),
+                (ImportConflictPolicy::Overwrite, "Overwrite"),
+                (ImportConflictPolicy::KeepBoth, "Keep both"),
+            ] {
+                if ui
+                    .selectable_label(self.pw_conflict_policy == policy, RichText::new(label).small())
+                    .clicked()
+                {
+                    self.pw_conflict_policy = policy;
+                }
+            }
+        });
+
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(!self.file_dialog_busy, Button::new("Export Chrome CSV…"))
+                .on_hover_text("Export passwords in Chrome/Edge/Brave-compatible CSV format (0600 permissions)")
+                .clicked()
+            {
+                *file_dialog_out = Some(FileDialogRequest::export_passwords_csv());
+            }
+            if ui
+                .add_enabled(!self.file_dialog_busy, Button::new("Export Encrypted .avault…"))
+                .on_hover_text("Export Argon2id + XChaCha20-Poly1305 encrypted .avault archive")
+                .clicked()
+            {
+                *file_dialog_out = Some(FileDialogRequest::export_vault_avault());
+            }
+            if ui
+                .add_enabled(!self.file_dialog_busy, Button::new("Export JSON…"))
+                .on_hover_text("Export canonical Astralis vault JSON (0600 permissions)")
+                .clicked()
+            {
+                *file_dialog_out = Some(FileDialogRequest::export_vault_json());
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(".avault passphrase:").small());
+            ui.add(
+                TextEdit::singleline(&mut self.pw_export_passphrase)
+                    .password(true)
+                    .hint_text("Optional custom backup passphrase…"),
+            );
+        });
+
+        if let Some(ref msg) = self.pw_status_msg {
+            ui.label(RichText::new(msg).small().color(colors.text_secondary));
+        }
+
+        let manual_pw_label = if self.show_manual_pw_paths {
+            "▾ Manual file path…"
+        } else {
+            "▸ Manual file path…"
+        };
+        if ui.small_button(manual_pw_label).clicked() {
+            self.show_manual_pw_paths = !self.show_manual_pw_paths;
+        }
+        if self.show_manual_pw_paths {
+            ui.label(
+                RichText::new("Import file (CSV / JSON / .avault / Chromium Login Data):")
+                    .small(),
+            );
             ui.horizontal(|ui| {
                 ui.text_edit_singleline(&mut self.pw_import_path);
                 if ui.button("Import").clicked() && !self.pw_import_path.trim().is_empty() {
                     let path = PathBuf::from(self.pw_import_path.trim());
-                    match engine
-                        .profile
-                        .import_passwords_from_file(&path, &ImportOptions::default())
-                    {
+                    let opts = ImportOptions {
+                        conflict_policy: self.pw_conflict_policy,
+                        ..ImportOptions::default()
+                    };
+                    let display_name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("file");
+                    match engine.profile.import_passwords_from_file(&path, &opts) {
                         Ok(rep) => {
                             self.cache.invalidate_vault();
-                            self.pw_status_msg = Some(format!(
-                                "Imported {} ({:?}, skipped {}, failed {})",
-                                rep.imported, rep.format_detected, rep.skipped, rep.failed
-                            ));
+                            if rep.imported > 0 || rep.updated > 0 {
+                                engine.reload_internal_pages();
+                            }
+                            self.pw_status_msg =
+                                Some(format_password_import_status(display_name, &rep));
                         }
                         Err(err) => {
                             self.pw_status_msg = Some(format!("Import error: {err}"));
@@ -2694,26 +3170,62 @@ impl BrowserChrome {
                 }
             });
 
-            ui.label("Export encrypted .avault file:");
-            ui.horizontal(|ui| {
-                ui.text_edit_singleline(&mut self.pw_export_path);
-                if ui.button("Export").clicked() && !self.pw_export_path.trim().is_empty() {
+            ui.label(RichText::new("Export destination path:").small());
+            ui.text_edit_singleline(&mut self.pw_export_path);
+            ui.horizontal_wrapped(|ui| {
+                let has_path = !self.pw_export_path.trim().is_empty();
+                if ui.add_enabled(has_path, Button::new("Save CSV")).clicked() {
                     let path = PathBuf::from(self.pw_export_path.trim());
-                    match engine.profile.export_vault_file(&path, None) {
+                    match engine.profile.export_passwords_csv_file(&path) {
                         Ok(()) => {
+                            self.pw_status_msg =
+                                Some(format!("Exported Chrome CSV to '{}'.", path.display()));
+                        }
+                        Err(err) => {
+                            self.pw_status_msg = Some(format!("CSV export error: {err}"));
+                        }
+                    }
+                }
+                if ui
+                    .add_enabled(has_path, Button::new("Save .avault"))
+                    .clicked()
+                {
+                    let path = PathBuf::from(self.pw_export_path.trim());
+                    let custom = self.pw_export_passphrase.trim().to_string();
+                    let pass_opt = (!custom.is_empty()).then_some(custom.as_str());
+                    match engine.profile.export_vault_file(&path, pass_opt) {
+                        Ok(()) => {
+                            self.pw_export_passphrase.clear();
                             self.pw_status_msg =
                                 Some(format!("Exported .avault to '{}'.", path.display()));
                         }
                         Err(err) => {
-                            self.pw_status_msg = Some(format!("Export error: {err}"));
+                            self.pw_status_msg = Some(format!(".avault export error: {err}"));
+                        }
+                    }
+                }
+                if ui.add_enabled(has_path, Button::new("Save JSON")).clicked() {
+                    let path = PathBuf::from(self.pw_export_path.trim());
+                    match engine.profile.export_vault_json_file(&path) {
+                        Ok(()) => {
+                            self.pw_status_msg =
+                                Some(format!("Exported vault JSON to '{}'.", path.display()));
+                        }
+                        Err(err) => {
+                            self.pw_status_msg = Some(format!("JSON export error: {err}"));
                         }
                     }
                 }
             });
-        });
+        }
     }
 
-    fn render_extensions_drawer(&mut self, ui: &mut Ui, engine: &Rc<BrowserEngine>) {
+    fn render_extensions_drawer(
+        &mut self,
+        ui: &mut Ui,
+        engine: &Rc<BrowserEngine>,
+        file_dialog_out: &mut Option<FileDialogRequest>,
+    ) {
         ui.heading("Extensions (MV2 / MV3)");
 
         if let Some(ref msg) = self.ext_status_msg {
@@ -2721,6 +3233,22 @@ impl BrowserChrome {
         }
 
         ui.label("Load extension (unpacked dir, .zip, .xpi, or .crx):");
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(!self.file_dialog_busy, Button::new("Browse File…"))
+                .on_hover_text("Pick a .zip, .xpi, or .crx extension package")
+                .clicked()
+            {
+                *file_dialog_out = Some(FileDialogRequest::load_extension_file());
+            }
+            if ui
+                .add_enabled(!self.file_dialog_busy, Button::new("Browse Folder…"))
+                .on_hover_text("Pick an unpacked extension directory containing manifest.json")
+                .clicked()
+            {
+                *file_dialog_out = Some(FileDialogRequest::load_extension_folder());
+            }
+        });
         ui.horizontal(|ui| {
             ui.text_edit_singleline(&mut self.ext_load_path);
             if ui.button("Load").clicked() && !self.ext_load_path.trim().is_empty() {
@@ -2947,11 +3475,20 @@ impl BrowserChrome {
         ui: &mut Ui,
         engine: &Rc<BrowserEngine>,
         colors: ChromeColors,
+        file_dialog_out: &mut Option<FileDialogRequest>,
     ) {
         ui.heading("Media, DRM & System");
         ui.label(format!("Astralis v{}", crate::VERSION));
         ui.label(format!("Profile: {}", engine.profile.profile_name));
         ui.label(format!("Keyring: {}", engine.profile.keyring_backend));
+        ui.add_space(4.0);
+        if ui
+            .button("⬇ Import from Another Browser…")
+            .on_hover_text("Discover and import bookmarks, history, and passwords from Chrome, Edge, Brave, Firefox, or Safari")
+            .clicked()
+        {
+            self.open_first_run_wizard(Arc::clone(&engine.profile), false);
+        }
 
         ui.separator();
         ui.label(RichText::new("Media & DRM").strong());
@@ -3004,12 +3541,19 @@ impl BrowserChrome {
             ))
             .small(),
         );
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.add(
                 TextEdit::singleline(&mut self.drm_cdm_path_input)
                     .hint_text("/path/to/libwidevinecdm.so")
-                    .desired_width(180.0),
+                    .desired_width(160.0),
             );
+            if ui
+                .add_enabled(!self.file_dialog_busy, Button::new("Browse…"))
+                .on_hover_text("Select Widevine CDM library file")
+                .clicked()
+            {
+                *file_dialog_out = Some(FileDialogRequest::pick_widevine_cdm());
+            }
             if ui.button("Save").clicked() {
                 engine
                     .profile
@@ -3766,9 +4310,149 @@ mod tests {
 
         chrome.open_delete_browsing_data_modal();
         assert!(chrome.has_modal_open());
-        assert_eq!(ChromeWindowActions::default(), ChromeWindowActions {
-            toggle_fullscreen: false,
-            open_new_window: false,
-        });
+        assert_eq!(
+            ChromeWindowActions::default(),
+            ChromeWindowActions {
+                toggle_fullscreen: false,
+                open_new_window: false,
+                file_dialog: None,
+            }
+        );
+    }
+
+    #[test]
+    fn file_dialog_results_handle_csv_avault_json_bookmarks_and_unavailable() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let profile = BrowserProfile::open_at(
+            tmp.path().join("chrome_fd_prof"),
+            tmp.path().join("chrome_fd_cfg"),
+        )
+        .expect("persistent profile");
+        let url = Url::parse("astralis://newtab").expect("valid url");
+        let mut chrome = BrowserChrome::new(&url, &profile);
+
+        // 1. Import Chrome CSV via FileDialogKind::ImportPasswords
+        let csv_in = tmp.path().join("chrome_passwords.csv");
+        fs::write(
+            &csv_in,
+            "name,url,username,password,note\nGitHub,https://github.com/login,octocat,s3cr3t!,work account\n",
+        )
+        .unwrap();
+        chrome.file_dialog_busy = true;
+        let eff = chrome.apply_file_dialog_result(
+            FileDialogResult {
+                kind: FileDialogKind::ImportPasswords,
+                outcome: FileDialogOutcome::Selected(csv_in),
+            },
+            &profile,
+        );
+        assert!(!chrome.file_dialog_busy);
+        assert!(eff.reload_internal_pages);
+        assert_eq!(profile.vault.read().passwords().len(), 1);
+        assert_eq!(profile.vault.read().passwords()[0].password, "s3cr3t!");
+        assert!(chrome.pw_status_msg.as_deref().is_some_and(|s| s.contains("1 imported")));
+
+        // 2. Export Chrome CSV via FileDialogKind::ExportPasswordsCsv
+        let csv_out = tmp.path().join("exported.csv");
+        chrome.apply_file_dialog_result(
+            FileDialogResult {
+                kind: FileDialogKind::ExportPasswordsCsv,
+                outcome: FileDialogOutcome::Selected(csv_out.clone()),
+            },
+            &profile,
+        );
+        let exported_csv = fs::read_to_string(&csv_out).unwrap();
+        assert!(exported_csv.contains("name,url,username,password,note"));
+        assert!(exported_csv.contains("octocat"));
+        assert!(exported_csv.contains("s3cr3t!"));
+
+        // 3. Export encrypted .avault (with default profile key so re-import works seamlessly)
+        let avault_out = tmp.path().join("backup.avault");
+        chrome.apply_file_dialog_result(
+            FileDialogResult {
+                kind: FileDialogKind::ExportVaultAvault,
+                outcome: FileDialogOutcome::Selected(avault_out.clone()),
+            },
+            &profile,
+        );
+        assert!(avault_out.is_file());
+        let avault_raw = fs::read_to_string(&avault_out).unwrap();
+        assert!(avault_raw.contains("AVAULT1"));
+        assert!(!avault_raw.contains("s3cr3t!"));
+
+        // Re-import `.avault` into same profile using profile key fallback (Overwrite updates existing).
+        chrome.pw_conflict_policy = ImportConflictPolicy::Overwrite;
+        chrome.apply_file_dialog_result(
+            FileDialogResult {
+                kind: FileDialogKind::ImportPasswords,
+                outcome: FileDialogOutcome::Selected(avault_out),
+            },
+            &profile,
+        );
+        assert!(chrome.pw_status_msg.as_deref().is_some_and(|s| s.contains("1 updated")));
+
+        // 4. Export canonical Vault JSON
+        let json_out = tmp.path().join("vault.json");
+        chrome.apply_file_dialog_result(
+            FileDialogResult {
+                kind: FileDialogKind::ExportVaultJson,
+                outcome: FileDialogOutcome::Selected(json_out.clone()),
+            },
+            &profile,
+        );
+        let json_text = fs::read_to_string(&json_out).unwrap();
+        assert!(json_text.contains("schema_version"));
+        assert!(json_text.contains("octocat"));
+
+        // 5. Bookmarks HTML export & re-import
+        profile
+            .add_bookmark("Servo".into(), "https://servo.org/".into())
+            .unwrap();
+        let bm_out = tmp.path().join("bookmarks.html");
+        chrome.apply_file_dialog_result(
+            FileDialogResult {
+                kind: FileDialogKind::ExportBookmarksHtml,
+                outcome: FileDialogOutcome::Selected(bm_out.clone()),
+            },
+            &profile,
+        );
+        assert!(fs::read_to_string(&bm_out).unwrap().contains("https://servo.org/"));
+
+        profile.remove_bookmark_by_url("https://servo.org/").unwrap();
+        assert!(profile.list_bookmarks().is_empty());
+        let bm_eff = chrome.apply_file_dialog_result(
+            FileDialogResult {
+                kind: FileDialogKind::ImportBookmarksHtml,
+                outcome: FileDialogOutcome::Selected(bm_out),
+            },
+            &profile,
+        );
+        assert!(bm_eff.reload_internal_pages);
+        assert!(profile.is_bookmarked("https://servo.org/"));
+
+        // 6. Unavailable native dialog auto-expands manual path fallback and clears busy flag
+        chrome.file_dialog_busy = true;
+        chrome.apply_file_dialog_result(
+            FileDialogResult {
+                kind: FileDialogKind::ImportPasswords,
+                outcome: FileDialogOutcome::Unavailable("no portal".into()),
+            },
+            &profile,
+        );
+        assert!(!chrome.file_dialog_busy);
+        assert!(chrome.show_manual_pw_paths);
+        assert_eq!(chrome.pw_status_msg.as_deref(), Some("no portal"));
+
+        chrome.file_dialog_busy = true;
+        chrome.apply_file_dialog_result(
+            FileDialogResult {
+                kind: FileDialogKind::ImportBookmarksHtml,
+                outcome: FileDialogOutcome::Unavailable("no bm portal".into()),
+            },
+            &profile,
+        );
+        assert!(!chrome.file_dialog_busy);
+        assert!(chrome.show_manual_bm_paths);
+        assert_eq!(chrome.bm_status_msg.as_deref(), Some("no bm portal"));
     }
 }

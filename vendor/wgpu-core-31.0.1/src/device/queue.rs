@@ -773,6 +773,39 @@ impl PendingWrites {
         Ok(staging_buffers)
     }
 
+    /// Record destination buffer transitions hoisted in this batch without touching
+    /// staging buffer transitions (used by [`Queue::submit_batch`], which emits a
+    /// single staging `MAP_WRITE -> COPY_SRC` transit pass at the front of the batch).
+    fn record_hoisted_buffer_barriers(
+        &mut self,
+        encoder: &mut EncoderInFlight,
+        snatch_guard: &SnatchGuard,
+    ) -> Result<(), DeviceError> {
+        let buffer_barriers = mem::take(&mut self.hoisted_buffer_barriers);
+
+        let barriers = buffer_barriers
+            .iter()
+            .filter_map(|(buffer, usage)| {
+                // The buffer may have been destroyed since the copy was
+                // recorded, in which case there is nothing to sync.
+                Some(hal::BufferBarrier {
+                    buffer: buffer.raw(snatch_guard)?,
+                    usage: usage.clone(),
+                })
+            })
+            .collect::<Vec<_>>();
+
+        if !barriers.is_empty() {
+            encoder
+                .inner
+                .open_pass(Some("(wgpu internal) PendingWrites Transit"))?;
+            unsafe { encoder.inner.raw.transition_buffers(&barriers) };
+            encoder.inner.close_and_push_front()?;
+        }
+
+        Ok(())
+    }
+
     fn pre_submit(
         &mut self,
         command_allocator: &CommandAllocator,
@@ -826,6 +859,69 @@ impl PendingWrites {
             Ok(Some(encoder))
         } else {
             debug_assert!(self.active_staging_chunk.is_none());
+            self.dst_buffers.clear();
+            self.dst_textures.clear();
+            self.copied_blas_s.clear();
+            self.written_shader_binding_data.clear();
+            Ok(None)
+        }
+    }
+
+    /// Finish the current pending-writes command encoder without flushing the open
+    /// pooled staging chunk yet, allowing subsequent write groups in the same
+    /// [`Queue::submit_batch`] to keep sub-allocating from the same 256 KiB chunk.
+    ///
+    /// Already-flushed staging buffers (from chunk rollovers or large writes) are
+    /// moved into `batch_staging_buffers` so [`Queue::submit_batch`] can emit one
+    /// combined `MAP_WRITE -> COPY_SRC` transit pass at the front of the submission.
+    fn pre_submit_deferred_staging(
+        &mut self,
+        command_allocator: &CommandAllocator,
+        device: &Arc<Device>,
+        queue: &Queue,
+        snatch_guard: &SnatchGuard,
+        batch_staging_buffers: &mut Vec<FlushedStagingBuffer>,
+    ) -> Result<Option<EncoderInFlight>, DeviceError> {
+        if self.is_recording {
+            batch_staging_buffers.extend(mem::take(&mut self.hoisted_staging_buffers));
+
+            let pending_buffers = mem::take(&mut self.dst_buffers);
+            let pending_textures = mem::take(&mut self.dst_textures);
+            let pending_blas_s = mem::take(&mut self.copied_blas_s);
+            let pending_shader_binding_data = mem::take(&mut self.written_shader_binding_data);
+
+            let cmd_buf = unsafe { self.command_encoder.end_encoding() }
+                .map_err(|e| device.handle_hal_error(e))?;
+            self.is_recording = false;
+
+            let new_encoder = command_allocator
+                .acquire_encoder(device.raw(), queue.raw())
+                .map_err(|e| device.handle_hal_error(e))?;
+
+            let mut encoder = EncoderInFlight {
+                inner: crate::command::InnerCommandEncoder {
+                    raw: ManuallyDrop::new(mem::replace(&mut self.command_encoder, new_encoder)),
+                    list: vec![cmd_buf],
+                    device: device.clone(),
+                    is_open: false,
+                    api: crate::command::EncodingApi::InternalUse,
+                    label: "(wgpu internal) PendingWrites command encoder".into(),
+                },
+                trackers: Tracker::new(device.ordered_buffer_usages, device.ordered_texture_usages),
+                temp_resources: mem::take(&mut self.temp_resources),
+                _indirect_draw_validation_resources: crate::indirect_validation::DrawResources::new(
+                    device.clone(),
+                ),
+                pending_buffers,
+                pending_textures,
+                pending_blas_s,
+                _pending_shader_binding_data: pending_shader_binding_data,
+            };
+
+            self.record_hoisted_buffer_barriers(&mut encoder, snatch_guard)?;
+
+            Ok(Some(encoder))
+        } else {
             self.dst_buffers.clear();
             self.dst_textures.clear();
             self.copied_blas_s.clear();
@@ -1029,9 +1125,112 @@ impl<'a> PendingSubmission<'a> {
     }
 }
 
+/// A single queue operation within a coalesced [`Queue::submit_batch`] call.
+pub enum QueueBatchOp<'a> {
+    /// Enqueue a buffer write (equivalent to [`Queue::write_buffer`]) at this exact
+    /// point on the queue timeline.
+    WriteBuffer {
+        buffer: Arc<Buffer>,
+        offset: wgt::BufferAddress,
+        data: &'a [u8],
+    },
+    /// Submit command buffers (equivalent to [`Queue::submit`]) at this exact point
+    /// on the queue timeline, with independent per-submit validation and error isolation.
+    Submit(&'a [Arc<CommandBuffer>]),
+}
+
+enum QueueBatchDeferredError {
+    Write(QueueWriteError),
+    Submit(QueueSubmitError),
+}
+
 //TODO: move out common parts of write_xxx.
 
 impl Queue {
+    fn write_buffer_with_snatch_guard(
+        &self,
+        snatch_guard: &SnatchGuard,
+        buffer: Arc<Buffer>,
+        buffer_offset: wgt::BufferAddress,
+        data: &[u8],
+    ) -> Result<(), QueueWriteError> {
+        profiling::scope!("Queue::write_buffer");
+        api_log!("Queue::write_buffer");
+
+        #[cfg(feature = "trace")]
+        if let Some(ref mut trace) = *self.device.trace.lock() {
+            use crate::device::trace::DataKind;
+            let size = data.len() as u64;
+            let data = trace.make_binary(DataKind::Bin, data);
+            trace.add(Action::WriteBuffer {
+                id: buffer.to_trace(),
+                data,
+                offset: buffer_offset,
+                size,
+                queued: true,
+            });
+        }
+
+        buffer.check_is_valid()?;
+        self.device.check_is_valid()?;
+
+        let data_size = data.len() as wgt::BufferAddress;
+
+        self.same_device_as(buffer.as_ref())?;
+
+        let data_size = if let Some(data_size) = wgt::BufferSize::new(data_size) {
+            data_size
+        } else {
+            self.validate_write_buffer_impl(buffer.as_ref(), buffer_offset, 0)?;
+
+            log::trace!("Ignoring write_buffer of size 0");
+            return Ok(());
+        };
+
+        if data_size.get() <= MAX_POOLED_WRITE_SIZE {
+            let mut pending_writes = self.pending_writes.lock();
+
+            self.device.check_is_valid()?;
+            let dst_raw = buffer.try_raw(snatch_guard)?;
+            self.validate_write_buffer_impl(&buffer, buffer_offset, data_size.get())?;
+
+            pending_writes.write_buffer_pooled(
+                &self.device,
+                &self.staging_pool,
+                snatch_guard,
+                &buffer,
+                dst_raw,
+                buffer_offset,
+                data,
+                data_size,
+            )?;
+
+            return Ok(());
+        }
+
+        let mut staging_buffer = StagingBuffer::new(&self.device, data_size)?;
+
+        let staging_buffer = {
+            profiling::scope!("copy");
+            staging_buffer.write_exact(data);
+            staging_buffer.flush()
+        };
+
+        let mut pending_writes = self.pending_writes.lock();
+
+        let result = self.write_staging_buffer_impl(
+            snatch_guard,
+            &mut pending_writes,
+            &staging_buffer,
+            buffer,
+            buffer_offset,
+        );
+
+        pending_writes.consume(staging_buffer);
+
+        result
+    }
+
     pub(crate) fn write_buffer_inner(
         &self,
         buffer: Arc<Buffer>,
@@ -2131,6 +2330,500 @@ impl Queue {
         }
     }
 
+    fn drain_pending_writes_for_batch(
+        &self,
+        submission: &mut PendingSubmission<'_>,
+        pending_writes: &mut PendingWrites,
+        batch_staging_buffers: &mut Vec<FlushedStagingBuffer>,
+    ) -> Result<(), DeviceError> {
+        if !pending_writes.is_recording {
+            pending_writes.dst_buffers.clear();
+            pending_writes.dst_textures.clear();
+            pending_writes.copied_blas_s.clear();
+            pending_writes.written_shader_binding_data.clear();
+            return Ok(());
+        }
+
+        let mut used_surface_textures = track::TextureUsageScope::default();
+        used_surface_textures.set_size(self.device.tracker_indices.textures.size());
+        for texture in pending_writes.dst_textures.values() {
+            match texture.try_inner(&submission.snatch_guard) {
+                Ok(TextureInner::Native { .. }) => {}
+                Ok(TextureInner::Surface { .. }) => {
+                    submission
+                        .surface_textures
+                        .insert(Arc::as_ptr(texture), texture.clone());
+
+                    unsafe {
+                        used_surface_textures
+                            .merge_single(texture, None, wgt::TextureUses::PRESENT)
+                            .unwrap()
+                    };
+                }
+                Err(InvalidOrDestroyedResourceError::DestroyedResource(_)) => {}
+                Err(InvalidOrDestroyedResourceError::InvalidResource(_)) => {
+                    unreachable!()
+                }
+            }
+        }
+
+        if !used_surface_textures.is_empty() {
+            let mut trackers = self.device.trackers.lock();
+
+            let texture_barriers = trackers
+                .textures
+                .set_from_usage_scope_and_drain_transitions(
+                    &used_surface_textures,
+                    &submission.snatch_guard,
+                )
+                .collect::<Vec<_>>();
+            unsafe {
+                pending_writes
+                    .command_encoder
+                    .transition_textures(&texture_barriers);
+            }
+        }
+
+        if let Some(pending_execution) = pending_writes.pre_submit_deferred_staging(
+            &self.device.command_allocator,
+            &self.device,
+            self,
+            &submission.snatch_guard,
+            batch_staging_buffers,
+        )? {
+            submission.executions.push(pending_execution);
+        }
+
+        Ok(())
+    }
+
+    fn submit_batch_prepared<'a>(
+        &self,
+        prepared: PendingSubmission<'a>,
+        batch_staging_buffers: Vec<FlushedStagingBuffer>,
+    ) -> Result<SubmissionResult<'a>, DeviceError> {
+        // Keep `snatch_guard` declared before `command_index_guard` so early returns
+        // release locks in strict LIFO order (`DEVICE_COMMAND_INDICES` before
+        // `DEVICE_SNATCHABLE_LOCK`).
+        let PendingSubmission {
+            queue: _,
+            snatch_guard,
+            command_index_guard,
+            mut executions,
+            surface_textures,
+            index: submit_index,
+        } = prepared;
+
+        if !batch_staging_buffers.is_empty() {
+            debug_assert!(!executions.is_empty());
+            if let Some(first_encoder) = executions.first_mut() {
+                let barriers = batch_staging_buffers
+                    .iter()
+                    .map(|staging_buffer| hal::BufferBarrier {
+                        buffer: staging_buffer.raw(),
+                        usage: hal::StateTransition {
+                            from: wgt::BufferUses::MAP_WRITE,
+                            to: wgt::BufferUses::COPY_SRC,
+                        },
+                    })
+                    .collect::<Vec<_>>();
+                first_encoder
+                    .inner
+                    .open_pass(Some("(wgpu internal) Batch Staging Transit"))?;
+                unsafe { first_encoder.inner.raw.transition_buffers(&barriers) };
+                first_encoder.inner.close_and_push_front()?;
+                first_encoder.temp_resources.extend(
+                    batch_staging_buffers
+                        .into_iter()
+                        .map(TempResource::StagingBuffer),
+                );
+            }
+        }
+
+        {
+            let hal_command_buffers = executions
+                .iter()
+                .flat_map(|e| e.inner.list.iter().map(|b| b.as_ref()))
+                .collect::<Vec<_>>();
+
+            let mut submit_surface_textures =
+                SmallVec::<[&dyn hal::DynSurfaceTexture; 2]>::with_capacity(surface_textures.len());
+            for texture in surface_textures.values() {
+                let raw = match texture.try_inner(&snatch_guard).ok() {
+                    Some(TextureInner::Surface { raw, .. }) => raw.as_ref(),
+                    _ => unreachable!(),
+                };
+                submit_surface_textures.push(raw);
+            }
+
+            unsafe {
+                self.raw().submit(
+                    &hal_command_buffers,
+                    &submit_surface_textures,
+                    (self.device.fence.as_ref(), submit_index),
+                )
+            }
+            .map_err(|e| self.device.handle_hal_error(e))?;
+
+            self.device
+                .last_successful_submission_index
+                .fetch_max(submit_index, Ordering::SeqCst);
+        }
+
+        self.lock_life().track_submission(submit_index, executions);
+
+        drop(command_index_guard);
+
+        Ok(SubmissionResult { snatch_guard })
+    }
+
+    fn report_batch_deferred_errors(&self, errors: SmallVec<[QueueBatchDeferredError; 1]>) {
+        for err in errors {
+            match err {
+                QueueBatchDeferredError::Write(e) => {
+                    self.device
+                        .handle_error(e, Some(self.label()), "Queue::write_buffer");
+                }
+                QueueBatchDeferredError::Submit(e) => {
+                    self.device
+                        .handle_error(e, Some(self.label()), "Queue::submit");
+                }
+            }
+        }
+    }
+
+    /// Execute a sequence of interleaved `WriteBuffer` and `Submit` operations on
+    /// this queue as a single HAL submission + single `Device::maintain(Poll)`,
+    /// preserving exact queue-timeline ordering, resource transition barriers,
+    /// and independent per-submit validation and error isolation.
+    pub fn submit_batch(&self, ops: &[QueueBatchOp<'_>]) -> Option<SubmissionIndex> {
+        profiling::scope!("Queue::submit_batch");
+        api_log!("Queue::submit_batch ({} ops)", ops.len());
+
+        if ops.is_empty() {
+            return None;
+        }
+
+        // Declared before acquiring any ranked locks so on any early return they drop
+        // only after all ranked lock guards have been released.
+        let mut deferred_errors: SmallVec<[QueueBatchDeferredError; 1]> = SmallVec::new();
+        let mut batch_staging_buffers: Vec<FlushedStagingBuffer> = Vec::new();
+
+        let snatch_guard = self.device.snatchable_lock.read();
+        let mut submission = match self.allocate_submission(snatch_guard) {
+            Ok(submission) => submission,
+            Err(e) => {
+                self.device.handle_error(
+                    QueueSubmitError::Queue(e),
+                    Some(self.label()),
+                    "Queue::submit",
+                );
+                return None;
+            }
+        };
+        let submit_index = submission.index;
+
+        let mut lose_device_on_error = false;
+        let mut successfully_submitted = false;
+        let mut any_valid_submit = false;
+
+        let res: Result<Option<crate::device::UserClosures>, QueueSubmitError> = 'error: {
+            for op in ops {
+                match op {
+                    QueueBatchOp::WriteBuffer {
+                        buffer,
+                        offset,
+                        data,
+                    } => {
+                        if let Err(err) = self.write_buffer_with_snatch_guard(
+                            &submission.snatch_guard,
+                            buffer.clone(),
+                            *offset,
+                            data,
+                        ) {
+                            deferred_errors.push(QueueBatchDeferredError::Write(err));
+                        }
+                    }
+                    QueueBatchOp::Submit(command_buffers) => {
+                        let mut used_surface_textures = track::TextureUsageScope::default();
+                        let mut baked_command_buffers = Vec::with_capacity(command_buffers.len());
+                        let mut first_error = None;
+
+                        if !command_buffers.is_empty() {
+                            profiling::scope!("prepare");
+
+                            #[deny(clippy::question_mark_used)]
+                            for command_buffer in *command_buffers {
+                                profiling::scope!("process command buffer");
+
+                                used_surface_textures
+                                    .set_size(self.device.tracker_indices.textures.size());
+
+                                #[cfg_attr(not(feature = "trace"), expect(unused_mut))]
+                                let mut cmd_buf_data = command_buffer.take_finished();
+
+                                if first_error.is_some() {
+                                    continue;
+                                }
+
+                                #[cfg(feature = "trace")]
+                                let trace_commands = cmd_buf_data
+                                    .as_mut()
+                                    .ok()
+                                    .and_then(|data| mem::take(&mut data.trace_commands));
+
+                                let baked = match cmd_buf_data {
+                                    Ok(cmd_buf_data) => {
+                                        let res = validate_command_buffer(
+                                            command_buffer,
+                                            self,
+                                            &cmd_buf_data,
+                                            &submission.snatch_guard,
+                                            &mut submission.surface_textures,
+                                            &mut used_surface_textures,
+                                            &mut submission.command_index_guard,
+                                        );
+                                        if let Err(err) = res {
+                                            #[cfg(feature = "trace")]
+                                            self.trace_failed_submission(
+                                                submit_index,
+                                                trace_commands,
+                                                err.to_string(),
+                                            );
+                                            first_error.get_or_insert(err);
+                                            continue;
+                                        }
+
+                                        #[cfg(feature = "trace")]
+                                        if let Some(commands) = trace_commands {
+                                            self.trace_submission(submit_index, commands);
+                                        }
+
+                                        cmd_buf_data.set_acceleration_structure_dependencies(
+                                            &submission.snatch_guard,
+                                        );
+                                        cmd_buf_data.into_baked_commands()
+                                    }
+                                    Err(err) => {
+                                        #[cfg(feature = "trace")]
+                                        self.trace_failed_submission(
+                                            submit_index,
+                                            trace_commands,
+                                            err.to_string(),
+                                        );
+                                        first_error.get_or_insert(err.into());
+                                        continue;
+                                    }
+                                };
+
+                                baked_command_buffers.push(baked);
+                            }
+                        }
+
+                        if let Some(err) = first_error {
+                            deferred_errors.push(QueueBatchDeferredError::Submit(err));
+                            continue;
+                        }
+
+                        any_valid_submit = true;
+                        lose_device_on_error = true;
+
+                        {
+                            let mut pending_writes = self.pending_writes.lock();
+                            if let Err(e) = self.drain_pending_writes_for_batch(
+                                &mut submission,
+                                &mut pending_writes,
+                                &mut batch_staging_buffers,
+                            ) {
+                                break 'error Err(e.into());
+                            }
+                        }
+
+                        if !baked_command_buffers.is_empty() {
+                            let mut trackers = self.device.trackers.lock();
+
+                            for mut baked in baked_command_buffers {
+                                profiling::scope!("process baked commands");
+
+                                if let Err(e) = baked.process_deferred_query_set_resolves(
+                                    &self.device,
+                                    &submission.snatch_guard,
+                                ) {
+                                    break 'error Err(e.into());
+                                }
+
+                                if let Err(e) = baked.encoder.open_pass(hal_label(
+                                    Some("(wgpu internal) Transit"),
+                                    self.device.instance_flags,
+                                )) {
+                                    break 'error Err(e.into());
+                                }
+
+                                baked.initialize_buffer_memory(
+                                    &mut trackers,
+                                    &submission.snatch_guard,
+                                );
+
+                                let depth_slice_discards = match baked.initialize_texture_memory(
+                                    &mut trackers,
+                                    &self.device,
+                                    &submission.snatch_guard,
+                                ) {
+                                    Ok(discards) => discards,
+                                    Err(e) => {
+                                        break 'error Err(QueueSubmitError::CommandEncoder(
+                                            CommandEncoderError::Clear(e),
+                                        ));
+                                    }
+                                };
+
+                                CommandEncoder::insert_barriers_from_device_tracker(
+                                    baked.encoder.raw.as_mut(),
+                                    &mut trackers,
+                                    &baked.trackers,
+                                    &submission.snatch_guard,
+                                );
+
+                                if let Err(e) = baked.encoder.close_and_push_front() {
+                                    break 'error Err(e.into());
+                                }
+
+                                if !depth_slice_discards.is_empty()
+                                    || !used_surface_textures.is_empty()
+                                {
+                                    if let Err(e) = baked.encoder.open_pass(hal_label(
+                                        Some("(wgpu internal) Finalize"),
+                                        self.device.instance_flags,
+                                    )) {
+                                        break 'error Err(e.into());
+                                    }
+
+                                    if let Err(e) = baked.initialize_discarded_depth_slices(
+                                        depth_slice_discards,
+                                        &mut trackers,
+                                        &self.device,
+                                        &submission.snatch_guard,
+                                    ) {
+                                        break 'error Err(QueueSubmitError::CommandEncoder(
+                                            CommandEncoderError::Clear(e),
+                                        ));
+                                    }
+
+                                    let texture_barriers = trackers
+                                        .textures
+                                        .set_from_usage_scope_and_drain_transitions(
+                                            &used_surface_textures,
+                                            &submission.snatch_guard,
+                                        )
+                                        .collect::<Vec<_>>();
+                                    unsafe {
+                                        baked.encoder.raw.transition_textures(&texture_barriers);
+                                    };
+                                    if let Err(e) = baked.encoder.close() {
+                                        break 'error Err(e.into());
+                                    }
+                                    used_surface_textures = track::TextureUsageScope::default();
+                                }
+
+                                submission.executions.push(EncoderInFlight {
+                                    inner: baked.encoder,
+                                    trackers: baked.trackers,
+                                    temp_resources: baked.temp_resources,
+                                    _indirect_draw_validation_resources: baked
+                                        .indirect_draw_validation_resources,
+                                    pending_buffers: FastHashMap::default(),
+                                    pending_textures: FastHashMap::default(),
+                                    pending_blas_s: FastHashMap::default(),
+                                    _pending_shader_binding_data: Vec::new(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !any_valid_submit {
+                drop(submission);
+                break 'error Ok(None);
+            }
+
+            // Ensure any trailing pending writes (e.g. a WriteBuffer followed only by an
+            // invalid Submit) are drained before flushing the shared active staging chunk
+            // so `pending_writes` never retains a copy referencing a chunk owned by this
+            // submission.
+            {
+                let mut pending_writes = self.pending_writes.lock();
+                if pending_writes.is_recording {
+                    if let Err(e) = self.drain_pending_writes_for_batch(
+                        &mut submission,
+                        &mut pending_writes,
+                        &mut batch_staging_buffers,
+                    ) {
+                        break 'error Err(e.into());
+                    }
+                }
+                if !submission.executions.is_empty() {
+                    pending_writes.flush_active_staging_chunk();
+                    batch_staging_buffers
+                        .extend(mem::take(&mut pending_writes.hoisted_staging_buffers));
+                }
+            }
+
+            let SubmissionResult { snatch_guard } =
+                match self.submit_batch_prepared(submission, batch_staging_buffers) {
+                    Ok(result) => result,
+                    Err(e) => break 'error Err(e.into()),
+                };
+            drop(snatch_guard);
+            successfully_submitted = true;
+
+            profiling::scope!("cleanup");
+            lose_device_on_error = false;
+
+            let (closures, result) = self.device.maintain(wgt::PollType::Poll);
+            match result {
+                Ok(status) => {
+                    debug_assert!(matches!(
+                        status,
+                        wgt::PollStatus::QueueEmpty | wgt::PollStatus::Poll
+                    ));
+                }
+                Err(WaitIdleError::Device(err)) => break 'error Err(QueueSubmitError::Queue(err)),
+                Err(WaitIdleError::WrongSubmissionIndex(..)) => {
+                    unreachable!("Cannot get WrongSubmissionIndex from Poll")
+                }
+                Err(WaitIdleError::Timeout) => unreachable!("Cannot get Timeout from Poll"),
+            }
+
+            Ok(Some(closures))
+        };
+
+        let callbacks = match res {
+            Ok(Some(callbacks)) => callbacks,
+            Ok(None) => {
+                self.report_batch_deferred_errors(deferred_errors);
+                return None;
+            }
+            Err(e) => {
+                if lose_device_on_error {
+                    self.device.lose("submission failed");
+                }
+                self.report_batch_deferred_errors(deferred_errors);
+                self.device
+                    .handle_error(e, Some(self.label()), "Queue::submit");
+                return successfully_submitted.then_some(submit_index);
+            }
+        };
+
+        self.report_batch_deferred_errors(deferred_errors);
+        callbacks.fire();
+        self.device.lose_if_oom();
+
+        api_log!("Queue::submit_batch returned submit index {submit_index}");
+
+        Some(submit_index)
+    }
+
     /// Allocate a submission index and prepare for a submission.
     ///
     /// This is an internal API used in [`Queue::submit`] and other places within
@@ -2728,5 +3421,267 @@ mod staging_pool_tests {
         drop(queue);
         drop(device);
     }
-}
 
+    fn readback_buffer(device: &Arc<Device>, buf: &Arc<Buffer>) -> Vec<u8> {
+        let mapped = Arc::new(core::sync::atomic::AtomicBool::new(false));
+        let mapped_flag = mapped.clone();
+        buf.map_async(
+            wgt::MapMode::Read,
+            0,
+            None,
+            Some(Box::new(move |res| {
+                assert!(res.is_ok(), "map_async failed: {res:?}");
+                mapped_flag.store(true, Ordering::SeqCst);
+            })),
+        );
+        device
+            .poll(wgt::PollType::wait_indefinitely())
+            .expect("poll failed");
+        assert!(mapped.load(Ordering::SeqCst));
+        let data = {
+            let range = buf.get_mapped_range(0, None).expect("get_mapped_range");
+            range.read_slice().to_vec()
+        };
+        buf.unmap();
+        data
+    }
+
+    #[test]
+    fn submit_batch_interleaved_write_and_submit_ordering() {
+        let Some((_instance, device, queue)) = create_vulkan_device_and_queue() else {
+            return;
+        };
+
+        let shared = device.create_buffer(&wgt::BufferDescriptor {
+            label: Some("shared".into()),
+            size: 64,
+            usage: wgt::BufferUsages::COPY_DST | wgt::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let make_readback = |label| {
+            device.create_buffer(&wgt::BufferDescriptor {
+                label: Some(label),
+                size: 64,
+                usage: wgt::BufferUsages::COPY_DST | wgt::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            })
+        };
+        let out_a = make_readback("out_a".into());
+        let out_b = make_readback("out_b".into());
+        let out_c = make_readback("out_c".into());
+
+        let make_copy_cb = |dst: &Arc<Buffer>| {
+            let enc = device.create_command_encoder(&wgt::CommandEncoderDescriptor::default());
+            enc.copy_buffer_to_buffer(shared.clone(), 0, dst.clone(), 0, Some(64));
+            enc.finish(&wgt::CommandBufferDescriptor::default())
+        };
+
+        // Pre-existing write in `pending_writes` before `submit_batch`
+        queue
+            .write_buffer_inner(shared.clone(), 0, &[0x11u8; 64])
+            .expect("pre-batch write failed");
+
+        let cb1 = [make_copy_cb(&out_a)];
+        let cb2 = [make_copy_cb(&out_b)];
+        let cb3 = [make_copy_cb(&out_c)];
+
+        let idx = queue.submit_batch(&[
+            QueueBatchOp::Submit(&cb1),
+            QueueBatchOp::WriteBuffer {
+                buffer: shared.clone(),
+                offset: 0,
+                data: &[0x22u8; 64],
+            },
+            QueueBatchOp::Submit(&cb2),
+            QueueBatchOp::WriteBuffer {
+                buffer: shared.clone(),
+                offset: 0,
+                data: &[0x33u8; 64],
+            },
+            QueueBatchOp::Submit(&cb3),
+        ]);
+        assert!(idx.is_some());
+
+        assert_eq!(readback_buffer(&device, &out_a), vec![0x11u8; 64]);
+        assert_eq!(readback_buffer(&device, &out_b), vec![0x22u8; 64]);
+        assert_eq!(readback_buffer(&device, &out_c), vec![0x33u8; 64]);
+        assert_eq!(
+            queue.staging_pool.len(),
+            1,
+            "all 3 interleaved write groups should share 1 pooled 256 KiB staging chunk"
+        );
+    }
+
+    #[test]
+    fn submit_batch_error_isolation_and_trailing_write() {
+        let Some((_instance, device, queue)) = create_vulkan_device_and_queue() else {
+            return;
+        };
+
+        let shared = device.create_buffer(&wgt::BufferDescriptor {
+            label: Some("shared".into()),
+            size: 64,
+            usage: wgt::BufferUsages::COPY_DST | wgt::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let destroyed = device.create_buffer(&wgt::BufferDescriptor {
+            label: Some("destroyed".into()),
+            size: 64,
+            usage: wgt::BufferUsages::COPY_DST | wgt::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let out_a = device.create_buffer(&wgt::BufferDescriptor {
+            label: Some("out_a".into()),
+            size: 64,
+            usage: wgt::BufferUsages::COPY_DST | wgt::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let out_b = device.create_buffer(&wgt::BufferDescriptor {
+            label: Some("out_b".into()),
+            size: 64,
+            usage: wgt::BufferUsages::COPY_DST | wgt::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let enc1 = device.create_command_encoder(&wgt::CommandEncoderDescriptor::default());
+        enc1.copy_buffer_to_buffer(shared.clone(), 0, out_a.clone(), 0, Some(64));
+        let cb1 = [enc1.finish(&wgt::CommandBufferDescriptor::default())];
+
+        let enc_bad = device.create_command_encoder(&wgt::CommandEncoderDescriptor::default());
+        enc_bad.copy_buffer_to_buffer(destroyed.clone(), 0, out_b.clone(), 0, Some(64));
+        let cb_bad = [enc_bad.finish(&wgt::CommandBufferDescriptor::default())];
+        destroyed.destroy();
+
+        let enc2 = device.create_command_encoder(&wgt::CommandEncoderDescriptor::default());
+        enc2.copy_buffer_to_buffer(shared.clone(), 0, out_b.clone(), 0, Some(64));
+        let cb2 = [enc2.finish(&wgt::CommandBufferDescriptor::default())];
+
+        device.push_error_scope(wgt::error::ErrorFilter::Validation);
+        let idx = queue.submit_batch(&[
+            QueueBatchOp::WriteBuffer {
+                buffer: shared.clone(),
+                offset: 0,
+                data: &[0xAAu8; 64],
+            },
+            QueueBatchOp::Submit(&cb1),
+            // Unaligned offset triggers a validation error without poisoning subsequent ops
+            QueueBatchOp::WriteBuffer {
+                buffer: shared.clone(),
+                offset: 2,
+                data: &[0xFFu8; 4],
+            },
+            QueueBatchOp::WriteBuffer {
+                buffer: shared.clone(),
+                offset: 0,
+                data: &[0xBBu8; 64],
+            },
+            // Uses destroyed buffer -> validation error isolated to this Submit
+            QueueBatchOp::Submit(&cb_bad),
+            QueueBatchOp::Submit(&cb2),
+        ]);
+        assert!(idx.is_some());
+        let popped = device.pop_error_scope().expect("pop_error_scope");
+        assert!(
+            popped.is_some(),
+            "expected validation error from isolated invalid ops"
+        );
+
+        assert_eq!(readback_buffer(&device, &out_a), vec![0xAAu8; 64]);
+        assert_eq!(readback_buffer(&device, &out_b), vec![0xBBu8; 64]);
+
+        // Exercise valid Submit -> valid WriteBuffer -> invalid Submit (trailing pending_writes drain)
+        let enc_bad2 = device.create_command_encoder(&wgt::CommandEncoderDescriptor::default());
+        enc_bad2.copy_buffer_to_buffer(destroyed.clone(), 0, out_a.clone(), 0, Some(64));
+        let cb_bad2 = [enc_bad2.finish(&wgt::CommandBufferDescriptor::default())];
+
+        device.push_error_scope(wgt::error::ErrorFilter::Validation);
+        let idx2 = queue.submit_batch(&[
+            QueueBatchOp::Submit(&[]),
+            QueueBatchOp::WriteBuffer {
+                buffer: shared.clone(),
+                offset: 0,
+                data: &[0xCCu8; 64],
+            },
+            QueueBatchOp::Submit(&cb_bad2),
+        ]);
+        assert!(idx2.is_some());
+        assert!(device.pop_error_scope().expect("pop").is_some());
+
+        // Verify the trailing write landed cleanly on the GPU
+        let enc3 = device.create_command_encoder(&wgt::CommandEncoderDescriptor::default());
+        enc3.copy_buffer_to_buffer(shared.clone(), 0, out_a.clone(), 0, Some(64));
+        let cb3 = enc3.finish(&wgt::CommandBufferDescriptor::default());
+        queue.submit(&[cb3]).expect("post-batch submit failed");
+        assert_eq!(readback_buffer(&device, &out_a), vec![0xCCu8; 64]);
+    }
+
+    #[test]
+    fn submit_batch_30_submits_90_writes_single_staging_chunk() {
+        let Some((_instance, device, queue)) = create_vulkan_device_and_queue() else {
+            return;
+        };
+
+        let scratch = device.create_buffer(&wgt::BufferDescriptor {
+            label: Some("scratch".into()),
+            size: 192,
+            usage: wgt::BufferUsages::COPY_DST | wgt::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let dst = device.create_buffer(&wgt::BufferDescriptor {
+            label: Some("dst".into()),
+            size: 30 * 192,
+            usage: wgt::BufferUsages::COPY_DST | wgt::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let mut steady_buffers_count = None;
+        for frame in 0..5u8 {
+            let mut payloads: Vec<[u8; 64]> = Vec::with_capacity(90);
+            let mut cbs: Vec<[Arc<CommandBuffer>; 1]> = Vec::with_capacity(30);
+            let mut expected = vec![0u8; 30 * 192];
+
+            for pass in 0..30usize {
+                for w in 0..3usize {
+                    let val = frame.wrapping_mul(37).wrapping_add((pass * 3 + w) as u8);
+                    payloads.push([val; 64]);
+                    let dst_off = pass * 192 + w * 64;
+                    expected[dst_off..dst_off + 64].fill(val);
+                }
+                let enc = device.create_command_encoder(&wgt::CommandEncoderDescriptor::default());
+                enc.copy_buffer_to_buffer(
+                    scratch.clone(),
+                    0,
+                    dst.clone(),
+                    (pass * 192) as u64,
+                    Some(192),
+                );
+                cbs.push([enc.finish(&wgt::CommandBufferDescriptor::default())]);
+            }
+
+            let mut ops = Vec::with_capacity(120);
+            for pass in 0..30usize {
+                for w in 0..3usize {
+                    ops.push(QueueBatchOp::WriteBuffer {
+                        buffer: scratch.clone(),
+                        offset: (w * 64) as u64,
+                        data: &payloads[pass * 3 + w],
+                    });
+                }
+                ops.push(QueueBatchOp::Submit(&cbs[pass]));
+            }
+
+            assert!(queue.submit_batch(&ops).is_some());
+            assert_eq!(readback_buffer(&device, &dst), expected);
+            assert_eq!(queue.staging_pool.len(), 1);
+
+            let live_buffers = device.get_hal_counters().buffers.read();
+            if frame >= 1 {
+                if let Some(prev) = steady_buffers_count {
+                    assert_eq!(live_buffers, prev, "HAL buffer leak at frame {frame}");
+                } else {
+                    steady_buffers_count = Some(live_buffers);
+                }
+            }
+        }
+    }
+}

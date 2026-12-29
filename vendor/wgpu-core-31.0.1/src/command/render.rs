@@ -375,6 +375,14 @@ impl RenderPass {
     pub fn device(&self) -> &Arc<Device> {
         &self.device
     }
+
+    /// Pre-reserve capacity in the recorded command stream when the caller already
+    /// knows the number of incoming commands (e.g. replaying a batched pass).
+    pub fn reserve_commands(&mut self, additional: usize) {
+        if self.base.error.is_none() {
+            self.base.commands.reserve(additional);
+        }
+    }
 }
 
 impl fmt::Debug for RenderPass {
@@ -557,26 +565,41 @@ pub(crate) struct VertexSlot {
 pub(crate) struct VertexState {
     slots: [Option<VertexSlot>; hal::MAX_VERTEX_BUFFERS],
     pub(crate) limits: VertexLimits,
+    limits_dirty: bool,
 }
 
 impl VertexState {
-    /// Set a vertex buffer slot, marking it dirty.
+    /// Set a vertex buffer slot, marking it dirty only when the bound buffer or range changes.
     pub(crate) fn set_buffer(
         &mut self,
         slot: usize,
         buffer: Arc<Buffer>,
         range: Range<BufferAddress>,
     ) {
+        if let Some(existing) = self.slots[slot].as_ref() {
+            if Arc::ptr_eq(&existing.buffer, &buffer) && existing.range == range {
+                return;
+            }
+        }
         self.slots[slot] = Some(VertexSlot {
             buffer,
             range,
             is_dirty: true,
         });
+        self.limits_dirty = true;
     }
 
     /// Clear a vertex buffer slot.
     pub(crate) fn clear_buffer(&mut self, slot: usize) {
-        self.slots[slot] = None;
+        if self.slots[slot].take().is_some() {
+            self.limits_dirty = true;
+        }
+    }
+
+    /// Mark cached vertex/instance limits stale so they are recomputed before the next draw.
+    #[inline]
+    pub(crate) fn mark_limits_dirty(&mut self) {
+        self.limits_dirty = true;
     }
 
     /// Recompute the cached vertex and instance limits based on the current slots and pipeline.
@@ -587,6 +610,16 @@ impl VertexState {
                 .map(|s| s.as_ref().map(|s| s.range.end - s.range.start)),
             pipeline_steps,
         );
+        self.limits_dirty = false;
+    }
+
+    /// Lazily recompute cached vertex and instance limits if any vertex slot or the
+    /// active pipeline changed since the last computation.
+    #[inline]
+    pub(crate) fn ensure_limits(&mut self, pipeline_steps: &[Option<VertexStep>]) {
+        if self.limits_dirty {
+            self.update_limits(pipeline_steps);
+        }
     }
 
     fn last_assigned_index(&self) -> Option<usize> {
@@ -747,8 +780,12 @@ impl<'scope, 'snatch_guard, 'cmd_enc> State<'scope, 'snatch_guard, 'cmd_enc> {
         self.pass.immediate_state.immediate_slots_set = Default::default();
     }
 
-    /// Flush dirty vertex buffer slots to the HAL encoder in preparation for a draw call.
+    /// Flush dirty vertex buffer slots to the HAL encoder in preparation for a draw call,
+    /// lazily recomputing cached vertex/instance limits if any slot or pipeline changed.
     fn flush_vertex_buffers(&mut self) -> Result<(), RenderPassErrorInner> {
+        if let Some(pipeline) = self.pipeline.as_ref() {
+            self.vertex.ensure_limits(&pipeline.vertex_steps);
+        }
         let vertex = &mut self.vertex;
         let raw_encoder: &mut dyn hal::DynCommandEncoder = self.pass.base.raw_encoder;
         let snatch_guard = self.pass.base.snatch_guard;
@@ -2753,6 +2790,10 @@ fn set_pipeline(
 ) -> Result<(), RenderPassErrorInner> {
     api_log!("RenderPass::set_pipeline {}", pipeline.error_ident());
 
+    let pipeline_changed = !state
+        .pipeline
+        .as_ref()
+        .is_some_and(|existing| Arc::ptr_eq(existing, &pipeline));
     state.pipeline = Some(pipeline.clone());
 
     let pipeline = state
@@ -2805,8 +2846,10 @@ fn set_pipeline(
     // Rebind resource
     pass::change_pipeline_layout::<RenderPassErrorInner>(&mut state.pass, pipeline.layout()?)?;
 
-    // Update vertex buffer limits.
-    state.vertex.update_limits(&pipeline.vertex_steps);
+    // Defer vertex buffer limit recomputation until the next draw call.
+    if pipeline_changed {
+        state.vertex.mark_limits_dirty();
+    }
     Ok(())
 }
 
@@ -2918,12 +2961,7 @@ fn set_vertex_buffer(
             ),
         );
 
-        state
-            .vertex
-            .set_buffer(slot as usize, buffer, range.clone());
-        if let Some(pipeline) = state.pipeline.as_ref() {
-            state.vertex.update_limits(&pipeline.vertex_steps);
-        }
+        state.vertex.set_buffer(slot as usize, buffer, range);
     } else {
         if offset != 0 {
             return Err(RenderCommandError::from(
@@ -2948,9 +2986,6 @@ fn set_vertex_buffer(
         }
 
         state.vertex.clear_buffer(slot as usize);
-        if let Some(pipeline) = state.pipeline.as_ref() {
-            state.vertex.update_limits(&pipeline.vertex_steps);
-        }
     }
 
     Ok(())
@@ -4569,4 +4604,120 @@ pub(crate) const fn get_dst_stride_of_indirect_args(
         0
     };
     extra + get_src_stride_of_indirect_args(family)
+}
+
+#[cfg(all(test, feature = "vulkan"))]
+mod lazy_vertex_limits_tests {
+    use super::*;
+    use crate::instance::Instance;
+
+    #[test]
+    fn vertex_state_lazy_limits_and_dedup() {
+        let desc = wgt::InstanceDescriptor {
+            backends: wgt::Backends::VULKAN,
+            ..wgt::InstanceDescriptor::new_without_display_handle()
+        };
+        let instance = Instance::new("vertex_state_test", desc, None);
+        let Ok(adapter) = instance.request_adapter(
+            &wgt::RequestAdapterOptions {
+                power_preference: wgt::PowerPreference::None,
+                force_fallback_adapter: false,
+                compatible_surface: None,
+                ..Default::default()
+            },
+            wgt::Backends::VULKAN,
+        ) else {
+            return;
+        };
+        let Ok((device, _queue)) = adapter.request_device(&wgt::DeviceDescriptor::default()) else {
+            return;
+        };
+
+        let buf_a = device.create_buffer(&wgt::BufferDescriptor {
+            label: Some("vb_a".into()),
+            size: 160,
+            usage: BufferUsages::VERTEX,
+            mapped_at_creation: false,
+        });
+        let buf_b = device.create_buffer(&wgt::BufferDescriptor {
+            label: Some("vb_b".into()),
+            size: 64,
+            usage: BufferUsages::VERTEX,
+            mapped_at_creation: false,
+        });
+
+        let steps = [
+            Some(VertexStep {
+                stride: 16,
+                last_stride: 16,
+                mode: VertexStepMode::Vertex,
+            }),
+            Some(VertexStep {
+                stride: 32,
+                last_stride: 32,
+                mode: VertexStepMode::Instance,
+            }),
+        ];
+
+        let mut vs = VertexState::default();
+        assert!(!vs.limits_dirty);
+
+        // Setting multiple slots marks dirty once without eagerly computing limits.
+        vs.set_buffer(0, buf_a.clone(), 0..160);
+        vs.set_buffer(1, buf_b.clone(), 0..64);
+        assert!(vs.limits_dirty);
+        assert_eq!(vs.limits.vertex_limit, 0);
+
+        vs.ensure_limits(&steps);
+        assert!(!vs.limits_dirty);
+        assert_eq!(vs.limits.vertex_limit, 10);
+        assert_eq!(vs.limits.instance_limit, 2);
+
+        // Flush dirty slots.
+        let mut flushed = 0usize;
+        vs.flush(|_, _, _, _| flushed += 1);
+        assert_eq!(flushed, 2);
+
+        // Re-binding the exact same buffer and range should neither re-dirty the slot nor limits.
+        vs.set_buffer(0, buf_a.clone(), 0..160);
+        assert!(!vs.limits_dirty);
+        flushed = 0;
+        vs.flush(|_, _, _, _| flushed += 1);
+        assert_eq!(flushed, 0);
+
+        // Re-binding with a narrower range dirties both slot and limits.
+        vs.set_buffer(0, buf_a.clone(), 32..160);
+        assert!(vs.limits_dirty);
+        vs.ensure_limits(&steps);
+        assert!(!vs.limits_dirty);
+        assert_eq!(vs.limits.vertex_limit, 8);
+        flushed = 0;
+        vs.flush(|_, _, _, _| flushed += 1);
+        assert_eq!(flushed, 1);
+
+        // Pipeline switch invalidates cached limits lazily.
+        let tighter_steps = [
+            Some(VertexStep {
+                stride: 32,
+                last_stride: 32,
+                mode: VertexStepMode::Vertex,
+            }),
+            None,
+        ];
+        vs.mark_limits_dirty();
+        assert!(vs.limits_dirty);
+        vs.ensure_limits(&tighter_steps);
+        assert!(!vs.limits_dirty);
+        assert_eq!(vs.limits.vertex_limit, 4);
+        assert_eq!(vs.limits.instance_limit, u64::MAX);
+
+        // Clearing an occupied slot dirties limits; clearing an empty slot is a no-op.
+        vs.clear_buffer(0);
+        assert!(vs.limits_dirty);
+        vs.ensure_limits(&tighter_steps);
+        assert_eq!(vs.limits.vertex_limit, 0);
+        assert!(!vs.limits_dirty);
+        vs.clear_buffer(0);
+        assert!(!vs.limits_dirty);
+    }
 }

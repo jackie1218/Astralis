@@ -10,6 +10,7 @@ description = "Encrypted password & WebAuthn/FIDO2 passkey vault, OS keyring int
 
 [dependencies]
 aes.workspace = true
+aes-gcm.workspace = true
 argon2.workspace = true
 base64.workspace = true
 blake3.workspace = true
@@ -36,6 +37,7 @@ uuid.workspace = true
 zeroize.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+dbus-secret-service = { version = "4.2", features = ["crypto-rust"] }
 keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]

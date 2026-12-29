@@ -6,7 +6,7 @@ use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
 use url::Url;
 use uuid::Uuid;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::{Result, VaultError};
 use crate::format::{
@@ -293,6 +293,58 @@ impl Vault {
         Ok(json)
     }
 
+    /// Exports the decrypted vault payload as canonical JSON to `path` with owner-only (`0600`) permissions.
+    pub fn export_canonical_json_file(&self, path: &Path) -> Result<()> {
+        let json = Zeroizing::new(self.export_canonical_json()?);
+        write_file_restricted(path, json.as_bytes())
+    }
+
+    /// Exports stored passwords as RFC 4180 Chrome-compatible CSV (`name,url,username,password,note`).
+    ///
+    /// Entries are sorted deterministically by `(title, origin, username, id)`, and intermediate
+    /// serialization buffers are zeroized on drop.
+    pub fn export_chrome_csv(&self) -> Result<String> {
+        let mut sorted: Vec<&PasswordEntry> = self.payload.passwords.iter().collect();
+        sorted.sort_by(|a, b| {
+            a.title
+                .cmp(&b.title)
+                .then_with(|| a.origin.cmp(&b.origin))
+                .then_with(|| a.username.cmp(&b.username))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+
+        let mut buf = Zeroizing::new(Vec::new());
+        {
+            let mut writer = csv::Writer::from_writer(&mut *buf);
+            writer.write_record(["name", "url", "username", "password", "note"])?;
+            for entry in sorted {
+                let url = if !entry.url.is_empty() {
+                    entry.url.as_str()
+                } else {
+                    entry.origin.as_str()
+                };
+                writer.write_record([
+                    entry.title.as_str(),
+                    url,
+                    entry.username.as_str(),
+                    entry.password.as_str(),
+                    entry.notes.as_str(),
+                ])?;
+            }
+            writer.flush()?;
+        }
+
+        std::str::from_utf8(&buf)
+            .map(str::to_string)
+            .map_err(|e| VaultError::InvalidFormat(format!("Chrome CSV export UTF-8 error: {e}")))
+    }
+
+    /// Exports stored passwords as RFC 4180 Chrome-compatible CSV to `path` with owner-only (`0600`) permissions.
+    pub fn export_chrome_csv_file(&self, path: &Path) -> Result<()> {
+        let csv = Zeroizing::new(self.export_chrome_csv()?);
+        write_file_restricted(path, csv.as_bytes())
+    }
+
     /// Imports a [`Vault`] from canonical Astralis JSON (`VaultPayload`).
     pub fn import_canonical_json(json: &str) -> Result<Self> {
         let payload: VaultPayload = serde_json::from_str(json)?;
@@ -318,7 +370,10 @@ impl Vault {
         if entry.origin.trim().is_empty()
             && let Ok(parsed) = Url::parse(entry.url.trim())
         {
-            entry.origin = normalize_origin(&parsed);
+            let norm = normalize_origin(&parsed);
+            if !norm.is_empty() {
+                entry.origin = norm;
+            }
         }
         if entry.title.trim().is_empty() {
             entry.title = Url::parse(entry.url.trim())
@@ -361,7 +416,10 @@ impl Vault {
         if entry.origin.trim().is_empty()
             && let Ok(parsed) = Url::parse(entry.url.trim())
         {
-            entry.origin = normalize_origin(&parsed);
+            let norm = normalize_origin(&parsed);
+            if !norm.is_empty() {
+                entry.origin = norm;
+            }
         }
         if entry.created_at.trim().is_empty() {
             entry.created_at = existing.created_at.clone();

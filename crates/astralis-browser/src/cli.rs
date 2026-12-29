@@ -204,6 +204,19 @@ impl CliArgs {
         self.headless || self.dump_dom || self.screenshot.is_some() || self.output.is_some()
     }
 
+    /// Returns `true` when the desktop first-run setup wizard is allowed to open automatically.
+    ///
+    /// Suppressed in ephemeral/incognito, headless, WebDriver, and one-shot CLI action modes.
+    pub fn allows_first_run_wizard(&self) -> bool {
+        !self.is_ephemeral()
+            && !self.should_run_headless()
+            && self.webdriver.is_none()
+            && !self.exit
+            && !self.check_update
+            && !self.update
+            && self.import_passwords.is_none()
+    }
+
     /// Parses `--window-size <WxH>` or returns the default `(1280, 840)`.
     pub fn window_dimensions(&self) -> Result<(u32, u32)> {
         match self.window_size.as_deref() {
@@ -542,5 +555,39 @@ mod tests {
         assert!(prefs.dom_popup_blocker_enabled);
         assert!(!prefs.webgl_mask_debug_renderer_info);
         assert!(prefs.layout_css_webkit_text_fill_color_enabled);
+    }
+
+    #[test]
+    fn cli_allows_first_run_wizard_blocks_headless_incognito_webdriver_oneshot() {
+        let normal = CliArgs::try_parse_from(["astralis"]).unwrap();
+        assert!(normal.allows_first_run_wizard());
+
+        let with_url = CliArgs::try_parse_from(["astralis", "https://example.org"]).unwrap();
+        assert!(with_url.allows_first_run_wizard());
+
+        let with_profile =
+            CliArgs::try_parse_from(["astralis", "--profile", "/tmp/my-prof"]).unwrap();
+        assert!(with_profile.allows_first_run_wizard());
+
+        for blocked in [
+            vec!["astralis", "--incognito"],
+            vec!["astralis", "--temporary-storage"],
+            vec!["astralis", "--headless"],
+            vec!["astralis", "--dump-dom"],
+            vec!["astralis", "--screenshot", "out.png"],
+            vec!["astralis", "-o", "out.png"],
+            vec!["astralis", "--webdriver", "7000"],
+            vec!["astralis", "--exit"],
+            vec!["astralis", "--check-update"],
+            vec!["astralis", "--update"],
+            vec!["astralis", "--import-passwords", "pw.csv"],
+        ] {
+            let parsed = CliArgs::try_parse_from(&blocked).unwrap();
+            assert!(
+                !parsed.allows_first_run_wizard(),
+                "expected first-run wizard to be suppressed for {:?}",
+                blocked
+            );
+        }
     }
 }

@@ -33,6 +33,7 @@ use crate::engine::BrowserEngine;
 use crate::headless::resolve_initial_url;
 use crate::profile::BrowserProfile;
 use crate::ui::chrome::{BrowserChrome, ChromeWindowActions, DrawerTab};
+use crate::ui::file_dialog::{FileDialogResult, spawn_file_dialog};
 use crate::ui::input::{
     BrowserShortcut, keyboard_event_from_winit, match_browser_shortcut,
     mouse_button_event_from_winit, mouse_left_viewport_event, mouse_move_event,
@@ -44,6 +45,7 @@ use crate::webdriver::{WebDriverController, WebDriverWindowHost};
 #[derive(Debug, Clone)]
 pub enum AstralisEvent {
     Wake,
+    FileDialogCompleted(FileDialogResult),
 }
 
 #[derive(Clone)]
@@ -153,15 +155,21 @@ impl WebDriverWindowHost for WinitWindowHost<'_> {
 
 struct AstralisApp {
     cli: CliArgs,
+    event_loop_proxy: EventLoopProxy<AstralisEvent>,
     waker: WinitEventLoopWaker,
     state: Option<DesktopState>,
     init_error: Option<anyhow::Error>,
 }
 
 impl AstralisApp {
-    fn new(cli: CliArgs, waker: WinitEventLoopWaker) -> Self {
+    fn new(
+        cli: CliArgs,
+        event_loop_proxy: EventLoopProxy<AstralisEvent>,
+        waker: WinitEventLoopWaker,
+    ) -> Self {
         Self {
             cli,
+            event_loop_proxy,
             waker,
             state: None,
             init_error: None,
@@ -241,7 +249,11 @@ impl AstralisApp {
             offscreen_ctx.clone(),
         );
 
-        let chrome = BrowserChrome::new(&initial_url, &engine.profile);
+        let mut chrome = BrowserChrome::new(&initial_url, &engine.profile);
+        chrome.set_event_loop_waker(self.waker.clone_box());
+        if self.cli.allows_first_run_wizard() && !engine.profile.first_run_completed() {
+            chrome.open_first_run_wizard(Arc::clone(&engine.profile), true);
+        }
         let initial_ppp = window.scale_factor() as f32;
         window.request_redraw();
 
@@ -310,13 +322,17 @@ impl AstralisApp {
 
         let webview_dirty = state.engine.take_needs_repaint();
         let ui_dirty = state.engine.take_needs_ui_update();
+        let chrome_async_dirty = state.chrome.has_pending_async_events();
         if webview_dirty {
             state.webview_needs_repaint = true;
         }
-        if ui_dirty {
+        if ui_dirty || chrome_async_dirty {
             state.egui_dirty = true;
         }
-        if webview_dirty || ui_dirty {
+        if chrome_async_dirty {
+            state.chrome_cache_valid = false;
+        }
+        if webview_dirty || ui_dirty || chrome_async_dirty {
             state.window.request_redraw();
         }
 
@@ -340,7 +356,15 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
         }
     }
 
-    fn user_event(&mut self, event_loop: &ActiveEventLoop, _event: AstralisEvent) {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AstralisEvent) {
+        if let AstralisEvent::FileDialogCompleted(res) = event
+            && let Some(state) = self.state.as_mut()
+        {
+            state.chrome.handle_file_dialog_result(res, &state.engine);
+            state.egui_dirty = true;
+            state.chrome_cache_valid = false;
+            state.window.request_redraw();
+        }
         self.pump_and_check_exit(event_loop);
         event_loop.set_control_flow(ControlFlow::Wait);
     }
@@ -548,6 +572,9 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
                     if actions.open_new_window {
                         let open_incognito = state.engine.is_active_tab_private();
                         spawn_new_window(&self.cli, open_incognito);
+                    }
+                    if let Some(req) = actions.file_dialog {
+                        spawn_file_dialog(&state.window, req, self.event_loop_proxy.clone());
                     }
                 }
             }
@@ -1018,8 +1045,9 @@ pub fn run_desktop_app(cli: CliArgs) -> Result<()> {
     let event_loop = EventLoop::<AstralisEvent>::with_user_event()
         .build()
         .map_err(|err| anyhow!("failed to build winit event loop: {err}"))?;
-    let waker = WinitEventLoopWaker::new(event_loop.create_proxy());
-    let mut app = AstralisApp::new(cli, waker);
+    let proxy = event_loop.create_proxy();
+    let waker = WinitEventLoopWaker::new(proxy.clone());
+    let mut app = AstralisApp::new(cli, proxy, waker);
     event_loop
         .run_app(&mut app)
         .map_err(|err| anyhow!("winit event loop terminated with error: {err}"))?;

@@ -5,6 +5,7 @@
 //! theme engine (`astralis-theme`), MV2/MV3 WebExtensions (`astralis-extensions`), and
 //! GitHub Releases auto-updater (`astralis-updater`).
 
+pub mod browser_import;
 pub mod cli;
 pub mod drm;
 pub mod engine;

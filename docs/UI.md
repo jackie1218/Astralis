@@ -44,9 +44,15 @@ Astralis delivers a clean, responsive, keyboard-friendly desktop interface rende
   - **`⋮` Overflow Menu**: Chrome-style anchored dropdown (`BOTTOM_END`, closes on outside click or `Esc`) organizing all secondary browser controls cleanly:
     - *(Optional top accent banner when a new Astralis release is available.)*
     - **Top Quick-Action Pills**: **New tab** (`Ctrl/Cmd+T`), **New window**, and **Incognito** (`Ctrl/Cmd+Shift+N`).
-    - **Your Astralis**: Profile monogram row (`Encrypted` / `Incognito` badge -> `astralis://about`), **Passwords and autofill**, **History** (`Ctrl/Cmd+H`), **Bookmarks and lists** (`Ctrl/Cmd+Shift+O`) with inline **Show bookmarks bar** toggle (`Ctrl/Cmd+Shift+B`), **Extensions**, and **Delete browsing data** (`Ctrl/Cmd+Shift+Delete`, opening a confirmation modal for History, Cache, Cookies, and Incognito tabs).
+    - **Your Astralis**: Profile monogram row (`Encrypted` / `Incognito` badge -> `astralis://about`), **Passwords and autofill**, **History** (`Ctrl/Cmd+H`), **Bookmarks and lists** (`Ctrl/Cmd+Shift+O`) with inline **Show bookmarks bar** toggle (`Ctrl/Cmd+Shift+B`), **Extensions**, **Import from another browser…**, and **Delete browsing data** (`Ctrl/Cmd+Shift+Delete`, opening a confirmation modal for History, Cache, Cookies, and Incognito tabs).
     - **Tools and actions**: **Zoom** control card (`−`, clickable `%` reset, `+`, and window **Fullscreen** toggle `F11`) plus **Find in page** (`Ctrl/Cmd+F`), **View page source** (`Ctrl/Cmd+U`), **Developer tools** (`F12`), **Shields & security**, **Themes & appearance**, and **Media, DRM & updates**.
     - **Footer**: **Exit**, **Settings** (`astralis://settings`), and **About ›** (`astralis://about`).
+
+### Automated First-Run Setup & Multi-Browser Importer
+- On the first desktop launch of a fresh persistent profile (never in `--incognito`, `--headless`, `--webdriver`, or CLI one-shot modes), Astralis opens a 2-step **Welcome to Astralis** modal:
+  1. **Import from Existing Browsers**: Passively discovers local profiles across Chrome, Chromium, Brave, Microsoft Edge, Vivaldi, Opera (including Linux Snap/Flatpak), Firefox, LibreWolf, Waterfox, and Safari (macOS) on a background thread without blocking startup or prompting OS keyrings prematurely. Select profiles and categories (**Bookmarks**, **History & Top Sites**, **Passwords**) for WAL-safe, idempotent import (immediately populating the Top 5 sites on `astralis://newtab`), or click **Import Chrome CSV / File…** to open a native OS file picker. Any Windows App-Bound (`v20`) or OS-keyring/NSS-locked passwords are reported honestly with a 1-click CSV import flow.
+  2. **Appearance & Privacy**: Live-preview theme cards (`astralis-dark`, `astralis-light`, `nord`, `high-contrast`), HTTPS-First/HTTPS-Only and Tracker Blocker toggles, and encryption/GPC summary.
+- Re-open the single-step **Import from another browser…** modal anytime from the **`⋮`** menu, the **Passwords** or **Bookmarks** drawers, or the **System** drawer.
 
 ### Toggleable Bookmarks Bar (`Ctrl/Cmd+Shift+B`)
 - Hidden by default to keep top chrome minimal; toggle anytime with **`Ctrl/Cmd+Shift+B`** or from the **`⋮`** menu (state is persisted in Astralis's encrypted `settings` store).
@@ -111,7 +117,7 @@ On macOS, `Cmd` (`⌘`) maps to `Ctrl` for all primary browser shortcuts:
 | Toggle Extensions Drawer | `Ctrl + Shift + E` | `Cmd + Shift + E` |
 | Open Media, DRM & System Drawer | `Ctrl + ,` | `Cmd + ,` |
 | Switch Tab 1–8 / Last Tab | `Ctrl + 1`..`8` / `Ctrl + 9` | `Cmd + 1`..`8` / `Cmd + 9` |
-| Next / Previous Tab | `Ctrl + PageDown` / `PageUp` | `Ctrl + PageDown` / `PageUp` |
+| Next / Previous Tab | `Ctrl + PageDown` / `PageUp` | `Cmd + PageDown` / `PageUp` |
 | Quit Astralis | `Ctrl + Q` | `Cmd + Q` |
 
 ---
@@ -124,7 +130,7 @@ Opening a workspace from the **`⋮`** overflow menu (or pressing its keyboard s
 - **Search & Folder Filter**: Filter bookmarks instantly by title, URL, or folder pill (`All`, `Bookmarks Bar`, and any custom folders).
 - **Quick Actions**: Click to navigate, `+Tab` to open in a new tab, `★`/`☆` to pin/unpin on the Bookmarks Bar, `Edit` to customize metadata, or `×` to delete.
 - **Add Bookmark**: Fill directly from the active page or enter custom title, URL, folder, and pin state.
-- **Netscape HTML Import / Export**: Import or export standard `<!DOCTYPE NETSCAPE-Bookmark-file-1>` HTML files compatible with Chrome, Firefox, Edge, and Safari while preserving folder structure and skipping unsafe `javascript:` links.
+- **Native File Picker & Browser Auto-Import**: Click **Auto-Import from Browser…**, **Import Bookmarks HTML…**, or **Export Bookmarks HTML…** to open native OS file dialogs (with a collapsible manual file path fallback on headless/minimal Linux WMs) preserving folder structure and skipping unsafe `javascript:`/`data:` links.
 
 ### 2. History (`🕘`)
 - **Newest-First Feed**: Displays visited pages with formatted UTC timestamps, live title updates, and instant search filtering.
@@ -135,13 +141,13 @@ Opening a workspace from the **`⋮`** overflow menu (or pressing its keyboard s
 - **Search & CRUD**: Filter entries by site, title, username, or tag; add new logins; delete entries.
 - **Password Generator**: Generates cryptographically strong passwords with configurable length and character classes (`PasswordGenOptions`).
 - **WebAuthn / FIDO2 Passkeys**: Inspect stored ES256 and Ed25519 passkeys (Relying Party ID, username, algorithm, sign count, last-used timestamp) and revoke credentials.
-- **Browser Import & `.avault` Export**: Import passwords by file path from Chrome/Edge/Brave/Opera/Vivaldi CSV, Firefox CSV or `logins.json`, Safari CSV, Bitwarden JSON/CSV, or Chromium SQLite `Login Data`, and export encrypted `.avault` backups.
+- **Native File Picker Import & Multi-Format Export**: Click **Auto-Import from Browser…** or **Import Passwords…** (with selectable **Skip duplicates** / **Overwrite** / **Keep both** conflict policy) to pick Chrome/Edge/Brave/Opera/Vivaldi CSV, Firefox CSV or `logins.json`, Safari CSV, Bitwarden JSON/CSV, `.avault` archives, or Chromium SQLite `Login Data`. Export via native save dialogs to **Chrome CSV** (`0600`), **Encrypted `.avault`** (with optional custom backup passphrase), or **Canonical Vault JSON** (`0600`), with a collapsible manual path fallback.
 
 ### 4. Extensions (MV2 & MV3) (`astralis-extensions`)
 - Lists all installed extensions with name, version, deterministic 32-character ID, and **MV2** / **MV3** badge.
 - **Enable / Disable toggle** for instant activation control.
 - **Allow in Incognito toggle**: Off by default for every extension; disabled automatically when the manifest sets `"incognito": "not_allowed"`.
-- **Load Extension**: Install directly from a local unpacked directory, `.zip`/`.xpi`, or `.crx` package path.
+- **Load Extension**: Pick a `.zip`/`.xpi`/`.crx` archive (**Browse File…**), an unpacked directory (**Browse Folder…**), or enter a path manually.
 - **Uninstall**: Removes the extension and cleans up its isolated storage namespace.
 
 ### 5. Themes (`astralis-theme`)
@@ -156,8 +162,8 @@ Opening a workspace from the **`⋮`** overflow menu (or pressing its keyboard s
 - **Cookie & Incognito Controls**: **Clear Cookies** (clears both Servo's `SiteDataManager` and `EncryptedCookieStore`) and **Purge Incognito Data** (wipes all private-browsing tabs' storage, cookies, and temporary policy overlays).
 
 ### 7. Media, DRM & System (`astralis-updater` & `drm`)
-- Shows the running Astralis version, profile name, and active keyring backend.
-- **Media & DRM Status**: Displays the compiled media backend (`GStreamer` vs `Dummy`), W3C EME ClearKey (`org.w3.clearkey`) status, MSE status, and honest read-only Widevine CDM (`com.widevine.alpha`) detection with an optional profile-persisted CDM path setting (overridable via `ASTRALIS_WIDEVINE_CDM_PATH`; see [`docs/MEDIA_AND_DRM.md`](MEDIA_AND_DRM.md)).
+- Shows the running Astralis version, profile name, active keyring backend, and a quick **Import from Another Browser…** launcher.
+- **Media & DRM Status**: Displays the compiled media backend (`GStreamer` vs `Dummy`), W3C EME ClearKey (`org.w3.clearkey`) status, MSE status, and honest read-only Widevine CDM (`com.widevine.alpha`) detection with a native **Browse…** picker and profile-persisted CDM path setting (overridable via `ASTRALIS_WIDEVINE_CDM_PATH`; see [`docs/MEDIA_AND_DRM.md`](MEDIA_AND_DRM.md)).
 - **Check for Updates**: Queries GitHub Releases (`jackie1218/Astralis`) asynchronously and displays available release tags and release notes.
 - **Download & Install Update**: Streams the platform release archive and `SHA256SUMS.txt`, enforces constant-time SHA-256 verification, extracts safely, and atomically replaces the binary ready for restart.
 - **Servo Memory Report**: Triggers `servo.create_memory_report(...)` to inspect live engine memory usage.

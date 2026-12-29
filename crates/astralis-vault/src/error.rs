@@ -68,4 +68,13 @@ pub enum VaultError {
     /// Unsupported cryptographic or passkey algorithm.
     #[error("unsupported algorithm: {0}")]
     UnsupportedAlgorithm(String),
+
+    /// Chromium password is protected by Windows App-Bound Encryption (`v20`),
+    /// which can only be decrypted by the originating browser's elevated service.
+    #[error("password is protected by Chromium App-Bound Encryption (v20)")]
+    AppBoundEncrypted,
+
+    /// Required OS keyring or browser master key is locked or unavailable.
+    #[error("keyring locked or unavailable: {0}")]
+    KeyringLocked(String),
 }

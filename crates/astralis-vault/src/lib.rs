@@ -31,9 +31,12 @@ pub use format::{
     open_envelope, seal_payload, write_file_restricted,
 };
 pub use importer::{
-    ImportConflictPolicy, ImportFormat, ImportOptions, ImportReport, decrypt_chromium_password,
-    detect_format, encrypt_chromium_v10_linux, encrypt_chromium_v11_linux, import_bytes,
-    import_file,
+    ChromiumBrowserBrand, ImportConflictPolicy, ImportFormat, ImportOptions, ImportReport,
+    decrypt_chromium_password, detect_format, encrypt_chromium_v10_linux,
+    encrypt_chromium_v10_windows_aes_gcm, encrypt_chromium_v11_linux,
+    encrypt_chromium_v11_windows_aes_gcm, extract_chromium_local_state_dpapi_blob, import_bytes,
+    import_chromium_sqlite_path, import_file, local_state_has_app_bound_key,
+    resolve_chromium_import_options,
 };
 pub use keyring_backend::{
     ASTRALIS_KEYRING_SERVICE, AutoKeyring, EncryptedFileKeyring, MemoryKeyring, OsKeyring,

@@ -1543,6 +1543,36 @@ impl BrowserEngine {
         }
     }
 
+    /// Reloads all open internal `astralis://` tabs without holding `tabs` borrows across
+    /// `WebView::reload()`, ensuring updated theme variables, bookmarks, and Top 5 visited sites
+    /// render immediately.
+    pub fn reload_internal_pages(&self) {
+        let internal_webviews: Vec<WebView> = {
+            let tabs = self.shared.tabs.borrow();
+            let meta = self.shared.tab_meta.borrow();
+            tabs.iter()
+                .filter(|wv| {
+                    let meta_is_internal = meta
+                        .get(&wv.id())
+                        .and_then(|m| m.url.as_ref())
+                        .is_some_and(|u| u.scheme().eq_ignore_ascii_case("astralis"));
+                    meta_is_internal
+                        || wv
+                            .url()
+                            .is_some_and(|u| u.scheme().eq_ignore_ascii_case("astralis"))
+                })
+                .cloned()
+                .collect()
+        };
+        if !internal_webviews.is_empty() {
+            for wv in internal_webviews {
+                wv.reload();
+            }
+            self.shared.needs_repaint.set(true);
+            self.shared.needs_ui_update.set(true);
+        }
+    }
+
     fn apply_theme_to_webview(&self, webview: &WebView) {
         let servo_theme = match self.profile.themes.read().active_theme().variant {
             astralis_theme::ThemeVariant::Light => ServoTheme::Light,

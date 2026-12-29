@@ -3,13 +3,16 @@ use std::collections::HashMap;
 use astralis_vault::{
     ASTRALIS_AAGUID, ASTRALIS_KEYRING_SERVICE, AUTH_DATA_FLAG_AT, AUTH_DATA_FLAG_BE,
     AUTH_DATA_FLAG_BS, AUTH_DATA_FLAG_UP, AUTH_DATA_FLAG_UV, AVAULT_MAGIC, AVAULT_VERSION,
-    AssertPasskeyRequest, AutoKeyring, CIPHER_XCHACHA20POLY1305, CreatePasskeyRequest,
-    EncryptedFileKeyring, ImportConflictPolicy, ImportFormat, ImportOptions,
+    AssertPasskeyRequest, AutoKeyring, CIPHER_XCHACHA20POLY1305, ChromiumBrowserBrand,
+    CreatePasskeyRequest, EncryptedFileKeyring, ImportConflictPolicy, ImportFormat, ImportOptions,
     KDF_ALGORITHM_ARGON2ID, KdfParams, MemoryKeyring, OsKeyring, PasskeyAlgorithm, PasswordEntry,
     PasswordGenOptions, SystemKeyring, Vault, VaultEnvelope, VaultError, VaultKeyringHelper,
-    astralis_aaguid_string, create_credential, detect_format, encrypt_chromium_v10_linux,
-    encrypt_chromium_v11_linux, get_assertion, import_bytes, import_file, normalize_origin,
-    open_envelope, registrable_domain, validate_origin_for_rp_id, verify_assertion,
+    astralis_aaguid_string, create_credential, decrypt_chromium_password, detect_format,
+    encrypt_chromium_v10_linux, encrypt_chromium_v10_windows_aes_gcm, encrypt_chromium_v11_linux,
+    encrypt_chromium_v11_windows_aes_gcm, extract_chromium_local_state_dpapi_blob, get_assertion,
+    import_bytes, import_chromium_sqlite_path, import_file, local_state_has_app_bound_key,
+    normalize_origin, open_envelope, registrable_domain, resolve_chromium_import_options,
+    validate_origin_for_rp_id, verify_assertion,
 };
 use base64::Engine;
 use base64::engine::general_purpose::{
@@ -1411,6 +1414,667 @@ fn chromium_macos_v10_decryption_works() {
         chromium_macos_secret: Some(mac_secret.to_string()),
         ..Default::default()
     };
-    let decrypted = astralis_vault::decrypt_chromium_password(&blob, &opts).unwrap();
+    let decrypted = decrypt_chromium_password(&blob, &opts).unwrap();
     assert_eq!(decrypted, "macos-v10-password!");
+}
+
+// =============================================================================
+// 5. Chrome CSV Edge Cases, Export Roundtrips, .avault Re-Import & Chromium v10/v11/v20
+// =============================================================================
+
+#[test]
+fn import_chrome_csv_4col_5col_crlf_lf_bom_quoted_bom_and_whitespace_preservation() {
+    // 4-column CRLF with leading blank lines and UTF-8 BOM
+    let csv_4col = "\u{feff}\r\n\r\nname,url,username,password\r\n\
+        Portal,https://portal.example.com/login,\"  spaced_user  \",\"  p@ss, \"\"quoted\"\" \nline2  \"\r\n";
+
+    assert_eq!(
+        detect_format(csv_4col.as_bytes()).unwrap(),
+        ImportFormat::ChromeCsv
+    );
+    let mut vault = Vault::new();
+    let r1 = import_bytes(&mut vault, csv_4col.as_bytes(), &ImportOptions::default()).unwrap();
+    assert_eq!(r1.format_detected, ImportFormat::ChromeCsv);
+    assert_eq!(r1.imported, 1);
+    assert_eq!(r1.failed, 0);
+    let e1 = &vault.passwords()[0];
+    assert_eq!(e1.title, "Portal");
+    assert_eq!(e1.origin, "https://portal.example.com");
+    assert_eq!(e1.username, "  spaced_user  ");
+    assert_eq!(e1.password, "  p@ss, \"quoted\" \nline2  ");
+
+    // Standard 5-column LF Chrome CSV with quoted BOM header (`"\u{feff}name"`), multiline quoted notes,
+    // and leading/trailing spaces in notes & password.
+    let csv_5col = "\"\u{feff}name\",\"url\",\"username\",\"password\",\"note\"\n\
+        \"Notes App\",\"https://notes.example.org/app\",\"alice\",\"\tleading-tab \",\"  note line 1, \"\"hi\"\"\nnote line 2  \"\n";
+
+    assert_eq!(
+        detect_format(csv_5col.as_bytes()).unwrap(),
+        ImportFormat::ChromeCsv
+    );
+    let r2 = import_bytes(&mut vault, csv_5col.as_bytes(), &ImportOptions::default()).unwrap();
+    assert_eq!(r2.format_detected, ImportFormat::ChromeCsv);
+    assert_eq!(r2.imported, 1);
+    let e2 = &vault.passwords()[1];
+    assert_eq!(e2.title, "Notes App");
+    assert_eq!(e2.origin, "https://notes.example.org");
+    assert_eq!(e2.username, "alice");
+    assert_eq!(e2.password, "\tleading-tab ");
+    assert_eq!(e2.notes, "  note line 1, \"hi\"\nnote line 2  ");
+
+    // Empty earlier candidate column falls through (`name` empty -> `title`; `note` empty -> `notes`).
+    let csv_fallback = "name,title,url,username,password,note,notes\n\
+        ,Fallback Title,https://fallback.example.org/,bob,pw-fb,,\"  from notes col  \"\n";
+    assert_eq!(
+        detect_format(csv_fallback.as_bytes()).unwrap(),
+        ImportFormat::ChromeCsv
+    );
+    let r3 = import_bytes(
+        &mut vault,
+        csv_fallback.as_bytes(),
+        &ImportOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(r3.format_detected, ImportFormat::ChromeCsv);
+    assert_eq!(r3.imported, 1);
+    let e3 = &vault.passwords()[2];
+    assert_eq!(e3.title, "Fallback Title");
+    assert_eq!(e3.notes, "  from notes col  ");
+}
+
+#[test]
+fn import_firefox_csv_empty_url_falls_through_to_form_action_origin() {
+    let csv_data = b"url,username,password,httpRealm,formActionOrigin,guid,timeCreated,timeLastUsed,timePasswordChanged\n\
+        ,fox-user,\" pw with spaces \",,https://auth.firefox.test/submit,{guid},1700000000000,1700000500000,1700001000000\n";
+
+    assert_eq!(detect_format(csv_data).unwrap(), ImportFormat::FirefoxCsv);
+    let mut vault = Vault::new();
+    let report = import_bytes(&mut vault, csv_data, &ImportOptions::default()).unwrap();
+    assert_eq!(report.format_detected, ImportFormat::FirefoxCsv);
+    assert_eq!(report.imported, 1);
+    assert_eq!(vault.passwords()[0].origin, "https://auth.firefox.test");
+    assert_eq!(vault.passwords()[0].url, "https://auth.firefox.test/submit");
+    assert_eq!(vault.passwords()[0].password, " pw with spaces ");
+}
+
+#[test]
+fn import_chrome_csv_android_opaque_urls_and_empty_url_dedup() {
+    let csv_data = b"name,url,username,password,note\n\
+        Android App,android://abc123hash@com.example.wallet/,wallet_user,wallet-pw,Mobile\n\
+        Opaque Android,android:com.opaque.app,opaque_user,opaque-pw,\n\
+        Opaque Mail,mailto:ops@example.com,ops_user,mail-pw,\n\
+        Local File,file:///etc/hosts,root,file-pw,\n\
+        Router,,admin,router-pass,Home router\n\
+        NAS,,admin,nas-pass,Home NAS\n\
+        router,,admin,router-dup-pass,Duplicate of Router\n";
+
+    let mut vault = Vault::new();
+    let report = import_bytes(&mut vault, csv_data, &ImportOptions::default()).unwrap();
+    assert_eq!(report.format_detected, ImportFormat::ChromeCsv);
+    // 6 distinct entries imported; 7th ("router" + empty url + "admin") skipped as duplicate!
+    assert_eq!(report.imported, 6);
+    assert_eq!(report.skipped, 1);
+    assert_eq!(report.failed, 0);
+
+    let by_title: HashMap<&str, &PasswordEntry> = vault
+        .passwords()
+        .iter()
+        .map(|e| (e.title.as_str(), e))
+        .collect();
+
+    assert_eq!(by_title["Android App"].origin, "android://com.example.wallet");
+    assert_eq!(
+        by_title["Android App"].url,
+        "android://abc123hash@com.example.wallet/"
+    );
+    assert_eq!(by_title["Opaque Android"].origin, "android:com.opaque.app");
+    assert_eq!(by_title["Opaque Mail"].origin, "mailto:ops@example.com");
+    assert_eq!(by_title["Local File"].origin, "file:///etc/hosts");
+    assert_eq!(by_title["Router"].password, "router-pass");
+    assert_eq!(by_title["NAS"].password, "nas-pass");
+}
+
+#[test]
+fn import_safari_title_url_username_password_note_preserves_note() {
+    let csv_data = b"title,url,username,password,note\n\
+        Edge Export,https://edge.example.com/signin,edge_user,\" edge-pw \",\"  keep this note  \"\n";
+
+    assert_eq!(detect_format(csv_data).unwrap(), ImportFormat::SafariCsv);
+    let mut vault = Vault::new();
+    let report = import_bytes(&mut vault, csv_data, &ImportOptions::default()).unwrap();
+    assert_eq!(report.format_detected, ImportFormat::SafariCsv);
+    assert_eq!(report.imported, 1);
+    let entry = &vault.passwords()[0];
+    assert_eq!(entry.title, "Edge Export");
+    assert_eq!(entry.origin, "https://edge.example.com");
+    assert_eq!(entry.password, " edge-pw ");
+    assert_eq!(entry.notes, "  keep this note  ");
+}
+
+#[test]
+fn import_astralis_avault_roundtrip_and_passphrase_validation() {
+    let mut source = Vault::new();
+    source.add_password(sample_password(
+        "https://vault-roundtrip.example/login",
+        "alice",
+        "avault-pw-123!",
+    ));
+    let (pk, _) = source
+        .create_passkey(CreatePasskeyRequest {
+            rp_id: "vault-roundtrip.example".into(),
+            rp_name: "Roundtrip".into(),
+            origin: "https://vault-roundtrip.example".into(),
+            user_id: b"uid-avault".to_vec(),
+            user_name: "alice".into(),
+            user_display_name: "Alice".into(),
+            challenge: b"chal-avault".to_vec(),
+            algorithm: PasskeyAlgorithm::Ed25519,
+            discoverable: true,
+            backup_eligible: true,
+            cross_origin: false,
+        })
+        .unwrap();
+
+    let dir = tempdir().unwrap();
+    let avault_path = dir.path().join("backup.avault");
+    source
+        .save_with_params(&avault_path, "export-passphrase-42", KdfParams::for_tests())
+        .unwrap();
+
+    let raw_bytes = std::fs::read(&avault_path).unwrap();
+    assert_eq!(
+        detect_format(&raw_bytes).unwrap(),
+        ImportFormat::AstralisAvault
+    );
+
+    // Missing passphrase -> InvalidInput
+    let mut target = Vault::new();
+    assert!(matches!(
+        import_bytes(&mut target, &raw_bytes, &ImportOptions::default()),
+        Err(VaultError::InvalidInput(_))
+    ));
+
+    // Wrong passphrase -> DecryptionFailed
+    let wrong_opts = ImportOptions {
+        avault_passphrase: Some(Zeroizing::new("wrong-passphrase".to_string())),
+        ..Default::default()
+    };
+    assert!(matches!(
+        import_bytes(&mut target, &raw_bytes, &wrong_opts),
+        Err(VaultError::DecryptionFailed)
+    ));
+
+    // Correct passphrase -> imports passwords + passkeys cleanly
+    let good_opts = ImportOptions {
+        avault_passphrase: Some(Zeroizing::new("export-passphrase-42".to_string())),
+        ..Default::default()
+    };
+    let report = import_file(&mut target, &avault_path, &good_opts).unwrap();
+    assert_eq!(report.format_detected, ImportFormat::AstralisAvault);
+    assert_eq!(report.imported, 2); // 1 password + 1 passkey
+    assert_eq!(report.failed, 0);
+    assert_eq!(target.passwords().len(), 1);
+    assert_eq!(target.passwords()[0].password, "avault-pw-123!");
+    assert_eq!(target.passkeys().len(), 1);
+
+    // Verify imported passkey still signs valid WebAuthn assertions
+    let req = AssertPasskeyRequest {
+        rp_id: "vault-roundtrip.example".into(),
+        origin: "https://vault-roundtrip.example".into(),
+        challenge: b"assert-after-avault".to_vec(),
+        cross_origin: false,
+    };
+    let resp = target
+        .assert_passkey(&pk.credential_id_b64, req.clone())
+        .unwrap();
+    assert!(verify_assertion(&target.passkeys()[0], &req, &resp).unwrap());
+
+    // Re-importing with SkipDuplicates skips both
+    let rep_dup = import_bytes(&mut target, &raw_bytes, &good_opts).unwrap();
+    assert_eq!(rep_dup.imported, 0);
+    assert_eq!(rep_dup.skipped, 2);
+}
+
+#[test]
+fn export_chrome_csv_and_restricted_files_lossless_roundtrip() {
+    let mut vault = Vault::new();
+    // Insert in reverse order to test deterministic sorting by (title, origin, username, id).
+    vault.add_password(PasswordEntry {
+        id: "id-z".into(),
+        title: "Zeta Service".into(),
+        origin: "https://zeta.example".into(),
+        url: "https://zeta.example/auth".into(),
+        username: " zeta_user ".into(),
+        password: "  p@ss, \"quote\"\nline2  ".into(),
+        totp_secret: None,
+        notes: "  multi-line\nnote, with \"quotes\"  ".into(),
+        tags: Vec::new(),
+        created_at: String::new(),
+        updated_at: String::new(),
+    });
+    vault.add_password(PasswordEntry {
+        id: "id-a".into(),
+        title: "Alpha Router".into(),
+        origin: String::new(),
+        url: String::new(),
+        username: "admin".into(),
+        password: "router-secret".into(),
+        totp_secret: None,
+        notes: "Basement rack".into(),
+        tags: Vec::new(),
+        created_at: String::new(),
+        updated_at: String::new(),
+    });
+    vault.add_password(PasswordEntry {
+        id: "id-m".into(),
+        title: "Android Bank".into(),
+        origin: "android://com.bank.mobile".into(),
+        url: "android://sigHash@com.bank.mobile/".into(),
+        username: "mobile_user".into(),
+        password: "pin-9876".into(),
+        totp_secret: None,
+        notes: String::new(),
+        tags: Vec::new(),
+        created_at: String::new(),
+        updated_at: String::new(),
+    });
+
+    let csv_text = vault.export_chrome_csv().unwrap();
+    let mut lines = csv_text.lines();
+    assert_eq!(lines.next(), Some("name,url,username,password,note"));
+    // First data row must be "Alpha Router" (sorted by title ascending)
+    assert!(lines.next().unwrap().starts_with("Alpha Router,"));
+
+    // Write both Chrome CSV and canonical JSON files and verify 0600 permissions
+    let dir = tempdir().unwrap();
+    let csv_path = dir.path().join("passwords.csv");
+    let json_path = dir.path().join("vault.json");
+    vault.export_chrome_csv_file(&csv_path).unwrap();
+    vault.export_canonical_json_file(&json_path).unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&csv_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(&json_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    assert_eq!(std::fs::read_to_string(&csv_path).unwrap(), csv_text);
+    assert_eq!(
+        std::fs::read_to_string(&json_path).unwrap(),
+        vault.export_canonical_json().unwrap()
+    );
+
+    // Re-import exported Chrome CSV into a fresh Vault and verify lossless roundtrip
+    let mut reimported = Vault::new();
+    let report = import_bytes(
+        &mut reimported,
+        csv_text.as_bytes(),
+        &ImportOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(report.format_detected, ImportFormat::ChromeCsv);
+    assert_eq!(report.imported, 3);
+    assert_eq!(report.failed, 0);
+
+    assert_eq!(reimported.passwords()[0].title, "Alpha Router");
+    assert_eq!(reimported.passwords()[0].url, "");
+    assert_eq!(reimported.passwords()[0].origin, "");
+    assert_eq!(reimported.passwords()[0].username, "admin");
+    assert_eq!(reimported.passwords()[0].password, "router-secret");
+    assert_eq!(reimported.passwords()[0].notes, "Basement rack");
+
+    assert_eq!(reimported.passwords()[1].title, "Android Bank");
+    assert_eq!(reimported.passwords()[1].origin, "android://com.bank.mobile");
+    assert_eq!(
+        reimported.passwords()[1].url,
+        "android://sigHash@com.bank.mobile/"
+    );
+
+    assert_eq!(reimported.passwords()[2].title, "Zeta Service");
+    assert_eq!(reimported.passwords()[2].origin, "https://zeta.example");
+    assert_eq!(reimported.passwords()[2].url, "https://zeta.example/auth");
+    assert_eq!(reimported.passwords()[2].username, " zeta_user ");
+    assert_eq!(
+        reimported.passwords()[2].password,
+        "  p@ss, \"quote\"\nline2  "
+    );
+    assert_eq!(
+        reimported.passwords()[2].notes,
+        "  multi-line\nnote, with \"quotes\"  "
+    );
+}
+
+#[test]
+fn chromium_windows_v10_v11_aes_gcm_and_v20_app_bound_detection() {
+    let key = [0xA5u8; 32];
+    let wrong_key = [0x5Au8; 32];
+
+    let v10_blob = encrypt_chromium_v10_windows_aes_gcm("win-v10-gcm-secret!", &key).unwrap();
+    let v11_blob = encrypt_chromium_v11_windows_aes_gcm("win-v11-gcm-secret!", &key).unwrap();
+    let mut v20_blob = b"v20".to_vec();
+    v20_blob.extend_from_slice(&[0x11u8; 40]);
+
+    let opts_ok = ImportOptions {
+        chromium_windows_aes_key: Some(Zeroizing::new(key)),
+        ..Default::default()
+    };
+    let opts_wrong = ImportOptions {
+        chromium_windows_aes_key: Some(Zeroizing::new(wrong_key)),
+        ..Default::default()
+    };
+
+    // Valid AES-256-GCM roundtrip for v10 and v11
+    assert_eq!(
+        decrypt_chromium_password(&v10_blob, &opts_ok).unwrap(),
+        "win-v10-gcm-secret!"
+    );
+    assert_eq!(
+        decrypt_chromium_password(&v11_blob, &opts_ok).unwrap(),
+        "win-v11-gcm-secret!"
+    );
+
+    // Wrong key must be rejected cleanly
+    assert!(matches!(
+        decrypt_chromium_password(&v10_blob, &opts_wrong),
+        Err(VaultError::Crypto(_))
+    ));
+    assert!(matches!(
+        decrypt_chromium_password(&v11_blob, &opts_wrong),
+        Err(VaultError::Crypto(_))
+    ));
+
+    // Missing key reports KeyringLocked
+    assert!(matches!(
+        decrypt_chromium_password(&v10_blob, &ImportOptions::default()),
+        Err(VaultError::KeyringLocked(_))
+    ));
+
+    // v20 always reports AppBoundEncrypted
+    assert!(matches!(
+        decrypt_chromium_password(&v20_blob, &opts_ok),
+        Err(VaultError::AppBoundEncrypted)
+    ));
+
+    // Legacy pre-Chrome-80 DPAPI header reports KeyringLocked on non-Windows
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut dpapi_blob = vec![0x01, 0x00, 0x00, 0x00, 0xD0, 0x8C, 0x9D, 0xDF];
+        dpapi_blob.extend_from_slice(&[0xCCu8; 32]);
+        assert!(matches!(
+            decrypt_chromium_password(&dpapi_blob, &ImportOptions::default()),
+            Err(VaultError::KeyringLocked(_))
+        ));
+    }
+
+    // End-to-end SQLite import with Windows v10, v11, and v20 rows
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("Login Data");
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE logins (
+            origin_url VARCHAR NOT NULL,
+            username_value VARCHAR,
+            password_value BLOB,
+            signon_realm VARCHAR NOT NULL,
+            display_name VARCHAR,
+            date_created INTEGER NOT NULL,
+            date_password_modified INTEGER NOT NULL,
+            blacklisted_by_user INTEGER NOT NULL DEFAULT 0
+        );",
+    )
+    .unwrap();
+
+    conn.execute(
+        "INSERT INTO logins VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, 0)",
+        rusqlite::params![
+            "https://win10.example/login",
+            "win10_user",
+            v10_blob.as_slice(),
+            "https://win10.example/",
+            "Win10"
+        ],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO logins VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, 0)",
+        rusqlite::params![
+            "https://win11.example/login",
+            "win11_user",
+            v11_blob.as_slice(),
+            "https://win11.example/",
+            "Win11"
+        ],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO logins VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, 0)",
+        rusqlite::params![
+            "https://win20.example/login",
+            "win20_user",
+            v20_blob.as_slice(),
+            "https://win20.example/",
+            "Win20"
+        ],
+    )
+    .unwrap();
+    drop(conn);
+
+    let mut vault = Vault::new();
+    let report = import_chromium_sqlite_path(&mut vault, &db_path, &opts_ok).unwrap();
+    assert_eq!(report.format_detected, ImportFormat::ChromiumSqlite);
+    assert_eq!(report.imported, 2);
+    assert_eq!(report.failed, 1);
+    assert_eq!(report.locked_app_bound, 1);
+    assert_eq!(report.locked_keyring, 0);
+    assert_eq!(report.warnings.len(), 1);
+    assert!(report.warnings[0].contains("App-Bound Encryption (v20)"));
+    assert!(report.warnings[0].contains("CSV"));
+
+    // Import without key reports locked_keyring for v10/v11 and locked_app_bound for v20
+    let mut vault_locked = Vault::new();
+    let rep_locked =
+        import_chromium_sqlite_path(&mut vault_locked, &db_path, &ImportOptions::default())
+            .unwrap();
+    assert_eq!(rep_locked.imported, 0);
+    assert_eq!(rep_locked.failed, 3);
+    assert_eq!(rep_locked.locked_app_bound, 1);
+    assert_eq!(rep_locked.locked_keyring, 2);
+}
+
+#[test]
+fn extract_chromium_local_state_dpapi_and_app_bound_key_detection() {
+    let raw_dpapi_payload = b"\x01\x00\x00\x00\xD0\x8C\x9D\xDFfake-dpapi-wrapped-aes-key";
+    let mut prefixed_dpapi = b"DPAPI".to_vec();
+    prefixed_dpapi.extend_from_slice(raw_dpapi_payload);
+    let dpapi_b64 = BASE64_STANDARD.encode(&prefixed_dpapi);
+
+    let mut prefixed_appb = b"APPB".to_vec();
+    prefixed_appb.extend_from_slice(b"app-bound-encrypted-key-material");
+    let appb_b64 = BASE64_STANDARD.encode(&prefixed_appb);
+
+    let local_state_json = format!(
+        "\u{feff}{{ \"os_crypt\": {{ \"encrypted_key\": \"{dpapi_b64}\", \"app_bound_encrypted_key\": \"{appb_b64}\" }} }}"
+    );
+
+    let extracted = extract_chromium_local_state_dpapi_blob(local_state_json.as_bytes())
+        .unwrap()
+        .expect("should extract DPAPI blob");
+    assert_eq!(extracted.as_slice(), raw_dpapi_payload);
+    assert!(local_state_has_app_bound_key(local_state_json.as_bytes()));
+
+    // Non-DPAPI encrypted_key returns Ok(None); non-APPB app_bound_encrypted_key returns false
+    let other_b64 = BASE64_STANDARD.encode(b"OTHER12345");
+    let non_win = format!(
+        "{{ \"os_crypt\": {{ \"encrypted_key\": \"{other_b64}\", \"app_bound_encrypted_key\": \"{other_b64}\" }} }}"
+    );
+    assert_eq!(
+        extract_chromium_local_state_dpapi_blob(non_win.as_bytes()).unwrap(),
+        None
+    );
+    assert!(!local_state_has_app_bound_key(non_win.as_bytes()));
+
+    // Missing os_crypt section
+    assert_eq!(extract_chromium_local_state_dpapi_blob(b"{}").unwrap(), None);
+    assert!(!local_state_has_app_bound_key(b"{}"));
+    assert!(!local_state_has_app_bound_key(b"not-json"));
+
+    // Invalid base64 returns Base64 error
+    let bad_b64 = br#"{ "os_crypt": { "encrypted_key": "!!!not-base64!!!" } }"#;
+    assert!(matches!(
+        extract_chromium_local_state_dpapi_blob(bad_b64),
+        Err(VaultError::Base64(_))
+    ));
+
+    // resolve_chromium_import_options must not panic or hang in headless environments
+    let dir = tempdir().unwrap();
+    let _opts = resolve_chromium_import_options(ChromiumBrowserBrand::Chrome, dir.path());
+}
+
+#[test]
+fn import_chromium_sqlite_path_reads_wal_locked_db_and_wipes_temp() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("Login Data");
+
+    // Keep an active SQLite WAL connection open with uncheckpointed frames + live write lock
+    let writer = Connection::open(&db_path).unwrap();
+    writer
+        .execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE logins (
+                 origin_url VARCHAR NOT NULL,
+                 username_value VARCHAR,
+                 password_value BLOB,
+                 signon_realm VARCHAR NOT NULL,
+                 display_name VARCHAR,
+                 date_created INTEGER NOT NULL,
+                 date_password_modified INTEGER NOT NULL,
+                 blacklisted_by_user INTEGER NOT NULL DEFAULT 0
+             );",
+        )
+        .unwrap();
+
+    let v10_first = encrypt_chromium_v10_linux("wal-first-pass", None);
+    let v10_second = encrypt_chromium_v10_linux("wal-second-pass", None);
+
+    writer
+        .execute(
+            "INSERT INTO logins VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, 0)",
+            rusqlite::params![
+                "https://wal1.example/login",
+                "wal_user_1",
+                v10_first.as_slice(),
+                "https://wal1.example/",
+                "WAL One"
+            ],
+        )
+        .unwrap();
+    writer
+        .execute(
+            "INSERT INTO logins VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, 0)",
+            rusqlite::params![
+                "https://wal2.example/login",
+                "wal_user_2",
+                v10_second.as_slice(),
+                "https://wal2.example/",
+                "WAL Two"
+            ],
+        )
+        .unwrap();
+
+    // Hold an open write transaction (live WAL lock simulating a running Chromium process)
+    writer.execute_batch("BEGIN IMMEDIATE;").unwrap();
+    writer
+        .execute(
+            "INSERT INTO logins VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, 0)",
+            rusqlite::params![
+                "https://uncommitted.example/login",
+                "uncommitted_user",
+                b"uncommitted-pw".as_slice(),
+                "https://uncommitted.example/",
+                "Uncommitted"
+            ],
+        )
+        .unwrap();
+
+    // Confirm the `-wal` sidecar exists and contains uncheckpointed frames
+    let mut wal_os = db_path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let wal_path = std::path::PathBuf::from(wal_os);
+    assert!(wal_path.is_file());
+    assert!(std::fs::metadata(&wal_path).unwrap().len() > 0);
+
+    // Import while `writer` STILL holds the active WAL write lock
+    let mut vault = Vault::new();
+    let report =
+        import_chromium_sqlite_path(&mut vault, &db_path, &ImportOptions::default()).unwrap();
+    assert_eq!(report.format_detected, ImportFormat::ChromiumSqlite);
+    assert_eq!(report.imported, 2);
+    assert_eq!(report.failed, 0);
+
+    let by_user: HashMap<&str, &PasswordEntry> = vault
+        .passwords()
+        .iter()
+        .map(|p| (p.username.as_str(), p))
+        .collect();
+    assert_eq!(by_user["wal_user_1"].password, "wal-first-pass");
+    assert_eq!(by_user["wal_user_2"].password, "wal-second-pass");
+    assert!(!by_user.contains_key("uncommitted_user"));
+
+    // Verify the live source database directory was left completely untouched (isolated 0700 temp
+    // cleanup on drop is deterministically verified by
+    // `importer::tests::secure_sqlite_temp_copy_uses_0700_dir_and_leaves_zero_files_on_drop`
+    // without racing other parallel tests sharing `std::env::temp_dir()`).
+    for entry in std::fs::read_dir(dir.path()).unwrap().flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        assert!(
+            name.starts_with("Login Data"),
+            "unexpected file written into source profile dir: {name}"
+        );
+    }
+
+    let _ = writer.execute_batch("ROLLBACK;");
+    drop(writer);
+}
+
+#[test]
+fn import_firefox_logins_json_reports_locked_nss_counter() {
+    let json_data = br#"{
+        "logins": [
+            {
+                "hostname": "https://nss1.example.org",
+                "encryptedUsername": "MDoEEPgAAAA=",
+                "encryptedPassword": "MDIEEPgAAAA="
+            },
+            {
+                "hostname": "https://nss2.example.org",
+                "encryptedUsername": "MDoEEPgBBBB=",
+                "encryptedPassword": "MDIEEPgBBBB="
+            },
+            {
+                "hostname": "https://plain.example.org",
+                "username": "bob",
+                "password": "plain-ff-password"
+            }
+        ]
+    }"#;
+
+    let mut vault = Vault::new();
+    let report = import_bytes(&mut vault, json_data, &ImportOptions::default()).unwrap();
+    assert_eq!(report.format_detected, ImportFormat::FirefoxLoginsJson);
+    assert_eq!(report.imported, 1);
+    assert_eq!(report.failed, 2);
+    assert_eq!(report.locked_keyring, 2);
+    assert_eq!(report.locked_app_bound, 0);
+    assert_eq!(report.warnings.len(), 2);
+    assert!(report.warnings.iter().all(|w| w.contains("NSS-encrypted")));
+    assert_eq!(vault.passwords()[0].password, "plain-ff-password");
 }

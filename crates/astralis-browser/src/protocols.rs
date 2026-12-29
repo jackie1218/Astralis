@@ -1232,10 +1232,10 @@ pub fn render_internal_page_with_ctx(
                 format!(
                     r#"<section class="hero">
   <h1>Astralis Settings</h1>
-  <p>Open the <code>⋮</code> browser menu or use keyboard shortcuts (<kbd>Ctrl+Shift+O</kbd> Bookmarks, <kbd>Ctrl+H</kbd> History, <kbd>Ctrl+Shift+P</kbd> Passwords, <kbd>Ctrl+Shift+E</kbd> Extensions, <kbd>Ctrl+,</kbd> System) or <kbd>F12</kbd> DevTools for live interactive controls.</p>
+  <p>Open the <code>⋮</code> browser menu (including <strong>Import from another browser…</strong>) or use keyboard shortcuts (<kbd>Ctrl+Shift+O</kbd> Bookmarks, <kbd>Ctrl+H</kbd> History, <kbd>Ctrl+Shift+P</kbd> Passwords, <kbd>Ctrl+Shift+E</kbd> Extensions, <kbd>Ctrl+,</kbd> System) or <kbd>F12</kbd> DevTools for live interactive controls.</p>
 </section>
 <section class="grid">
-  <div class="card"><h3>Bookmarks &amp; History</h3><p>{} bookmarks · {} history visits.<br><a href="astralis://bookmarks">Bookmarks →</a> · <a href="astralis://history">History →</a></p></div>
+  <div class="card"><h3>Bookmarks &amp; History</h3><p>{} bookmarks · {} history visits.<br><a href="astralis://bookmarks">Bookmarks →</a> · <a href="astralis://history">History →</a><br><span class="muted">Use <code>⋮ → Import from another browser…</code> to import from Chrome, Edge, Brave, Firefox, or Safari.</span></p></div>
   <div class="card"><h3>Appearance</h3><p>Active theme: <strong>{}</strong><br><a href="astralis://themes">Browse installed themes →</a></p></div>
   <div class="card"><h3>Passwords &amp; Passkeys</h3><p>{} logins · {} passkeys stored.<br><a href="astralis://passwords">View vault summary →</a></p></div>
   <div class="card"><h3>Extensions (MV2 / MV3)</h3><p>{} installed extensions.<br><a href="astralis://extensions">Inspect extensions →</a></p></div>
