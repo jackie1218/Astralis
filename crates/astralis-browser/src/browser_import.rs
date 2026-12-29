@@ -179,7 +179,7 @@ impl SecureSqliteSnapshot {
             .unwrap_or_else(|| std::ffi::OsStr::new("db.sqlite"));
         let db_copy = temp_dir.join(file_name);
 
-        if let Err(err) = fs::copy(src_db, &db_copy) {
+        if let Err(err) = copy_sqlite_file_shared(src_db, &db_copy) {
             let _ = fs::remove_dir_all(&temp_dir);
             return Err(err).with_context(|| {
                 format!("failed to snapshot SQLite database '{}'", src_db.display())
@@ -188,14 +188,15 @@ impl SecureSqliteSnapshot {
         make_copy_writable_restricted(&db_copy);
 
         let mut copied_files = vec![db_copy.clone()];
-        for suffix in ["-wal", "-shm"] {
-            let src_sidecar = append_os_suffix(src_db, suffix);
-            if src_sidecar.is_file() {
-                let dst_sidecar = append_os_suffix(&db_copy, suffix);
-                if fs::copy(&src_sidecar, &dst_sidecar).is_ok() {
-                    make_copy_writable_restricted(&dst_sidecar);
-                    copied_files.push(dst_sidecar);
-                }
+        // Copy only `-wal` (never `-shm`): SQLite holds mandatory Win32 byte-range locks on
+        // `-shm` during active WAL connections, and automatically rebuilds `-shm` from `-wal`
+        // when opening the isolated copy read-write.
+        let src_wal = append_os_suffix(src_db, "-wal");
+        if src_wal.is_file() {
+            let dst_wal = append_os_suffix(&db_copy, "-wal");
+            if copy_sqlite_file_shared(&src_wal, &dst_wal).is_ok() {
+                make_copy_writable_restricted(&dst_wal);
+                copied_files.push(dst_wal);
             }
         }
 
@@ -264,6 +265,27 @@ fn append_os_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut os = OsString::from(path.as_os_str());
     os.push(suffix);
     PathBuf::from(os)
+}
+
+fn copy_sqlite_file_shared(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut src_opts = fs::OpenOptions::new();
+    src_opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+        src_opts.share_mode(0x1 | 0x2 | 0x4);
+    }
+    let mut reader = src_opts.open(src)?;
+    let mut writer = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(dst)?;
+    std::io::copy(&mut reader, &mut writer)?;
+    writer.flush()?;
+    Ok(())
 }
 
 fn restrict_dir_mode(dir: &Path) {

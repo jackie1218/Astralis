@@ -1355,6 +1355,26 @@ fn sqlite_sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
+fn copy_sqlite_file_shared(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let mut src_opts = OpenOptions::new();
+    src_opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+        src_opts.share_mode(0x1 | 0x2 | 0x4);
+    }
+    let mut reader = src_opts.open(src)?;
+    let mut writer = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(dst)?;
+    std::io::copy(&mut reader, &mut writer)?;
+    writer.flush()?;
+    Ok(())
+}
+
 fn make_file_writable_restricted(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
@@ -1425,7 +1445,7 @@ impl SecureSqliteTempCopy {
         let dir = Self::create_temp_dir(parent)?;
         let copied_db = dir.path().join("login_data.sqlite");
 
-        fs::copy(db_path, &copied_db)?;
+        copy_sqlite_file_shared(db_path, &copied_db)?;
         make_file_writable_restricted(&copied_db)?;
 
         let guard = Self {
@@ -1439,17 +1459,19 @@ impl SecureSqliteTempCopy {
             ));
         }
 
-        for suffix in ["-wal", "-shm"] {
-            let src = sqlite_sidecar_path(db_path, suffix);
-            if src.is_file() {
-                let dst = sqlite_sidecar_path(&guard.db_path, suffix);
-                match fs::copy(&src, &dst) {
-                    Ok(_) => {
-                        let _ = make_file_writable_restricted(&dst);
-                    },
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
-                    Err(e) => return Err(VaultError::Io(e)),
-                }
+        // Copy only `-wal` (never `-shm`): SQLite holds mandatory Win32 byte-range locks on
+        // `-shm` during active WAL connections (`ERROR_LOCK_VIOLATION` / OS error 33 on Windows),
+        // and SQLite cleanly rebuilds a fresh `-shm` WAL index from `-wal` when opening the
+        // isolated copy read-write.
+        let src_wal = sqlite_sidecar_path(db_path, "-wal");
+        if src_wal.is_file() {
+            let dst_wal = sqlite_sidecar_path(&guard.db_path, "-wal");
+            match copy_sqlite_file_shared(&src_wal, &dst_wal) {
+                Ok(()) => {
+                    let _ = make_file_writable_restricted(&dst_wal);
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
+                Err(e) => return Err(VaultError::Io(e)),
             }
         }
 
