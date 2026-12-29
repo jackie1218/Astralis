@@ -213,6 +213,11 @@ pub(crate) const MULTI_PART_PUBLIC_SUFFIXES: &[&str] = &[
     "co.il",
     "com.pl",
     "com.ua",
+    "com.co",
+    "co.id",
+    "com.vn",
+    "com.my",
+    "com.ph",
     "github.io",
     "gitlab.io",
     "pages.dev",
@@ -220,6 +225,16 @@ pub(crate) const MULTI_PART_PUBLIC_SUFFIXES: &[&str] = &[
     "vercel.app",
     "herokuapp.com",
     "appspot.com",
+    "firebaseapp.com",
+    "web.app",
+    "fly.dev",
+    "onrender.com",
+    "workers.dev",
+    "s3.amazonaws.com",
+    "azurewebsites.net",
+    "myshopify.com",
+    "blogspot.com",
+    "wordpress.com",
 ];
 
 pub(crate) fn is_multi_part_public_suffix(domain: &str) -> bool {

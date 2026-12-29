@@ -6,7 +6,7 @@
 use std::process::Command;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -17,9 +17,9 @@ use log::{error, info, warn};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use servo::{
     Cursor, DeviceIndependentIntRect, DeviceIndependentPixel, DeviceIntPoint, DeviceIntRect,
-    DeviceIntSize, DevicePixel, DevicePoint, EventLoopWaker, ImeEvent, InputEvent, NamedCursor,
-    OffscreenRenderingContext, RenderingContext, ScreenGeometry, Theme as ServoTheme,
-    WindowRenderingContext, convert_rect_to_css_pixel,
+    DeviceIntSize, DevicePixel, DevicePoint, EmbedderControlId, EventLoopWaker, ImeEvent,
+    InputEvent, NamedCursor, OffscreenRenderingContext, RenderingContext, ScreenGeometry,
+    Theme as ServoTheme, WebViewId, WindowRenderingContext, convert_rect_to_css_pixel,
 };
 use url::Url;
 use winit::application::ApplicationHandler;
@@ -29,7 +29,7 @@ use winit::keyboard::{Key as WinitKey, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
 
 use crate::cli::CliArgs;
-use crate::engine::BrowserEngine;
+use crate::engine::{BrowserEngine, PendingClipboardOp};
 use crate::headless::resolve_initial_url;
 use crate::profile::BrowserProfile;
 use crate::ui::chrome::{BrowserChrome, ChromeWindowActions, DrawerTab};
@@ -88,7 +88,13 @@ struct DesktopState {
     last_mouse_logical: Point2D<f32, DeviceIndependentPixel>,
     last_webview_mouse: DevicePoint,
     pointer_in_webview: bool,
+    webview_pointer_captured: bool,
+    window_focused: bool,
     webview_focused: bool,
+    last_focused_webview_id: Option<WebViewId>,
+    active_ime_id: Option<EmbedderControlId>,
+    active_ime_rect: Option<(DeviceIntRect, egui::Pos2, f32)>,
+    next_egui_repaint: Option<Instant>,
     webview_needs_repaint: bool,
     egui_dirty: bool,
     egui_viewport_info: ViewportInfo,
@@ -103,6 +109,7 @@ struct DesktopState {
 
 impl Drop for DesktopState {
     fn drop(&mut self) {
+        let _ = self.engine.profile.flush_history();
         self.engine.shutdown();
         if self.offscreen_ctx.make_current().is_ok() {
             self.egui_glow.destroy();
@@ -257,6 +264,7 @@ impl AstralisApp {
         let initial_ppp = window.scale_factor() as f32;
         window.request_redraw();
 
+        let initial_active_wv = engine.active_webview().map(|wv| wv.id());
         self.state = Some(DesktopState {
             chrome,
             egui_glow,
@@ -268,7 +276,13 @@ impl AstralisApp {
             last_mouse_logical: Point2D::zero(),
             last_webview_mouse: DevicePoint::zero(),
             pointer_in_webview: false,
+            webview_pointer_captured: false,
+            window_focused: true,
             webview_focused: true,
+            last_focused_webview_id: initial_active_wv,
+            active_ime_id: None,
+            active_ime_rect: None,
+            next_egui_repaint: None,
             webview_needs_repaint: true,
             egui_dirty: true,
             egui_viewport_info: ViewportInfo::default(),
@@ -295,6 +309,34 @@ impl AstralisApp {
         state.webdriver.poll_messages(&state.engine, &mut host);
         state.engine.spin_event_loop();
 
+        // Execute queued Servo WebView clipboard operations on `egui_winit`'s native
+        // window-bound clipboard (`smithay-clipboard` on Wayland, shared `arboard` elsewhere).
+        for op in state.engine.drain_clipboard_ops() {
+            match op {
+                PendingClipboardOp::Clear => {
+                    state.egui_glow.egui_winit.set_clipboard_text(String::new());
+                }
+                PendingClipboardOp::SetText(text) => {
+                    state.egui_glow.egui_winit.set_clipboard_text(text);
+                }
+                PendingClipboardOp::GetText(req) => {
+                    let text = state
+                        .egui_glow
+                        .egui_winit
+                        .clipboard_text()
+                        .unwrap_or_default();
+                    req.success(text);
+                }
+            }
+        }
+
+        // Keep Servo WebView focus and native OS IME synchronized across tab switches and input focus.
+        let current_active_wv = state.engine.active_webview().map(|wv| wv.id());
+        if current_active_wv != state.last_focused_webview_id {
+            sync_webview_focus(state);
+        }
+        sync_os_ime(state);
+
         // Update OS window title when active tab changes.
         let desired_title = state
             .engine
@@ -312,8 +354,10 @@ impl AstralisApp {
             state.last_title = desired_title;
         }
 
-        // Update OS cursor icon when web content changes cursor.
+        // Apply WebView cursor changes directly to the OS window without marking `egui` dirty.
+        let cursor_dirty = state.engine.take_needs_cursor_update();
         if let Some(meta) = state.engine.active_tab_metadata()
+            && (cursor_dirty || meta.cursor != state.last_cursor)
             && meta.cursor != state.last_cursor
         {
             apply_servo_cursor(&state.window, &meta.cursor);
@@ -340,6 +384,7 @@ impl AstralisApp {
         if state.engine.is_exit_requested()
             || (no_tabs_left && !state.webdriver.is_enabled())
         {
+            let _ = state.engine.profile.flush_history();
             event_loop.exit();
         }
     }
@@ -354,6 +399,7 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
             self.init_error = Some(err);
             event_loop.exit();
         }
+        update_control_flow(self.state.as_ref(), event_loop);
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AstralisEvent) {
@@ -366,7 +412,33 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
             state.window.request_redraw();
         }
         self.pump_and_check_exit(event_loop);
-        event_loop.set_control_flow(ControlFlow::Wait);
+        update_control_flow(self.state.as_ref(), event_loop);
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let mut woke_timer = false;
+        if let Some(state) = self.state.as_mut() {
+            let now = Instant::now();
+            if let Some(deadline) = state.next_egui_repaint
+                && now >= deadline
+            {
+                state.next_egui_repaint = None;
+                state.egui_dirty = true;
+                state.window.request_redraw();
+                woke_timer = true;
+            }
+            if let Some(autofill_deadline) = state.chrome.next_autofill_timer_deadline()
+                && now >= autofill_deadline
+            {
+                state.egui_dirty = true;
+                state.window.request_redraw();
+                woke_timer = true;
+            }
+        }
+        if woke_timer {
+            self.pump_and_check_exit(event_loop);
+        }
+        update_control_flow(self.state.as_ref(), event_loop);
     }
 
     fn window_event(
@@ -383,6 +455,7 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
 
         match &event {
             WindowEvent::CloseRequested => {
+                let _ = state.engine.profile.flush_history();
                 state.engine.request_exit();
                 event_loop.exit();
                 return;
@@ -442,12 +515,27 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
                 }
             }
             WindowEvent::Focused(focused) => {
-                if !*focused && state.engine.has_active_context_menu() {
-                    state.engine.dismiss_active_context_menu();
-                    state.chrome.last_context_menu_rect = None;
-                    state.chrome_cache_valid = false;
-                    should_redraw = true;
+                state.window_focused = *focused;
+                if !*focused {
+                    if state.webview_pointer_captured {
+                        state.webview_pointer_captured = false;
+                        if let Some(webview) = state.engine.active_webview() {
+                            webview.notify_input_event(mouse_button_event_from_winit(
+                                MouseButton::Left,
+                                ElementState::Released,
+                                state.last_webview_mouse,
+                            ));
+                        }
+                    }
+                    if state.engine.has_active_context_menu() {
+                        state.engine.dismiss_active_context_menu();
+                        state.chrome.last_context_menu_rect = None;
+                        state.chrome_cache_valid = false;
+                        should_redraw = true;
+                    }
                 }
+                sync_webview_focus(state);
+                sync_os_ime(state);
                 state.egui_dirty = true;
             }
             WindowEvent::RedrawRequested => {
@@ -471,7 +559,7 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
                 state.chrome_cache_valid = false;
                 state.window.request_redraw();
                 self.pump_and_check_exit(event_loop);
-                event_loop.set_control_flow(ControlFlow::Wait);
+                update_control_flow(self.state.as_ref(), event_loop);
                 return;
             }
 
@@ -483,7 +571,7 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
                 state.chrome_cache_valid = false;
                 state.window.request_redraw();
                 self.pump_and_check_exit(event_loop);
-                event_loop.set_control_flow(ControlFlow::Wait);
+                update_control_flow(self.state.as_ref(), event_loop);
                 return;
             }
         }
@@ -560,9 +648,14 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
                     });
 
                     let mut keep_egui_dirty = false;
+                    let mut min_repaint_delay: Option<Duration> = None;
                     for (_, ViewportOutput { commands, repaint_delay, .. }) in viewport_output {
                         if repaint_delay < Duration::from_secs(1) {
                             keep_egui_dirty = true;
+                            min_repaint_delay = Some(match min_repaint_delay {
+                                Some(cur) => cur.min(repaint_delay),
+                                None => repaint_delay,
+                            });
                         }
                         let mut actions_requested = Default::default();
                         egui_glow::egui_winit::process_viewport_commands(
@@ -573,10 +666,28 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
                             &mut actions_requested,
                         );
                     }
+                    if let Some(delay) = min_repaint_delay {
+                        if delay.is_zero() {
+                            state.next_egui_repaint = None;
+                            state.window.request_redraw();
+                        } else {
+                            state.next_egui_repaint = Some(Instant::now() + delay);
+                        }
+                    } else {
+                        state.next_egui_repaint = None;
+                    }
+
+                    let egui_ime_before = state.egui_glow.egui_winit.allow_ime();
                     state
                         .egui_glow
                         .egui_winit
                         .handle_platform_output(&state.window, platform_output);
+                    if egui_ime_before && !state.egui_glow.egui_winit.allow_ime() {
+                        // `egui_winit` just disabled OS IME after an egui TextEdit lost focus;
+                        // clear our cached state so `sync_os_ime` re-enables IME if a web input is focused.
+                        state.active_ime_id = None;
+                        state.active_ime_rect = None;
+                    }
 
                     let clipped_primitives =
                         state.egui_glow.egui_ctx.tessellate(shapes, pixels_per_point);
@@ -606,6 +717,16 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
                         state.window.request_redraw();
                     }
 
+                    if actions.focus_webview {
+                        state.webview_focused = true;
+                        state.egui_glow.egui_ctx.memory_mut(|m| {
+                            if let Some(f) = m.focused() {
+                                m.surrender_focus(f);
+                            }
+                        });
+                        sync_webview_focus(state);
+                        sync_os_ime(state);
+                    }
                     if actions.toggle_fullscreen {
                         toggle_window_fullscreen(&state.window);
                         state.egui_dirty = true;
@@ -641,6 +762,12 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
 
         let context_menu_open = state.engine.has_active_context_menu();
         let pointer_in_context_menu = state.chrome.last_context_menu_rect.is_some_and(|r| {
+            r.contains(egui::pos2(
+                state.last_mouse_logical.x,
+                state.last_mouse_logical.y,
+            ))
+        });
+        let pointer_in_autofill_popup = state.chrome.last_autofill_popup_rect.is_some_and(|r| {
             r.contains(egui::pos2(
                 state.last_mouse_logical.x,
                 state.last_mouse_logical.y,
@@ -697,6 +824,9 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
         }
 
         let has_modal = has_active_modal(&state.engine) || state.chrome.has_modal_open();
+        if (has_modal || suppress_webview_for_context_menu) && state.webview_pointer_captured {
+            state.webview_pointer_captured = false;
+        }
         let egui_ctx = &state.egui_glow.egui_ctx;
         let egui_popup_open = egui_ctx.any_popup_open();
         let egui_pointer_active =
@@ -704,12 +834,23 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
         let egui_keyboard_active = egui_ctx.egui_wants_keyboard_input() || egui_popup_open;
 
         // Avoid forwarding pure WebView interaction events into egui (preventing `request_redraw()`
-        // storms on every mouse move / wheel tick / key press over an active WebGPU or 3D canvas)
-        // once any chrome hover/popup/focus state has cleared.
+        // storms on every mouse move / wheel tick / key press over an active WebGPU or 3D canvas,
+        // and during off-edge scrollbar thumb drags) once any chrome hover/popup/focus state has cleared.
         let skip_egui = matches!(event, WindowEvent::RedrawRequested)
             || reposition_right_click
+            || (state.webview_pointer_captured
+                && matches!(
+                    event,
+                    WindowEvent::CursorMoved { .. }
+                        | WindowEvent::MouseInput {
+                            button: MouseButton::Left,
+                            state: ElementState::Released,
+                            ..
+                        }
+                ))
             || (!has_modal
                 && !context_menu_open
+                && !pointer_in_autofill_popup
                 && match &event {
                     WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_) => {
                         state.webview_focused && !egui_keyboard_active
@@ -734,6 +875,7 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
             }
             if matches!(event, WindowEvent::CursorMoved { .. })
                 && pointer_in_webview
+                && !pointer_in_autofill_popup
                 && !has_modal
                 && !context_menu_open
             {
@@ -745,9 +887,34 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
             false
         };
 
+        if egui_consumed
+            && matches!(
+                event,
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    ..
+                }
+            )
+            && !pointer_in_autofill_popup
+            && state.webview_focused
+        {
+            state.webview_focused = false;
+            sync_webview_focus(state);
+        }
+
+        let suppress_webview_for_autofill_popup = pointer_in_autofill_popup
+            && !state.webview_pointer_captured
+            && matches!(
+                event,
+                WindowEvent::CursorMoved { .. }
+                    | WindowEvent::MouseInput { .. }
+                    | WindowEvent::MouseWheel { .. }
+            );
+
         if !egui_consumed
             && !has_modal
             && !suppress_webview_for_context_menu
+            && !suppress_webview_for_autofill_popup
             && let Some(webview) = state.engine.active_webview()
         {
             let scale = state.window.scale_factor() as f32;
@@ -761,23 +928,36 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
                         position.y as f32 - origin_phys_y,
                     );
                     state.last_webview_mouse = rel;
-                    if pointer_in_webview {
+                    if pointer_in_webview || state.webview_pointer_captured {
                         webview.notify_input_event(mouse_move_event(rel));
                     }
                 }
                 WindowEvent::CursorLeft { .. } => {
-                    webview.notify_input_event(mouse_left_viewport_event());
+                    if !state.webview_pointer_captured {
+                        webview.notify_input_event(mouse_left_viewport_event());
+                    }
                 }
                 WindowEvent::MouseInput {
                     state: btn_state,
                     button,
                     ..
                 } => {
-                    if pointer_in_webview {
+                    if button == MouseButton::Left
+                        && btn_state == ElementState::Released
+                        && state.webview_pointer_captured
+                    {
+                        state.webview_pointer_captured = false;
+                        webview.notify_input_event(mouse_button_event_from_winit(
+                            button,
+                            btn_state,
+                            state.last_webview_mouse,
+                        ));
+                    } else if pointer_in_webview {
                         if matches!(button, MouseButton::Left | MouseButton::Right)
                             && btn_state == ElementState::Pressed
                         {
                             state.webview_focused = true;
+                            sync_webview_focus(state);
                             let mut surrendered = false;
                             state.egui_glow.egui_ctx.memory_mut(|m| {
                                 if let Some(f) = m.focused() {
@@ -797,6 +977,9 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
                         {
                             webview.go_forward(1);
                         } else {
+                            if button == MouseButton::Left && btn_state == ElementState::Pressed {
+                                state.webview_pointer_captured = true;
+                            }
                             webview.notify_input_event(mouse_button_event_from_winit(
                                 button,
                                 btn_state,
@@ -805,6 +988,7 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
                         }
                     } else if btn_state == ElementState::Pressed {
                         state.webview_focused = false;
+                        sync_webview_focus(state);
                     }
                 }
                 WindowEvent::MouseWheel { delta, .. } => {
@@ -839,7 +1023,8 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
                     Ime::Commit(text) => {
                         webview.notify_input_event(InputEvent::Ime(ImeEvent::Commit(text)));
                     }
-                    Ime::Disabled => {
+                    Ime::Disabled if state.active_ime_id.take().is_some() => {
+                        state.active_ime_rect = None;
                         webview.notify_input_event(InputEvent::Ime(ImeEvent::Dismissed));
                     }
                     _ => {}
@@ -849,12 +1034,83 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
         }
 
         self.pump_and_check_exit(event_loop);
-        event_loop.set_control_flow(ControlFlow::Wait);
+        update_control_flow(self.state.as_ref(), event_loop);
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        if let Some(ref state) = self.state {
+            let _ = state.engine.profile.flush_history();
+        }
         // Explicitly drop DesktopState while the event loop is exiting cleanly.
         self.state = None;
+    }
+}
+
+fn sync_webview_focus(state: &mut DesktopState) {
+    let active_should_focus = state.window_focused && state.webview_focused;
+    let active_id = state.engine.active_webview().map(|wv| wv.id());
+    for wv_id in state.engine.all_webview_ids() {
+        if let Some(wv) = state.engine.webview_by_id(wv_id) {
+            wv.set_focused(active_should_focus && Some(wv_id) == active_id);
+        }
+    }
+    state.last_focused_webview_id = active_id;
+}
+
+fn sync_os_ime(state: &mut DesktopState) {
+    let allow_ime = state.window_focused && state.webview_focused;
+    let desired = if allow_ime {
+        state.engine.active_input_method_snapshot()
+    } else {
+        None
+    };
+    match desired {
+        Some(ime) => {
+            let scale = state.window.scale_factor() as f32;
+            let webview_min = state.chrome.webview_rect.min;
+            let key = (ime.position, webview_min, scale);
+            let needs_enable = state.active_ime_id != Some(ime.control_id);
+            let needs_area = needs_enable || state.active_ime_rect != Some(key);
+            if needs_enable {
+                state.active_ime_id = Some(ime.control_id);
+                state.window.set_ime_allowed(true);
+            }
+            if needs_area {
+                state.active_ime_rect = Some(key);
+                let pos = ime.position.to_f32();
+                let origin_x = webview_min.x * scale + pos.min.x;
+                let origin_y = webview_min.y * scale + pos.min.y;
+                state.window.set_ime_cursor_area(
+                    PhysicalPosition::new(origin_x, origin_y),
+                    PhysicalSize::new(pos.width().max(1.0), pos.height().max(1.0)),
+                );
+            }
+        }
+        None => {
+            if state.active_ime_id.take().is_some() {
+                state.active_ime_rect = None;
+                state.window.set_ime_allowed(false);
+            }
+        }
+    }
+}
+
+fn update_control_flow(state: Option<&DesktopState>, event_loop: &ActiveEventLoop) {
+    let mut earliest: Option<Instant> = None;
+    if let Some(state) = state {
+        if let Some(deadline) = state.next_egui_repaint {
+            earliest = Some(deadline);
+        }
+        if let Some(autofill_deadline) = state.chrome.next_autofill_timer_deadline() {
+            earliest = Some(match earliest {
+                Some(cur) => cur.min(autofill_deadline),
+                None => autofill_deadline,
+            });
+        }
+    }
+    match earliest {
+        Some(deadline) => event_loop.set_control_flow(ControlFlow::WaitUntil(deadline)),
+        None => event_loop.set_control_flow(ControlFlow::Wait),
     }
 }
 
@@ -1033,6 +1289,8 @@ fn execute_shortcut(state: &mut DesktopState, shortcut: BrowserShortcut) {
             state.engine.request_exit();
         }
     }
+    sync_webview_focus(state);
+    sync_os_ime(state);
 }
 
 fn toggle_window_fullscreen(window: &Window) {

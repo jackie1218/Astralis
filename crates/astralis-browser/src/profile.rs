@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result};
 use astralis_extensions::{
@@ -47,6 +48,9 @@ pub const DEFAULT_BOOKMARK_FOLDER: &str = "Bookmarks Bar";
 
 /// Encrypted settings key tracking whether the first-run setup wizard has been completed or skipped.
 pub const FIRST_RUN_COMPLETED_SETTING_KEY: &str = "first_run_completed";
+
+/// Encrypted settings key storing normalized origins where password save prompts are suppressed.
+pub const AUTOFILL_NEVER_SAVE_ORIGINS_SETTING_KEY: &str = "autofill_never_save_origins";
 
 fn default_bookmark_folder() -> String {
     DEFAULT_BOOKMARK_FOLDER.to_string()
@@ -149,6 +153,11 @@ pub struct BrowserProfile {
     pub cookies: Arc<EncryptedCookieStore>,
     pub bookmarks: Arc<EncryptedKvStore>,
     pub history: Arc<EncryptedKvStore>,
+    /// In-memory cache of browsing history entries to avoid JSON round-tripping all entries on
+    /// every SPA `pushState` navigation or document title update.
+    history_cache: RwLock<Vec<HistoryEntry>>,
+    /// Tracks whether `history_cache` has in-memory mutations not yet serialized into `self.history`.
+    history_dirty: AtomicBool,
     pub settings: Arc<EncryptedKvStore>,
     pub ext_storage_kv: Arc<EncryptedKvStore>,
 
@@ -543,6 +552,16 @@ impl BrowserProfile {
             }
         }
 
+        let initial_history = if is_incognito {
+            Vec::new()
+        } else {
+            history
+                .get_typed::<Vec<HistoryEntry>>("entries")
+                .ok()
+                .flatten()
+                .unwrap_or_default()
+        };
+
         Ok(Arc::new(Self {
             profile_name,
             profile_dir,
@@ -557,6 +576,8 @@ impl BrowserProfile {
             cookies,
             bookmarks,
             history,
+            history_cache: RwLock::new(initial_history),
+            history_dirty: AtomicBool::new(false),
             settings,
             ext_storage_kv,
             vault,
@@ -791,7 +812,12 @@ impl BrowserProfile {
                     .cmp(&b.visited_at_unix)
                     .then_with(|| a.url.cmp(&b.url))
             });
-            self.history.set_typed("entries", &entries)?;
+            {
+                let mut cache = self.history_cache.write();
+                *cache = entries;
+                self.history.set_typed("entries", &*cache)?;
+                self.history_dirty.store(false, Ordering::Release);
+            }
             self.history.save()?;
         }
 
@@ -799,6 +825,9 @@ impl BrowserProfile {
     }
 
     /// Records a visited URL into encrypted browsing history unless incognito/private or internal.
+    ///
+    /// Mutates the in-memory history cache directly without JSON round-tripping all stored entries;
+    /// dirty updates are flushed into encrypted disk storage on [`Self::flush_history`] and [`Self::shutdown`].
     pub fn record_history(&self, url: &Url, title: &str, is_private_tab: bool) {
         if self.is_incognito || is_private_tab {
             return;
@@ -810,7 +839,6 @@ impl BrowserProfile {
         ) {
             return;
         }
-        let mut entries = self.list_history();
         let now = OffsetDateTime::now_utc().unix_timestamp();
         let trimmed_title = title.trim();
         let resolved_title = if trimmed_title.is_empty() {
@@ -820,6 +848,7 @@ impl BrowserProfile {
         };
 
         let canonical_new = canonicalize_history_url(url.as_str());
+        let mut entries = self.history_cache.write();
         if let Some(last) = entries.last_mut()
             && canonicalize_history_url(&last.url) == canonical_new
             && canonical_new.is_some()
@@ -841,7 +870,7 @@ impl BrowserProfile {
                 entries.drain(0..drain_count);
             }
         }
-        let _ = self.history.set_typed("entries", &entries);
+        self.history_dirty.store(true, Ordering::Release);
     }
 
     /// Updates the title of the most recent history entry if it matches `url`.
@@ -849,23 +878,39 @@ impl BrowserProfile {
         if self.is_incognito || is_private_tab || title.trim().is_empty() {
             return;
         }
-        let mut entries = self.list_history();
+        let mut entries = self.history_cache.write();
         if let Some(last) = entries.last_mut()
             && last.url == url.as_str()
             && last.title != title
         {
             last.title = title.to_string();
-            let _ = self.history.set_typed("entries", &entries);
+            self.history_dirty.store(true, Ordering::Release);
         }
+    }
+
+    /// Serializes any pending in-memory history cache changes into the encrypted history store
+    /// and saves it to disk (no-op in incognito mode or when clean).
+    pub fn flush_history(&self) -> Result<()> {
+        if self.is_incognito {
+            return Ok(());
+        }
+        if self.history_dirty.swap(false, Ordering::AcqRel) {
+            let snapshot = self.history_cache.read().clone();
+            if let Err(err) = self.history.set_typed("entries", &snapshot) {
+                self.history_dirty.store(true, Ordering::Release);
+                return Err(err.into());
+            }
+            if let Err(err) = self.history.save() {
+                self.history_dirty.store(true, Ordering::Release);
+                return Err(err.into());
+            }
+        }
+        Ok(())
     }
 
     /// Returns browsing history entries (oldest to newest).
     pub fn list_history(&self) -> Vec<HistoryEntry> {
-        self.history
-            .get_typed::<Vec<HistoryEntry>>("entries")
-            .ok()
-            .flatten()
-            .unwrap_or_default()
+        self.history_cache.read().clone()
     }
 
     /// Returns up to `limit` most frequently visited `http`/`https` webpages sorted by
@@ -890,48 +935,52 @@ impl BrowserProfile {
 
         let mut by_key: std::collections::HashMap<String, Agg> = std::collections::HashMap::new();
 
-        for (idx, entry) in self.list_history().into_iter().enumerate() {
-            let Some((canonical_url, host)) = canonicalize_history_url(&entry.url) else {
-                continue;
-            };
-            let visits = entry.visit_count.max(1);
-            let trimmed_title = entry.title.trim();
-            let meaningful_title = if !trimmed_title.is_empty()
-                && trimmed_title != entry.url
-                && trimmed_title != canonical_url
-            {
-                Some(trimmed_title.to_string())
-            } else {
-                None
-            };
+        {
+            let cached = self.history_cache.read();
+            for (idx, entry) in cached.iter().enumerate() {
+                let Some((canonical_url, host)) = canonicalize_history_url(&entry.url) else {
+                    continue;
+                };
+                let visits = entry.visit_count.max(1);
+                let trimmed_title = entry.title.trim();
+                let meaningful_title = if !trimmed_title.is_empty()
+                    && trimmed_title != entry.url
+                    && trimmed_title != canonical_url
+                {
+                    Some(trimmed_title.to_string())
+                } else {
+                    None
+                };
 
-            by_key
-                .entry(canonical_url.clone())
-                .and_modify(|agg| {
-                    agg.visit_count = agg.visit_count.saturating_add(visits);
-                    if entry.visited_at_unix > agg.last_visited_unix
-                        || (entry.visited_at_unix == agg.last_visited_unix && idx >= agg.last_order)
-                    {
-                        agg.last_visited_unix = entry.visited_at_unix;
-                        agg.last_order = idx;
-                        agg.url = canonical_url.clone();
-                        if let Some(ref t) = meaningful_title {
+                by_key
+                    .entry(canonical_url.clone())
+                    .and_modify(|agg| {
+                        agg.visit_count = agg.visit_count.saturating_add(visits);
+                        if entry.visited_at_unix > agg.last_visited_unix
+                            || (entry.visited_at_unix == agg.last_visited_unix
+                                && idx >= agg.last_order)
+                        {
+                            agg.last_visited_unix = entry.visited_at_unix;
+                            agg.last_order = idx;
+                            agg.url = canonical_url.clone();
+                            if let Some(ref t) = meaningful_title {
+                                agg.best_title = Some(t.clone());
+                            }
+                        } else if agg.best_title.is_none()
+                            && let Some(ref t) = meaningful_title
+                        {
                             agg.best_title = Some(t.clone());
                         }
-                    } else if agg.best_title.is_none()
-                        && let Some(ref t) = meaningful_title
-                    {
-                        agg.best_title = Some(t.clone());
-                    }
-                })
-                .or_insert_with(|| Agg {
-                    url: canonical_url,
-                    host,
-                    best_title: meaningful_title,
-                    visit_count: visits,
-                    last_visited_unix: entry.visited_at_unix,
-                    last_order: idx,
-                });
+                    })
+                    .or_insert_with(|| Agg {
+                        url: canonical_url,
+                        host,
+                        best_title: meaningful_title,
+                        visit_count: visits,
+                        last_visited_unix: entry.visited_at_unix,
+                        last_order: idx,
+                    });
+            }
         }
 
         let mut ranked: Vec<Agg> = by_key.into_values().collect();
@@ -990,21 +1039,28 @@ impl BrowserProfile {
 
     /// Clears all stored browsing history entries and persists the empty store.
     pub fn clear_history(&self) -> Result<()> {
-        let empty: Vec<HistoryEntry> = Vec::new();
-        self.history.set_typed("entries", &empty)?;
+        {
+            let mut entries = self.history_cache.write();
+            entries.clear();
+            self.history.set_typed("entries", &*entries)?;
+            self.history_dirty.store(false, Ordering::Release);
+        }
         self.history.save()?;
         Ok(())
     }
 
     /// Removes a specific history entry matching `(url, visited_at_unix)`.
     pub fn remove_history_entry(&self, url: &str, visited_at_unix: i64) -> Result<bool> {
-        let mut entries = self.list_history();
-        let before = entries.len();
-        entries.retain(|e| !(e.url == url && e.visited_at_unix == visited_at_unix));
-        if entries.len() == before {
-            return Ok(false);
+        {
+            let mut entries = self.history_cache.write();
+            let before = entries.len();
+            entries.retain(|e| !(e.url == url && e.visited_at_unix == visited_at_unix));
+            if entries.len() == before {
+                return Ok(false);
+            }
+            self.history.set_typed("entries", &*entries)?;
+            self.history_dirty.store(false, Ordering::Release);
         }
-        self.history.set_typed("entries", &entries)?;
         self.history.save()?;
         Ok(true)
     }
@@ -1345,7 +1401,7 @@ impl BrowserProfile {
         }
         if !self.settings.is_empty()
             || !self.list_bookmarks().is_empty()
-            || !self.list_history().is_empty()
+            || !self.history_cache.read().is_empty()
         {
             return true;
         }
@@ -1362,6 +1418,75 @@ impl BrowserProfile {
             .set_typed(FIRST_RUN_COMPLETED_SETTING_KEY, &completed)?;
         self.settings.save()?;
         Ok(())
+    }
+
+    /// Returns normalized origins for which the user chose "Never save passwords for this site".
+    pub fn autofill_never_save_origins(&self) -> Vec<String> {
+        self.settings
+            .get_typed::<Vec<String>>(AUTOFILL_NEVER_SAVE_ORIGINS_SETTING_KEY)
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+    }
+
+    /// Returns `true` if password save prompts are blocked for `origin` (after origin normalization).
+    pub fn is_autofill_save_blocked(&self, origin: &str) -> bool {
+        let target = normalize_autofill_origin_key(origin);
+        if target.is_empty() {
+            return false;
+        }
+        self.autofill_never_save_origins()
+            .iter()
+            .any(|stored| normalize_autofill_origin_key(stored) == target)
+    }
+
+    /// Adds `origin` (normalized) to the encrypted autofill never-save blocklist.
+    ///
+    /// No-op in incognito/ephemeral mode so private browsing origins are never persisted.
+    pub fn add_autofill_never_save_origin(&self, origin: &str) -> Result<()> {
+        if self.is_incognito {
+            return Ok(());
+        }
+        let target = normalize_autofill_origin_key(origin);
+        if target.is_empty() {
+            return Ok(());
+        }
+        let mut origins = self.autofill_never_save_origins();
+        if !origins
+            .iter()
+            .any(|stored| normalize_autofill_origin_key(stored) == target)
+        {
+            origins.push(target);
+            origins.sort();
+            origins.dedup();
+            self.settings
+                .set_typed(AUTOFILL_NEVER_SAVE_ORIGINS_SETTING_KEY, &origins)?;
+            self.settings.save()?;
+        }
+        Ok(())
+    }
+
+    /// Removes `origin` (normalized) from the encrypted autofill never-save blocklist.
+    ///
+    /// Returns `Ok(true)` if an entry was removed, or `Ok(false)` if not present / incognito.
+    pub fn remove_autofill_never_save_origin(&self, origin: &str) -> Result<bool> {
+        if self.is_incognito {
+            return Ok(false);
+        }
+        let target = normalize_autofill_origin_key(origin);
+        if target.is_empty() {
+            return Ok(false);
+        }
+        let mut origins = self.autofill_never_save_origins();
+        let before = origins.len();
+        origins.retain(|stored| normalize_autofill_origin_key(stored) != target);
+        if origins.len() == before {
+            return Ok(false);
+        }
+        self.settings
+            .set_typed(AUTOFILL_NEVER_SAVE_ORIGINS_SETTING_KEY, &origins)?;
+        self.settings.save()?;
+        Ok(true)
     }
 
     /// Returns the persisted Bookmarks Bar visibility preference (`None` if never explicitly set).
@@ -1464,6 +1589,8 @@ impl BrowserProfile {
             let _ = self.cache.clear();
             self.cookies.clear_all();
             self.bookmarks.clear();
+            self.history_cache.write().clear();
+            self.history_dirty.store(false, Ordering::Release);
             self.history.clear();
             self.settings.clear();
             self.ext_storage_kv.clear();
@@ -1495,6 +1622,12 @@ impl BrowserProfile {
             }
             if let Err(err) = self.bookmarks.save() {
                 warn!("Failed to save encrypted bookmarks on shutdown: {err}");
+            }
+            if self.history_dirty.swap(false, Ordering::AcqRel) {
+                let snapshot = self.history_cache.read().clone();
+                if let Err(err) = self.history.set_typed("entries", &snapshot) {
+                    warn!("Failed to serialize cached history on shutdown: {err}");
+                }
             }
             if let Err(err) = self.history.save() {
                 warn!("Failed to save encrypted history on shutdown: {err}");
@@ -1587,6 +1720,20 @@ fn backup_unreadable_path(path: &Path) {
             return;
         }
     }
+}
+
+fn normalize_autofill_origin_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(parsed) = Url::parse(trimmed) {
+        let norm = astralis_vault::normalize_origin(&parsed);
+        if !norm.is_empty() {
+            return norm;
+        }
+    }
+    trimmed.to_ascii_lowercase()
 }
 
 fn ext_storage_key_name(ext_id: &str, area: StorageArea) -> String {
@@ -2489,4 +2636,78 @@ mod tests {
         assert_eq!(h2.skipped, 5);
         assert_eq!(profile.top_visited_sites(5)[0].visit_count, 500);
     }
+
+    #[test]
+    fn autofill_never_save_origins_persists_normalizes_and_skips_incognito() {
+        // Incognito must never store or persist blocked origins.
+        let incog = BrowserProfile::new_ephemeral().unwrap();
+        incog
+            .add_autofill_never_save_origin("https://secret.example/login")
+            .unwrap();
+        assert!(incog.autofill_never_save_origins().is_empty());
+        assert!(!incog.is_autofill_save_blocked("https://secret.example"));
+
+        // Persistent profile normalizes URL/origin casing/ports, deduplicates, and reloads from disk.
+        let tmp = TempDir::new().unwrap();
+        let prof_dir = tmp.path().join("autofill_prof");
+        let cfg_dir = tmp.path().join("autofill_cfg");
+        {
+            let p = BrowserProfile::open_at(prof_dir.clone(), cfg_dir.clone()).unwrap();
+            assert!(!p.is_autofill_save_blocked("https://bank.example"));
+            p.add_autofill_never_save_origin("https://Bank.Example:443/login")
+                .unwrap();
+            // Duplicate with different path/casing must not duplicate entries
+            p.add_autofill_never_save_origin("https://bank.example/other")
+                .unwrap();
+            p.add_autofill_never_save_origin("http://localhost:3000/auth")
+                .unwrap();
+
+            assert_eq!(
+                p.autofill_never_save_origins(),
+                vec![
+                    "http://localhost:3000".to_string(),
+                    "https://bank.example".to_string()
+                ]
+            );
+            assert!(p.is_autofill_save_blocked("https://bank.example"));
+            assert!(p.is_autofill_save_blocked("https://BANK.EXAMPLE/account"));
+            assert!(p.is_autofill_save_blocked("http://localhost:3000"));
+            assert!(!p.is_autofill_save_blocked("http://localhost:8080"));
+            assert!(!p.is_autofill_save_blocked(""));
+        }
+
+        // Reopen from encrypted settings on disk
+        let reopened = BrowserProfile::open_at(prof_dir, cfg_dir).unwrap();
+        assert!(reopened.is_autofill_save_blocked("https://bank.example"));
+        assert!(reopened.is_autofill_save_blocked("http://localhost:3000"));
+        assert!(
+            reopened
+                .remove_autofill_never_save_origin("https://bank.example/anything")
+                .unwrap()
+        );
+        assert!(!reopened.is_autofill_save_blocked("https://bank.example"));
+        assert!(reopened.is_autofill_save_blocked("http://localhost:3000"));
+    }
+
+    #[test]
+    fn history_cache_flushes_cleanly_and_persists_across_reopen() {
+        let tmp = TempDir::new().unwrap();
+        let prof_dir = tmp.path().join("hcache_prof");
+        let cfg_dir = tmp.path().join("hcache_cfg");
+        {
+            let p = BrowserProfile::open_at(prof_dir.clone(), cfg_dir.clone()).unwrap();
+            let u = Url::parse("https://spa.example/step1").unwrap();
+            p.record_history(&u, "", false);
+            p.update_latest_history_title(&u, "SPA Step 1", false);
+            assert_eq!(p.list_history().len(), 1);
+            assert_eq!(p.list_history()[0].title, "SPA Step 1");
+            p.flush_history().unwrap();
+        }
+        let reopened = BrowserProfile::open_at(prof_dir, cfg_dir).unwrap();
+        let list = reopened.list_history();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].url, "https://spa.example/step1");
+        assert_eq!(list[0].title, "SPA Step 1");
+    }
 }
+

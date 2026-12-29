@@ -28,14 +28,16 @@ use serde::{Deserialize, Serialize};
 use servo::profile_traits::mem::MemoryReportResult;
 use servo::user_contents::{UserScript, UserStyleSheet};
 use servo::{
-    ContextMenu, ContextMenuAction, CookieSource, Cursor, DeviceIndependentPixel, DeviceIntPoint,
-    DeviceIntRect, DevicePixel, EmbedderControl, EmbedderControlId, EventLoopWaker, GenericSender,
-    InputEventId, InputEventResult, JSValue, LoadStatus, NavigationRequest, PermissionFeature,
-    PermissionRequest, Preferences, RenderingContext, ScreenGeometry, ScreenshotCaptureError,
-    Servo, ServoBuilder, ServoDelegate, ServoError, SimpleDialog, StorageType,
-    Theme as ServoTheme, TlsSecurityInfo, TlsSecurityState, UserContentManager, WebDriverJSResult,
-    WebDriverLoadStatusMessage, WebDriverUserPrompt, WebDriverUserPromptAction, WebResourceLoad,
-    WebResourceResponse, WebView, WebViewBuilder, WebViewDelegate, WebViewId,
+    ClipboardDelegate, ContextMenu, ContextMenuAction, CookieSource, Cursor,
+    DeviceIndependentPixel, DeviceIntPoint, DeviceIntRect, DevicePixel, DownloadEvent, DownloadId,
+    EmbedderControl, EmbedderControlId, EventLoopWaker, GenericSender, InputEventId,
+    InputEventResult, InputMethodControl, InputMethodType, JSValue, LoadStatus, NavigationRequest,
+    PermissionFeature, PermissionRequest, Preferences, RenderingContext, ScreenGeometry,
+    ScreenshotCaptureError, Servo, ServoBuilder, ServoDelegate, ServoError, SimpleDialog,
+    StorageType, StringRequest, Theme as ServoTheme, TlsSecurityInfo, TlsSecurityState,
+    UserContentManager, WebDriverJSResult, WebDriverLoadStatusMessage, WebDriverUserPrompt,
+    WebDriverUserPromptAction, WebResourceLoad, WebResourceResponse, WebView, WebViewBuilder,
+    WebViewDelegate, WebViewId,
 };
 use servo_base::generic_channel::GenericCallback;
 use tempfile::TempDir;
@@ -45,6 +47,9 @@ use url::Url;
 use crate::cli::CliArgs;
 use crate::profile::BrowserProfile;
 use crate::protocols::{ReaderDocument, RpcContext, build_protocol_registry, webauthn_bridge_script};
+use crate::ui::autofill::{
+    AutofillEngineEvent, autofill_observer_user_script, is_autofill_relevant_input_method,
+};
 use crate::ui::devtools::devtools_capture_user_script;
 
 /// Maximum number of recently closed tabs remembered for `Ctrl/Cmd+Shift+T`.
@@ -121,6 +126,27 @@ pub struct EngineNetworkRecord {
     pub status: String,
     pub timestamp_ms: i64,
     pub blocked: bool,
+}
+
+/// Clipboard operation queued by [`AstralisClipboardDelegate`] for execution on the native
+/// window-bound clipboard (`egui_winit`, backed by `smithay-clipboard` on Wayland and
+/// `arboard` on X11/macOS/Windows).
+pub enum PendingClipboardOp {
+    Clear,
+    SetText(String),
+    GetText(StringRequest),
+}
+
+/// Snapshot of the currently active Servo [`InputMethodControl`], used to position both the
+/// native OS IME candidate window (`app.rs`) and the focused-input autofill popup (`chrome.rs`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ActiveInputMethodSnapshot {
+    pub webview_id: WebViewId,
+    pub tab_id: u64,
+    pub control_id: EmbedderControlId,
+    pub input_method_type: InputMethodType,
+    pub position: DeviceIntRect,
+    pub multiline: bool,
 }
 
 /// Per-tab UI and security metadata synchronized from Servo callbacks.
@@ -387,10 +413,21 @@ pub(crate) struct EngineShared {
     pub tabs: RefCell<Vec<WebView>>,
     pub active_tab_id: Cell<Option<WebViewId>>,
     pub tab_meta: RefCell<HashMap<WebViewId, TabMetadata>>,
+    pub tab_numeric_ids: RefCell<HashMap<WebViewId, u64>>,
+    pub next_tab_numeric_id: Cell<u64>,
     pub embedder_controls: RefCell<HashMap<WebViewId, Vec<EmbedderControl>>>,
     /// Dedicated slot for an active right-click [`ContextMenu`] so it never shadows
     /// `SimpleDialog`/`FilePicker` `.last()` lookups in `embedder_controls`.
     pub active_context_menu: RefCell<Option<(WebViewId, ContextMenu)>>,
+    /// Dedicated slot for an active [`InputMethodControl`] so text-field focus never shadows
+    /// `SimpleDialog` lookups and powers both native OS IME positioning and autofill anchoring.
+    pub active_input_method: RefCell<Option<(WebViewId, InputMethodControl)>>,
+    /// Queued Servo file download lifecycle events drained by `BrowserChrome`.
+    pub pending_downloads: RefCell<Vec<(WebViewId, DownloadId, DownloadEvent)>>,
+    /// Queued Servo clipboard operations drained by `app.rs` onto `egui_winit`'s native clipboard.
+    pub pending_clipboard_ops: RefCell<VecDeque<PendingClipboardOp>>,
+    /// Event-driven autofill lifecycle signals drained by `BrowserChrome`.
+    pub autofill_events: RefCell<Vec<AutofillEngineEvent>>,
     /// Per-(host, port) TLS handshake & X.509 chain cache populated by Servo callbacks
     /// or fallback TLS inspection for HTTP-cached / back-forward hits.
     pub tls_cache: RefCell<HashMap<(String, u16), TlsConnectionInfo>>,
@@ -403,6 +440,9 @@ pub(crate) struct EngineShared {
     pub default_rendering_context: Rc<dyn RenderingContext>,
     pub needs_repaint: Cell<bool>,
     pub needs_ui_update: Cell<bool>,
+    /// Separate cursor-dirty flag so hover cursor updates call `window.set_cursor()` without
+    /// setting `egui_dirty = true` or defeating `can_use_cached_chrome`.
+    pub needs_cursor_update: Cell<bool>,
     pub exit_requested: Cell<bool>,
     /// URLs explicitly requested by the embedder/CLI/WebDriver (so `data:text/html` works
     /// for CLI `--dump-dom` and WebDriver while untrusted page redirects are still guarded).
@@ -418,6 +458,17 @@ pub(crate) struct EngineShared {
 }
 
 impl EngineShared {
+    pub fn numeric_tab_id(&self, wv_id: WebViewId) -> u64 {
+        let mut map = self.tab_numeric_ids.borrow_mut();
+        if let Some(&id) = map.get(&wv_id) {
+            return id;
+        }
+        let next = self.next_tab_numeric_id.get().saturating_add(1);
+        self.next_tab_numeric_id.set(next);
+        map.insert(wv_id, next);
+        next
+    }
+
     fn sync_tab_snapshot(&self) {
         let tabs = self.tabs.borrow();
         let meta = self.tab_meta.borrow();
@@ -453,6 +504,44 @@ impl EngineShared {
     }
 }
 
+/// Servo [`ClipboardDelegate`] routing WebView clipboard operations to `egui_winit`'s native
+/// window-bound clipboard in headed desktop mode.
+struct AstralisClipboardDelegate {
+    shared: Rc<EngineShared>,
+}
+
+impl ClipboardDelegate for AstralisClipboardDelegate {
+    fn clear(&self, _webview: WebView) {
+        if !self.shared.is_headless {
+            self.shared
+                .pending_clipboard_ops
+                .borrow_mut()
+                .push_back(PendingClipboardOp::Clear);
+            self.shared.needs_ui_update.set(true);
+        }
+    }
+
+    fn get_text(&self, _webview: WebView, request: StringRequest) {
+        if !self.shared.is_headless {
+            self.shared
+                .pending_clipboard_ops
+                .borrow_mut()
+                .push_back(PendingClipboardOp::GetText(request));
+            self.shared.needs_ui_update.set(true);
+        }
+    }
+
+    fn set_text(&self, _webview: WebView, new_contents: String) {
+        if !self.shared.is_headless {
+            self.shared
+                .pending_clipboard_ops
+                .borrow_mut()
+                .push_back(PendingClipboardOp::SetText(new_contents));
+            self.shared.needs_ui_update.set(true);
+        }
+    }
+}
+
 struct AstralisServoDelegate {
     profile: Arc<BrowserProfile>,
 }
@@ -467,13 +556,14 @@ impl ServoDelegate for AstralisServoDelegate {
     }
 
     fn load_web_resource(&self, load: WebResourceLoad) {
-        let url = load.request().url.as_url().clone();
+        let req = load.request();
+        let url = req.url.as_url().clone();
+        let resource_type = destination_to_resource_type(&req.destination, req.is_for_main_frame);
         if matches!(
             self.profile.content_blocker.should_block(&url, None),
             BlockDecision::Block { .. }
         ) {
-            load.intercept(WebResourceResponse::new(url).status_code(StatusCode::FORBIDDEN))
-                .cancel();
+            block_web_resource_load(load, url, resource_type);
         }
     }
 }
@@ -482,6 +572,7 @@ impl ServoDelegate for AstralisServoDelegate {
 /// extensions, tab metadata, GUI dialogs, and WebDriver automation.
 pub struct AstralisWebViewDelegate {
     shared: Rc<EngineShared>,
+    clipboard_delegate: Rc<AstralisClipboardDelegate>,
 }
 
 impl WebViewDelegate for AstralisWebViewDelegate {
@@ -523,6 +614,14 @@ impl WebViewDelegate for AstralisWebViewDelegate {
                 .record_history(&url, &meta.title, is_private);
         }
         drop(meta_map);
+        let tab_id = self.shared.numeric_tab_id(id);
+        self.shared
+            .autofill_events
+            .borrow_mut()
+            .push(AutofillEngineEvent::UrlChanged {
+                tab_id,
+                url: url.as_str().to_string(),
+            });
         self.shared.needs_ui_update.set(true);
         self.shared.sync_tab_snapshot();
     }
@@ -555,9 +654,15 @@ impl WebViewDelegate for AstralisWebViewDelegate {
 
     fn notify_load_status_changed(&self, webview: WebView, status: LoadStatus) {
         let id = webview.id();
-        if let Some(meta) = self.shared.tab_meta.borrow_mut().get_mut(&id) {
-            meta.load_status = status;
-        }
+        let current_url = {
+            let mut meta_map = self.shared.tab_meta.borrow_mut();
+            if let Some(meta) = meta_map.get_mut(&id) {
+                meta.load_status = status;
+                meta.url.as_ref().map(|u| u.as_str().to_string())
+            } else {
+                None
+            }
+        };
         if let Some(sender) = self.shared.webdriver_load_senders.borrow().get(&id) {
             let _ = sender.send(WebDriverLoadStatusMessage {
                 webview_id: id,
@@ -566,6 +671,14 @@ impl WebViewDelegate for AstralisWebViewDelegate {
         }
         if status == LoadStatus::Complete {
             self.shared.webdriver_load_senders.borrow_mut().remove(&id);
+            let url = current_url
+                .or_else(|| webview.url().map(|u| u.as_str().to_string()))
+                .unwrap_or_default();
+            let tab_id = self.shared.numeric_tab_id(id);
+            self.shared
+                .autofill_events
+                .borrow_mut()
+                .push(AutofillEngineEvent::LoadComplete { tab_id, url });
         }
         self.shared.needs_ui_update.set(true);
         self.shared.sync_tab_snapshot();
@@ -615,11 +728,19 @@ impl WebViewDelegate for AstralisWebViewDelegate {
         self.shared.needs_ui_update.set(true);
     }
 
+    fn notify_download_event(&self, webview: WebView, id: DownloadId, event: DownloadEvent) {
+        self.shared
+            .pending_downloads
+            .borrow_mut()
+            .push((webview.id(), id, event));
+        self.shared.needs_ui_update.set(true);
+    }
+
     fn notify_cursor_changed(&self, webview: WebView, cursor: Cursor) {
         if let Some(meta) = self.shared.tab_meta.borrow_mut().get_mut(&webview.id()) {
             meta.cursor = cursor;
         }
-        self.shared.needs_ui_update.set(true);
+        self.shared.needs_cursor_update.set(true);
     }
 
     fn notify_new_frame_ready(&self, webview: WebView) {
@@ -669,11 +790,37 @@ impl WebViewDelegate for AstralisWebViewDelegate {
         let id = webview.id();
         let is_private = webview.is_private() || self.shared.profile.is_incognito;
 
+        let emit_nav_submitting = |this: &Self| {
+            if is_private {
+                return;
+            }
+            let current_web_url = this
+                .shared
+                .tab_meta
+                .borrow()
+                .get(&id)
+                .and_then(|m| m.url.clone())
+                .or_else(|| webview.url())
+                .filter(|u| matches!(u.scheme(), "http" | "https"));
+            if let Some(prev_url) = current_web_url {
+                let tab_id = this.shared.numeric_tab_id(id);
+                this.shared
+                    .autofill_events
+                    .borrow_mut()
+                    .push(AutofillEngineEvent::NavigationSubmitting {
+                        tab_id,
+                        url: prev_url.as_str().to_string(),
+                    });
+                this.shared.needs_ui_update.set(true);
+            }
+        };
+
         // Allow internal Astralis pages unconditionally.
         if matches!(
             url.scheme(),
             "astralis" | "about" | "chrome-extension" | "moz-extension" | "astralis-extension"
         ) {
+            emit_nav_submitting(self);
             self.shared
                 .record_network_event(id, "GET", &url, "document", "internal", false);
             navigation_request.allow();
@@ -726,6 +873,7 @@ impl WebViewDelegate for AstralisWebViewDelegate {
             .evaluate_navigation_in_context(&url, is_private)
         {
             NavigationDecision::Allow => {
+                emit_nav_submitting(self);
                 self.shared
                     .record_network_event(id, "GET", &url, "document", "navigation", false);
                 navigation_request.allow();
@@ -738,6 +886,7 @@ impl WebViewDelegate for AstralisWebViewDelegate {
                     .borrow_mut()
                     .insert(key);
                 if already_upgrading {
+                    emit_nav_submitting(self);
                     self.shared
                         .record_network_event(id, "GET", &url, "document", "navigation", false);
                     navigation_request.allow();
@@ -786,64 +935,65 @@ impl WebViewDelegate for AstralisWebViewDelegate {
         let is_private = webview.is_private() || self.shared.profile.is_incognito;
         let tab_id = webview.id();
         let page_origin = webview.url();
-        let method_str = req.method.as_str().to_string();
-
-        // 1. Evaluate MV3 DNR & MV2 webRequest rules across active extensions.
         let resource_type = destination_to_resource_type(&req.destination, req.is_for_main_frame);
         let res_type_label = resource_type_label(resource_type);
-        let mut ctx = RequestContext::new(url.clone(), resource_type)
-            .with_method(req.method.as_str());
-        if let Some(ref referrer) = req.referrer_url {
-            ctx = ctx.with_initiator(referrer.as_url().clone());
-        } else if let Some(ref origin) = page_origin {
-            ctx = ctx.with_initiator(origin.clone());
-        }
 
-        match self
-            .shared
-            .profile
-            .extensions
-            .evaluate_network_request(&ctx, is_private)
-        {
-            NetworkRuleOutcome::Block => {
-                debug!("Extension DNR blocked '{}'", url);
-                if let Some(meta) = self.shared.tab_meta.borrow_mut().get_mut(&tab_id) {
-                    meta.blocked_count += 1;
-                }
-                self.shared.record_network_event(
-                    tab_id,
-                    &method_str,
-                    &url,
-                    res_type_label,
-                    "blocked (extension DNR)",
-                    true,
-                );
-                load.intercept(WebResourceResponse::new(url).status_code(StatusCode::FORBIDDEN))
-                    .cancel();
-                self.shared.needs_ui_update.set(true);
-                return;
+        // 1. Evaluate MV3 DNR & MV2 webRequest rules across active extensions (fast-skip when empty).
+        if self.shared.profile.extensions.has_active_network_rules() {
+            let method_str = req.method.as_str().to_string();
+            let mut ctx = RequestContext::new(url.clone(), resource_type)
+                .with_method(req.method.as_str());
+            if let Some(ref referrer) = req.referrer_url {
+                ctx = ctx.with_initiator(referrer.as_url().clone());
+            } else if let Some(ref origin) = page_origin {
+                ctx = ctx.with_initiator(origin.clone());
             }
-            NetworkRuleOutcome::Redirect(target) | NetworkRuleOutcome::UpgradeScheme(target) => {
-                debug!("Extension DNR redirecting '{}' -> '{}'", url, target);
-                self.shared.record_network_event(
-                    tab_id,
-                    &method_str,
-                    &url,
-                    res_type_label,
-                    "redirected (extension)",
-                    false,
-                );
-                let mut headers = HeaderMap::new();
-                if let Ok(val) = HeaderValue::from_str(target.as_str()) {
-                    headers.insert(header::LOCATION, val);
+
+            match self
+                .shared
+                .profile
+                .extensions
+                .evaluate_network_request(&ctx, is_private)
+            {
+                NetworkRuleOutcome::Block => {
+                    debug!("Extension DNR blocked '{}'", url);
+                    if let Some(meta) = self.shared.tab_meta.borrow_mut().get_mut(&tab_id) {
+                        meta.blocked_count += 1;
+                    }
+                    self.shared.record_network_event(
+                        tab_id,
+                        &method_str,
+                        &url,
+                        res_type_label,
+                        "blocked (extension DNR)",
+                        true,
+                    );
+                    block_web_resource_load(load, url, resource_type);
+                    self.shared.needs_ui_update.set(true);
+                    return;
                 }
-                let response = WebResourceResponse::new(url)
-                    .status_code(StatusCode::TEMPORARY_REDIRECT)
-                    .headers(headers);
-                load.intercept(response).finish();
-                return;
+                NetworkRuleOutcome::Redirect(target) | NetworkRuleOutcome::UpgradeScheme(target) => {
+                    debug!("Extension DNR redirecting '{}' -> '{}'", url, target);
+                    self.shared.record_network_event(
+                        tab_id,
+                        &method_str,
+                        &url,
+                        res_type_label,
+                        "redirected (extension)",
+                        false,
+                    );
+                    let mut headers = HeaderMap::new();
+                    if let Ok(val) = HeaderValue::from_str(target.as_str()) {
+                        headers.insert(header::LOCATION, val);
+                    }
+                    let response = WebResourceResponse::new(url)
+                        .status_code(StatusCode::TEMPORARY_REDIRECT)
+                        .headers(headers);
+                    load.intercept(response).finish();
+                    return;
+                }
+                NetworkRuleOutcome::Allow | NetworkRuleOutcome::ModifyHeaders { .. } => {}
             }
-            NetworkRuleOutcome::Allow | NetworkRuleOutcome::ModifyHeaders { .. } => {}
         }
 
         // 2. Evaluate built-in ContentBlocker (trackers / ad / malware domains).
@@ -860,6 +1010,7 @@ impl WebViewDelegate for AstralisWebViewDelegate {
             if let Some(meta) = self.shared.tab_meta.borrow_mut().get_mut(&tab_id) {
                 meta.blocked_count += 1;
             }
+            let method_str = req.method.as_str().to_string();
             self.shared.record_network_event(
                 tab_id,
                 &method_str,
@@ -868,8 +1019,7 @@ impl WebViewDelegate for AstralisWebViewDelegate {
                 "blocked (tracker)",
                 true,
             );
-            load.intercept(WebResourceResponse::new(url).status_code(StatusCode::FORBIDDEN))
-                .cancel();
+            block_web_resource_load(load, url, resource_type);
             self.shared.needs_ui_update.set(true);
             return;
         }
@@ -894,11 +1044,6 @@ impl WebViewDelegate for AstralisWebViewDelegate {
                     .classify_security_state(page_url, true);
             }
             self.shared.needs_ui_update.set(true);
-        }
-
-        // 4. Touch encrypted cache lookup stats for GET HTTP(S) resources (non-intrusive).
-        if req.method == http::Method::GET && matches!(url.scheme(), "http" | "https") {
-            let _ = self.shared.profile.cache.get(&url);
         }
     }
 
@@ -951,6 +1096,37 @@ impl WebViewDelegate for AstralisWebViewDelegate {
             self.shared.needs_ui_update.set(true);
             return;
         }
+        if let EmbedderControl::InputMethod(ime) = embedder_control {
+            let wv_id = webview.id();
+            let kind = ime.input_method_type();
+            let rect = ime.position();
+            let tab_id = self.shared.numeric_tab_id(wv_id);
+            let prev = self
+                .shared
+                .active_input_method
+                .borrow_mut()
+                .replace((wv_id, ime));
+            if is_autofill_relevant_input_method(kind) {
+                self.shared
+                    .autofill_events
+                    .borrow_mut()
+                    .push(AutofillEngineEvent::InputFocused {
+                        tab_id,
+                        kind,
+                        rect_device_px: [rect.min.x, rect.min.y, rect.max.x, rect.max.y],
+                    });
+            } else if let Some((prev_wv, _)) = prev {
+                let prev_tab_id = self.shared.numeric_tab_id(prev_wv);
+                self.shared
+                    .autofill_events
+                    .borrow_mut()
+                    .push(AutofillEngineEvent::InputBlurred {
+                        tab_id: prev_tab_id,
+                    });
+            }
+            self.shared.needs_ui_update.set(true);
+            return;
+        }
 
         let is_simple_dialog = matches!(embedder_control, EmbedderControl::SimpleDialog(_));
         self.shared
@@ -980,6 +1156,20 @@ impl WebViewDelegate for AstralisWebViewDelegate {
                 *active_menu = None;
             }
         }
+        {
+            let mut active_ime = self.shared.active_input_method.borrow_mut();
+            if active_ime
+                .as_ref()
+                .is_some_and(|(wv_id, ime)| *wv_id == webview.id() && ime.id() == control_id)
+            {
+                *active_ime = None;
+                let tab_id = self.shared.numeric_tab_id(webview.id());
+                self.shared
+                    .autofill_events
+                    .borrow_mut()
+                    .push(AutofillEngineEvent::InputBlurred { tab_id });
+            }
+        }
         let mut map = self.shared.embedder_controls.borrow_mut();
         if let Some(controls) = map.get_mut(&webview.id()) {
             controls.retain(|c| c.id() != control_id);
@@ -990,13 +1180,17 @@ impl WebViewDelegate for AstralisWebViewDelegate {
 
     fn request_create_new(&self, parent_webview: WebView, request: servo::CreateNewWebViewRequest) {
         let is_private = parent_webview.is_private() || self.shared.profile.is_incognito;
-        let webview = request
+        let mut builder = request
             .builder(self.shared.default_rendering_context.clone())
             .private(is_private)
             .hidpi_scale_factor(self.shared.hidpi_scale.get())
-            .delegate(parent_webview.delegate())
-            .build();
+            .delegate(parent_webview.delegate());
+        if !self.shared.is_headless {
+            builder = builder.clipboard_delegate(self.clipboard_delegate.clone());
+        }
+        let webview = builder.build();
         let id = webview.id();
+        let _ = self.shared.numeric_tab_id(id);
         if is_private {
             self.shared.rpc_ctx.register_private_webview(id);
         }
@@ -1030,6 +1224,7 @@ pub struct BrowserEngine {
     injected_styles_private: RefCell<Vec<Rc<UserStyleSheet>>>,
     custom_stylesheets: Vec<Rc<UserStyleSheet>>,
     delegate: Rc<AstralisWebViewDelegate>,
+    clipboard_delegate: Rc<AstralisClipboardDelegate>,
     pub(crate) shared: Rc<EngineShared>,
     /// Ephemeral directories handed to Servo so Servo itself never persists plaintext caches/cookies.
     _servo_ephemeral_storage: TempDir,
@@ -1056,7 +1251,22 @@ impl BrowserEngine {
             servo_ephemeral_storage.path(),
             servo_ephemeral_cache.path(),
         );
-        let preferences = cli.build_servo_preferences()?;
+        let mut preferences = cli.build_servo_preferences()?;
+        let explicit_scrollbar_pref = cli.pref.iter().any(|raw| {
+            let key = raw.split_once('=').map_or(raw.as_str(), |(k, _)| k).trim();
+            key == "shell_scrollbars_enabled" || key == "shell.scrollbars.enabled"
+        });
+        if !explicit_scrollbar_pref {
+            preferences.shell_scrollbars_enabled = !is_headless;
+        }
+        let explicit_scrollbar_css_pref = cli.pref.iter().any(|raw| {
+            let key = raw.split_once('=').map_or(raw.as_str(), |(k, _)| k).trim();
+            key == "layout_css_scrollbar_styling_enabled"
+                || key == "layout.css.scrollbar-styling.enabled"
+        });
+        if !explicit_scrollbar_css_pref {
+            preferences.layout_css_scrollbar_styling_enabled = true;
+        }
 
         let rpc_ctx = Arc::new(RpcContext::new());
         let protocol_registry = build_protocol_registry(Arc::clone(&profile), Arc::clone(&rpc_ctx));
@@ -1085,6 +1295,10 @@ impl BrowserEngine {
         let bridge_script = Rc::new(webauthn_bridge_script());
         user_content_normal.add_script(bridge_script.clone());
         user_content_private.add_script(bridge_script);
+
+        let autofill_observer = Rc::new(autofill_observer_user_script());
+        user_content_normal.add_script(autofill_observer.clone());
+        user_content_private.add_script(autofill_observer);
 
         if !is_headless {
             let devtools_shim = Rc::new(devtools_capture_user_script());
@@ -1122,8 +1336,14 @@ impl BrowserEngine {
             tabs: RefCell::new(Vec::new()),
             active_tab_id: Cell::new(None),
             tab_meta: RefCell::new(HashMap::new()),
+            tab_numeric_ids: RefCell::new(HashMap::new()),
+            next_tab_numeric_id: Cell::new(0),
             embedder_controls: RefCell::new(HashMap::new()),
             active_context_menu: RefCell::new(None),
+            active_input_method: RefCell::new(None),
+            pending_downloads: RefCell::new(Vec::new()),
+            pending_clipboard_ops: RefCell::new(VecDeque::new()),
+            autofill_events: RefCell::new(Vec::new()),
             tls_cache: RefCell::new(HashMap::new()),
             pending_permissions: RefCell::new(Vec::new()),
             webdriver_load_senders: RefCell::new(HashMap::new()),
@@ -1134,6 +1354,7 @@ impl BrowserEngine {
             default_rendering_context,
             needs_repaint: Cell::new(false),
             needs_ui_update: Cell::new(true),
+            needs_cursor_update: Cell::new(false),
             exit_requested: Cell::new(false),
             trusted_navigation_urls: RefCell::new(HashSet::new()),
             upgraded_hosts_in_flight: RefCell::new(HashSet::new()),
@@ -1144,8 +1365,12 @@ impl BrowserEngine {
             network_log: RefCell::new(HashMap::new()),
         });
 
+        let clipboard_delegate = Rc::new(AstralisClipboardDelegate {
+            shared: Rc::clone(&shared),
+        });
         let delegate = Rc::new(AstralisWebViewDelegate {
             shared: Rc::clone(&shared),
+            clipboard_delegate: Rc::clone(&clipboard_delegate),
         });
 
         let engine = Rc::new(Self {
@@ -1160,6 +1385,7 @@ impl BrowserEngine {
             injected_styles_private: RefCell::new(Vec::new()),
             custom_stylesheets,
             delegate,
+            clipboard_delegate,
             shared,
             _servo_ephemeral_storage: servo_ephemeral_storage,
             _servo_ephemeral_cache: servo_ephemeral_cache,
@@ -1298,15 +1524,19 @@ impl BrowserEngine {
             self.user_content_normal.clone()
         };
 
-        let webview = WebViewBuilder::new(&self.servo, rendering_context)
+        let mut builder = WebViewBuilder::new(&self.servo, rendering_context)
             .url(url.clone())
             .private(effective_private)
             .hidpi_scale_factor(self.shared.hidpi_scale.get())
             .user_content_manager(ucm)
-            .delegate(self.delegate.clone())
-            .build();
+            .delegate(self.delegate.clone());
+        if !self.shared.is_headless {
+            builder = builder.clipboard_delegate(self.clipboard_delegate.clone());
+        }
+        let webview = builder.build();
 
         let id = webview.id();
+        let _ = self.shared.numeric_tab_id(id);
         if effective_private {
             self.shared.rpc_ctx.register_private_webview(id);
         }
@@ -1395,6 +1625,7 @@ impl BrowserEngine {
 
         self.shared.tabs.borrow_mut().retain(|wv| wv.id() != id);
         self.shared.tab_meta.borrow_mut().remove(&id);
+        self.shared.tab_numeric_ids.borrow_mut().remove(&id);
         self.shared.embedder_controls.borrow_mut().remove(&id);
         {
             let mut active_menu = self.shared.active_context_menu.borrow_mut();
@@ -1402,6 +1633,12 @@ impl BrowserEngine {
                 && let Some((_, menu)) = active_menu.take()
             {
                 menu.dismiss();
+            }
+        }
+        {
+            let mut active_ime = self.shared.active_input_method.borrow_mut();
+            if active_ime.as_ref().is_some_and(|(wv_id, _)| *wv_id == id) {
+                *active_ime = None;
             }
         }
         self.shared.webdriver_load_senders.borrow_mut().remove(&id);
@@ -1611,6 +1848,7 @@ impl BrowserEngine {
         for id in private_ids {
             self.shared.tabs.borrow_mut().retain(|wv| wv.id() != id);
             self.shared.tab_meta.borrow_mut().remove(&id);
+            self.shared.tab_numeric_ids.borrow_mut().remove(&id);
             self.shared.embedder_controls.borrow_mut().remove(&id);
             {
                 let mut active_menu = self.shared.active_context_menu.borrow_mut();
@@ -1618,6 +1856,12 @@ impl BrowserEngine {
                     && let Some((_, menu)) = active_menu.take()
                 {
                     menu.dismiss();
+                }
+            }
+            {
+                let mut active_ime = self.shared.active_input_method.borrow_mut();
+                if active_ime.as_ref().is_some_and(|(wv_id, _)| *wv_id == id) {
+                    *active_ime = None;
                 }
             }
             self.shared.rpc_ctx.unregister_private_webview(id);
@@ -1904,6 +2148,91 @@ impl BrowserEngine {
         self.shared.needs_ui_update.replace(false)
     }
 
+    /// Returns whether any WebView cursor changed since the last check (without marking `egui` dirty).
+    pub fn take_needs_cursor_update(&self) -> bool {
+        self.shared.needs_cursor_update.replace(false)
+    }
+
+    /// Drains all queued Servo download lifecycle events since the last call.
+    pub fn drain_download_events(&self) -> Vec<(WebViewId, DownloadId, DownloadEvent)> {
+        self.shared.pending_downloads.borrow_mut().drain(..).collect()
+    }
+
+    /// Drains all queued clipboard operations for execution on the native window-bound clipboard.
+    pub fn drain_clipboard_ops(&self) -> Vec<PendingClipboardOp> {
+        self.shared
+            .pending_clipboard_ops
+            .borrow_mut()
+            .drain(..)
+            .collect()
+    }
+
+    /// Drains all queued autofill lifecycle events since the last call.
+    pub fn drain_autofill_events(&self) -> Vec<AutofillEngineEvent> {
+        self.shared.autofill_events.borrow_mut().drain(..).collect()
+    }
+
+    /// Returns the stable numeric tab ID assigned to `webview_id`.
+    pub fn numeric_tab_id(&self, webview_id: WebViewId) -> u64 {
+        self.shared.numeric_tab_id(webview_id)
+    }
+
+    /// Returns the stable numeric tab ID of the currently active tab, if any.
+    pub fn active_tab_numeric_id(&self) -> Option<u64> {
+        self.shared
+            .active_tab_id
+            .get()
+            .map(|id| self.shared.numeric_tab_id(id))
+    }
+
+    /// Looks up an open [`WebView`] by its numeric tab ID.
+    pub fn webview_by_numeric_id(&self, tab_id: u64) -> Option<WebView> {
+        let wv_id = self
+            .shared
+            .tab_numeric_ids
+            .borrow()
+            .iter()
+            .find_map(|(&wv, &num)| (num == tab_id).then_some(wv))?;
+        self.webview_by_id(wv_id)
+    }
+
+    /// Returns a snapshot of the active [`InputMethodControl`] if it belongs to `tab_id`.
+    pub fn active_input_method_for_tab(&self, tab_id: u64) -> Option<ActiveInputMethodSnapshot> {
+        let guard = self.shared.active_input_method.borrow();
+        let (wv_id, ime) = guard.as_ref()?;
+        let ime_tab_id = self.shared.numeric_tab_id(*wv_id);
+        if ime_tab_id != tab_id {
+            return None;
+        }
+        Some(ActiveInputMethodSnapshot {
+            webview_id: *wv_id,
+            tab_id: ime_tab_id,
+            control_id: ime.id(),
+            input_method_type: ime.input_method_type(),
+            position: ime.position(),
+            multiline: ime.multiline(),
+        })
+    }
+
+    /// Returns a snapshot of the active [`InputMethodControl`] for the currently active tab, if any.
+    pub fn active_input_method_snapshot(&self) -> Option<ActiveInputMethodSnapshot> {
+        let active_id = self.shared.active_tab_id.get()?;
+        let guard = self.shared.active_input_method.borrow();
+        let (wv_id, ime) = guard.as_ref()?;
+        if *wv_id != active_id {
+            return None;
+        }
+        let tab_id = self.shared.numeric_tab_id(*wv_id);
+        Some(ActiveInputMethodSnapshot {
+            webview_id: *wv_id,
+            tab_id,
+            control_id: ime.id(),
+            input_method_type: ime.input_method_type(),
+            position: ime.position(),
+            multiline: ime.multiline(),
+        })
+    }
+
     /// Marks the application for graceful exit.
     pub fn request_exit(&self) {
         self.shared.exit_requested.set(true);
@@ -1983,13 +2312,24 @@ impl BrowserEngine {
     /// Dismisses any pending embedder controls for `webview_id` (e.g., before navigation).
     pub fn dismiss_controls_for_webview(&self, webview_id: WebViewId) {
         self.shared.embedder_controls.borrow_mut().remove(&webview_id);
-        let mut active_menu = self.shared.active_context_menu.borrow_mut();
-        if active_menu
-            .as_ref()
-            .is_some_and(|(wv_id, _)| *wv_id == webview_id)
-            && let Some((_, menu)) = active_menu.take()
         {
-            menu.dismiss();
+            let mut active_menu = self.shared.active_context_menu.borrow_mut();
+            if active_menu
+                .as_ref()
+                .is_some_and(|(wv_id, _)| *wv_id == webview_id)
+                && let Some((_, menu)) = active_menu.take()
+            {
+                menu.dismiss();
+            }
+        }
+        {
+            let mut active_ime = self.shared.active_input_method.borrow_mut();
+            if active_ime
+                .as_ref()
+                .is_some_and(|(wv_id, _)| *wv_id == webview_id)
+            {
+                *active_ime = None;
+            }
         }
     }
 
@@ -2039,6 +2379,7 @@ impl BrowserEngine {
     /// Performs clean shutdown: syncs cookies, clears private browsing data, and flushes profile.
     pub fn shutdown(&self) {
         self.dismiss_active_context_menu();
+        *self.shared.active_input_method.borrow_mut() = None;
         self.sync_cookies_to_encrypted_store();
         self.purge_private_browsing_data();
         self.shared.tabs.borrow_mut().clear();
@@ -2123,13 +2464,36 @@ fn probe_url_for_pattern(pattern: &str) -> Option<Url> {
         .or_else(|| Url::parse("https://example.com/").ok())
 }
 
+/// Blocks a web resource load cleanly: blocked subframes (`<iframe>`/`<frame>`) finish with an
+/// empty `200 OK` HTML document so Servo commits an inert blank frame and immediately releases the
+/// parent `HTMLIFrameElement::load_blocker` (unlike HTTP 204 or `.cancel()`, which abort commit);
+/// scripts/fetch/XHR/images cancel so `onerror` / Promise rejection semantics stay intact.
+fn block_web_resource_load(load: WebResourceLoad, url: Url, resource_type: ResourceType) {
+    if matches!(resource_type, ResourceType::SubFrame) {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/html; charset=utf-8"),
+        );
+        load.intercept(
+            WebResourceResponse::new(url)
+                .status_code(StatusCode::OK)
+                .headers(headers),
+        )
+        .finish();
+    } else {
+        load.intercept(WebResourceResponse::new(url).status_code(StatusCode::FORBIDDEN))
+            .cancel();
+    }
+}
+
 fn destination_to_resource_type(destination: &impl std::fmt::Debug, is_main_frame: bool) -> ResourceType {
     if is_main_frame {
         return ResourceType::MainFrame;
     }
     match format!("{destination:?}").as_str() {
         "Document" => ResourceType::MainFrame,
-        "IFrame" | "Frame" => ResourceType::SubFrame,
+        "IFrame" | "Iframe" | "Frame" => ResourceType::SubFrame,
         "Style" => ResourceType::Stylesheet,
         "Script" | "Worker" | "SharedWorker" | "ServiceWorker" => ResourceType::Script,
         "Image" => ResourceType::Image,

@@ -2585,3 +2585,286 @@ fn chromium_sqlite_text_password_value_action_url_fallback_and_zero_byte_skip() 
     assert_eq!(vault.passwords()[0].password, "plain-text-col-pw");
 }
 
+#[test]
+fn vault_schemeless_url_normalization_in_add_update_and_legacy_lookup() {
+    let mut vault = Vault::new();
+
+    // 1. Adding a schemeless domain normalizes both url and origin to https://
+    let id = vault.add_password(PasswordEntry {
+        id: String::new(),
+        title: String::new(),
+        origin: "github.com".to_string(),
+        url: "github.com".to_string(),
+        username: "octocat".to_string(),
+        password: "pw1".to_string(),
+        totp_secret: None,
+        notes: String::new(),
+        tags: Vec::new(),
+        created_at: String::new(),
+        updated_at: String::new(),
+    });
+    let added = vault.get_password(&id).unwrap();
+    assert_eq!(added.url, "https://github.com");
+    assert_eq!(added.origin, "https://github.com");
+    assert_eq!(added.title, "github.com");
+
+    let target = Url::parse("https://github.com/login").unwrap();
+    let matches = vault.find_passwords_for_url(&target);
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].username, "octocat");
+
+    // 2. Updating with a schemeless URL + path also normalizes cleanly
+    let mut updated = added.clone();
+    updated.url = "gitlab.com/users/sign_in".to_string();
+    updated.origin = String::new();
+    vault.update_password(updated).unwrap();
+    let refreshed = vault.get_password(&id).unwrap();
+    assert_eq!(refreshed.url, "https://gitlab.com/users/sign_in");
+    assert_eq!(refreshed.origin, "https://gitlab.com");
+    assert_eq!(
+        vault
+            .find_passwords_for_url(&Url::parse("https://gitlab.com/login").unwrap())
+            .len(),
+        1
+    );
+
+    // 3. Whitespace-containing invalid strings are not mangled with https://
+    let bad_id = vault.add_password(sample_password("not a valid url", "u", "p"));
+    assert_eq!(vault.get_password(&bad_id).unwrap().url, "not a valid url");
+
+    // 4. Pre-existing legacy payload with schemeless url/origin still matches via extract_entry_url
+    let legacy_json = r#"{
+        "schema_version": 1,
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-01T00:00:00Z",
+        "passwords": [{
+            "id": "legacy-1",
+            "title": "Legacy Site",
+            "origin": "legacy.example.org",
+            "url": "legacy.example.org/signin",
+            "username": "legacy-user",
+            "password": "legacy-password",
+            "totp_secret": null,
+            "notes": "",
+            "tags": [],
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z"
+        }],
+        "passkeys": []
+    }"#;
+    let legacy_vault = Vault::import_canonical_json(legacy_json).unwrap();
+    let legacy_matches =
+        legacy_vault.find_passwords_for_url(&Url::parse("https://legacy.example.org/").unwrap());
+    assert_eq!(legacy_matches.len(), 1);
+    assert_eq!(legacy_matches[0].username, "legacy-user");
+    // Must still refuse HTTPS->HTTP downgrade for normalized legacy schemeless entries
+    assert!(
+        legacy_vault
+            .find_passwords_for_url(&Url::parse("http://legacy.example.org/").unwrap())
+            .is_empty()
+    );
+}
+
+#[test]
+fn vault_loopback_and_ip_exact_port_isolation_and_https_downgrade_guard() {
+    let mut vault = Vault::new();
+    vault.add_password(sample_password(
+        "http://localhost:3000/login",
+        "dev-3000",
+        "pw-3000",
+    ));
+    vault.add_password(sample_password(
+        "http://localhost:8080/login",
+        "dev-8080",
+        "pw-8080",
+    ));
+    vault.add_password(sample_password(
+        "http://127.0.0.1:4000/admin",
+        "loop-4000",
+        "pw-4000",
+    ));
+    vault.add_password(sample_password(
+        "http://[::1]:5000/auth",
+        "v6-5000",
+        "pw-5000",
+    ));
+    vault.add_password(sample_password(
+        "http://192.168.1.50:8080/panel",
+        "lan-8080",
+        "pw-lan-8080",
+    ));
+    vault.add_password(sample_password(
+        "https://192.168.1.50:8443/panel",
+        "lan-tls",
+        "pw-lan-tls",
+    ));
+
+    // Loopback ports are strictly isolated
+    let m3000 = vault.find_passwords_for_url(&Url::parse("http://localhost:3000/app").unwrap());
+    assert_eq!(m3000.len(), 1);
+    assert_eq!(m3000[0].username, "dev-3000");
+
+    let m8080 = vault.find_passwords_for_url(&Url::parse("http://localhost:8080/").unwrap());
+    assert_eq!(m8080.len(), 1);
+    assert_eq!(m8080[0].username, "dev-8080");
+
+    assert!(
+        vault
+            .find_passwords_for_url(&Url::parse("http://localhost:9000/").unwrap())
+            .is_empty()
+    );
+    assert!(
+        vault
+            .find_passwords_for_url(&Url::parse("http://localhost/").unwrap())
+            .is_empty()
+    );
+
+    // 127.0.0.1 and IPv6 ::1 ports are strictly isolated
+    assert_eq!(
+        vault
+            .find_passwords_for_url(&Url::parse("http://127.0.0.1:4000/").unwrap())
+            .len(),
+        1
+    );
+    assert!(
+        vault
+            .find_passwords_for_url(&Url::parse("http://127.0.0.1:4001/").unwrap())
+            .is_empty()
+    );
+    assert_eq!(
+        vault
+            .find_passwords_for_url(&Url::parse("http://[::1]:5000/").unwrap())
+            .len(),
+        1
+    );
+    assert!(
+        vault
+            .find_passwords_for_url(&Url::parse("http://[::1]:5001/").unwrap())
+            .is_empty()
+    );
+
+    // Raw non-loopback IP ports are strictly isolated AND HTTPS->HTTP downgrade stays rejected
+    let lan_8080 =
+        vault.find_passwords_for_url(&Url::parse("http://192.168.1.50:8080/").unwrap());
+    assert_eq!(lan_8080.len(), 1);
+    assert_eq!(lan_8080[0].username, "lan-8080");
+    assert!(
+        vault
+            .find_passwords_for_url(&Url::parse("http://192.168.1.50:9090/").unwrap())
+            .is_empty()
+    );
+    assert!(
+        vault
+            .find_passwords_for_url(&Url::parse("http://192.168.1.50:8443/").unwrap())
+            .is_empty(),
+        "HTTPS credential on non-loopback IP must never downgrade to HTTP"
+    );
+    assert_eq!(
+        vault
+            .find_passwords_for_url(&Url::parse("https://192.168.1.50:8443/").unwrap())
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn vault_and_passkey_expanded_multi_part_public_suffixes_isolate_tenants() {
+    let suffixes = [
+        "firebaseapp.com",
+        "web.app",
+        "fly.dev",
+        "onrender.com",
+        "workers.dev",
+        "s3.amazonaws.com",
+        "azurewebsites.net",
+        "myshopify.com",
+        "blogspot.com",
+        "wordpress.com",
+        "com.co",
+        "co.id",
+        "com.vn",
+        "com.my",
+        "com.ph",
+    ];
+
+    for suffix in suffixes {
+        // Bare public suffix must not have a registrable domain and must be rejected as WebAuthn RP ID.
+        assert_eq!(
+            registrable_domain(suffix),
+            None,
+            "bare suffix '{suffix}' must not be treated as registrable domain"
+        );
+        assert!(
+            validate_origin_for_rp_id(&format!("https://tenant-a.{suffix}"), suffix).is_err(),
+            "bare suffix '{suffix}' must be rejected as rp_id"
+        );
+
+        let tenant_a = format!("tenant-a.{suffix}");
+        let tenant_b = format!("tenant-b.{suffix}");
+        assert_eq!(
+            registrable_domain(&format!("login.{tenant_a}")).as_deref(),
+            Some(tenant_a.as_str()),
+            "subdomain of '{tenant_a}' must map to '{tenant_a}'"
+        );
+
+        // Tenant A's password must match Tenant A's subdomain, NEVER Tenant B!
+        let mut vault = Vault::new();
+        vault.add_password(sample_password(
+            &format!("https://{tenant_a}/login"),
+            "alice",
+            "secret-a",
+        ));
+        assert_eq!(
+            vault
+                .find_passwords_for_url(&Url::parse(&format!("https://app.{tenant_a}/")).unwrap())
+                .len(),
+            1
+        );
+        assert!(
+            vault
+                .find_passwords_for_url(&Url::parse(&format!("https://{tenant_b}/login")).unwrap())
+                .is_empty(),
+            "credentials on '{tenant_a}' must never leak to '{tenant_b}'"
+        );
+    }
+}
+
+#[test]
+fn vault_find_by_origin_and_username_classifies_save_vs_update() {
+    let mut vault = Vault::new();
+    let id = vault.add_password(sample_password(
+        "https://Example.COM:443/signin",
+        "alice@example.com",
+        "initial-pw",
+    ));
+    vault.add_password(sample_password(
+        "https://sub.example.com/signin",
+        "alice@example.com",
+        "sub-pw",
+    ));
+
+    // Exact normalized origin + username matches regardless of path/casing/default port
+    let login_url = Url::parse("https://example.com/account/login").unwrap();
+    let found = vault
+        .find_by_origin_and_username(&login_url, " alice@example.com ")
+        .expect("should find exact origin + username entry");
+    assert_eq!(found.id, id);
+    assert_eq!(found.password, "initial-pw");
+
+    // Different username on same origin -> None (classify as Save)
+    assert!(
+        vault
+            .find_by_origin_and_username(&login_url, "bob@example.com")
+            .is_none()
+    );
+
+    // Different subdomain/origin -> must NOT return example.com entry (Save vs Update is origin-scoped)
+    let other_sub = Url::parse("https://billing.example.com/login").unwrap();
+    assert!(
+        vault
+            .find_by_origin_and_username(&other_sub, "alice@example.com")
+            .is_none()
+    );
+}
+
+

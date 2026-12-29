@@ -5,6 +5,7 @@
 //! with fresh [`WebView`] instances.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -15,9 +16,11 @@ use dpi::PhysicalSize;
 use serde_json::Value as JsonValue;
 use servo::protocol_handler::ProtocolRegistry;
 use servo::{
-    ConsoleLogLevel, EventLoopWaker, JSValue, LoadStatus, Preferences, RenderingContext, RgbaImage,
-    Servo, ServoBuilder, SoftwareRenderingContext, UserContentManager, WebResourceLoad, WebView,
-    WebViewBuilder, WebViewDelegate,
+    ClipboardDelegate, ConsoleLogLevel, DevicePoint, DownloadEvent, DownloadId, EventLoopWaker,
+    InputEvent, InputEventId, InputEventResult, JSValue, Key, KeyState, KeyboardEvent, LoadStatus,
+    MouseButton, MouseButtonAction, MouseButtonEvent, MouseMoveEvent, Preferences,
+    RenderingContext, RgbaImage, Servo, ServoBuilder, SoftwareRenderingContext, UserContentManager,
+    WebResourceLoad, WebView, WebViewBuilder, WebViewDelegate,
 };
 use url::Url;
 
@@ -51,6 +54,8 @@ pub struct TestWebViewDelegate {
     pub new_frame_ready: Cell<bool>,
     pub crashes: Cell<usize>,
     pub console_messages: RefCell<Vec<(ConsoleLogLevel, String)>>,
+    pub download_events: RefCell<Vec<(DownloadId, DownloadEvent)>>,
+    pub handled_input_events: RefCell<HashSet<InputEventId>>,
     resource_interceptor: RefCell<Option<WebResourceInterceptor>>,
 }
 
@@ -101,6 +106,19 @@ impl WebViewDelegate for TestWebViewDelegate {
         eprintln!("[astralis-web-tests] WebView crashed: {reason}\n{backtrace:?}");
     }
 
+    fn notify_download_event(&self, _webview: WebView, id: DownloadId, event: DownloadEvent) {
+        self.download_events.borrow_mut().push((id, event));
+    }
+
+    fn notify_input_event_handled(
+        &self,
+        _webview: WebView,
+        event_id: InputEventId,
+        _result: InputEventResult,
+    ) {
+        self.handled_input_events.borrow_mut().insert(event_id);
+    }
+
     fn load_web_resource(&self, webview: WebView, load: WebResourceLoad) {
         if let Some(interceptor) = self.resource_interceptor.borrow().as_ref() {
             interceptor(webview, load);
@@ -114,6 +132,7 @@ pub struct WebViewOptions {
     pub private: bool,
     pub user_content_manager: Option<Rc<UserContentManager>>,
     pub delegate: Option<Rc<TestWebViewDelegate>>,
+    pub clipboard_delegate: Option<Rc<dyn ClipboardDelegate>>,
 }
 
 impl WebViewOptions {
@@ -124,6 +143,7 @@ impl WebViewOptions {
             private: false,
             user_content_manager: None,
             delegate: None,
+            clipboard_delegate: None,
         }
     }
 
@@ -142,6 +162,12 @@ impl WebViewOptions {
     /// Attaches a custom [`TestWebViewDelegate`].
     pub fn delegate(mut self, delegate: Rc<TestWebViewDelegate>) -> Self {
         self.delegate = Some(delegate);
+        self
+    }
+
+    /// Attaches a custom [`ClipboardDelegate`] for deterministic headless clipboard testing.
+    pub fn clipboard_delegate(mut self, clipboard_delegate: Rc<dyn ClipboardDelegate>) -> Self {
+        self.clipboard_delegate = Some(clipboard_delegate);
         self
     }
 }
@@ -244,6 +270,15 @@ impl SpecHarness {
         &self,
         opts: WebViewOptions,
     ) -> Result<(WebView, Rc<TestWebViewDelegate>), String> {
+        self.open_webview_with_timeout(opts, DEFAULT_TIMEOUT)
+    }
+
+    /// Opens a [`WebView`] configured by `opts` and waits up to `timeout` for initial load completion.
+    pub fn open_webview_with_timeout(
+        &self,
+        opts: WebViewOptions,
+        timeout: Duration,
+    ) -> Result<(WebView, Rc<TestWebViewDelegate>), String> {
         let delegate = opts
             .delegate
             .unwrap_or_else(|| Rc::new(TestWebViewDelegate::new()));
@@ -255,9 +290,12 @@ impl SpecHarness {
         if let Some(ucm) = opts.user_content_manager {
             builder = builder.user_content_manager(ucm);
         }
+        if let Some(clipboard) = opts.clipboard_delegate {
+            builder = builder.clipboard_delegate(clipboard);
+        }
 
         let webview = builder.build();
-        self.wait_for_load(&webview, &delegate)?;
+        self.wait_for_load_with_timeout(&webview, &delegate, timeout)?;
         Ok((webview, delegate))
     }
 
@@ -333,7 +371,17 @@ impl SpecHarness {
         webview: &WebView,
         delegate: &TestWebViewDelegate,
     ) -> Result<(), String> {
-        self.spin_until(DEFAULT_TIMEOUT, || {
+        self.wait_for_load_with_timeout(webview, delegate, DEFAULT_TIMEOUT)
+    }
+
+    /// Waits up to `timeout` for a [`WebView`] to reach `LoadStatus::Complete` or `Stopped`.
+    pub fn wait_for_load_with_timeout(
+        &self,
+        webview: &WebView,
+        delegate: &TestWebViewDelegate,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        self.spin_until(timeout, || {
             matches!(
                 webview.load_status(),
                 LoadStatus::Complete | LoadStatus::Stopped
@@ -535,6 +583,85 @@ impl SpecHarness {
             .map_err(|e| format!("take_screenshot timed out: {e}"))?;
         let outcome = saved.borrow_mut().take().expect("Screenshot callback fired");
         outcome.map_err(|e| format!("Screenshot failed: {e:?}"))
+    }
+
+    /// Dispatches a real Servo [`InputEvent`] and spins until `notify_input_event_handled` fires.
+    pub fn send_input_event(
+        &self,
+        webview: &WebView,
+        delegate: &TestWebViewDelegate,
+        event: InputEvent,
+    ) -> Result<(), String> {
+        let event_id = webview.notify_input_event(event);
+        self.spin_until(Duration::from_secs(5), || {
+            delegate.handled_input_events.borrow().contains(&event_id)
+        })
+        .map_err(|e| format!("InputEvent {event_id:?} was not handled: {e}"))?;
+        delegate.handled_input_events.borrow_mut().remove(&event_id);
+        Ok(())
+    }
+
+    /// Sends a real primary mouse click (`MouseMove` + `Down` + `Up`) at device/CSS coordinates `(x, y)`.
+    pub fn click_at(
+        &self,
+        webview: &WebView,
+        delegate: &TestWebViewDelegate,
+        x: f32,
+        y: f32,
+    ) -> Result<(), String> {
+        let point = DevicePoint::new(x, y).into();
+        self.send_input_event(
+            webview,
+            delegate,
+            InputEvent::MouseMove(MouseMoveEvent::new(point)),
+        )?;
+        self.send_input_event(
+            webview,
+            delegate,
+            InputEvent::MouseButton(MouseButtonEvent::new(
+                MouseButtonAction::Down,
+                MouseButton::Primary,
+                point,
+            )),
+        )?;
+        self.send_input_event(
+            webview,
+            delegate,
+            InputEvent::MouseButton(MouseButtonEvent::new(
+                MouseButtonAction::Up,
+                MouseButton::Primary,
+                point,
+            )),
+        )
+    }
+
+    /// Types `text` character-by-character using real Servo [`KeyboardEvent`] keydown/keyup pairs.
+    pub fn type_text(
+        &self,
+        webview: &WebView,
+        delegate: &TestWebViewDelegate,
+        text: &str,
+    ) -> Result<(), String> {
+        for ch in text.chars() {
+            let s = ch.to_string();
+            self.send_input_event(
+                webview,
+                delegate,
+                InputEvent::Keyboard(KeyboardEvent::from_state_and_key(
+                    KeyState::Down,
+                    Key::Character(s.clone()),
+                )),
+            )?;
+            self.send_input_event(
+                webview,
+                delegate,
+                InputEvent::Keyboard(KeyboardEvent::from_state_and_key(
+                    KeyState::Up,
+                    Key::Character(s),
+                )),
+            )?;
+        }
+        Ok(())
     }
 }
 

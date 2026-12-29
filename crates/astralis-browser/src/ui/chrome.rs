@@ -13,8 +13,9 @@
 //!   web `alert()` / `confirm()` / `prompt()`, and permission prompts
 //! - Servo WebView FBO blit callback on `LayerId::background()`
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
+use std::io::{self, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -47,8 +48,9 @@ use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use parking_lot::Mutex;
 use servo::{
-    DeviceIndependentPixel, DevicePixel, EmbedderControl, EventLoopWaker, JSValue, LoadStatus,
-    OffscreenRenderingContext, SimpleDialog, WebViewId,
+    DeviceIndependentPixel, DevicePixel, DownloadEvent, DownloadId, EmbedderControl,
+    EventLoopWaker, InputMethodType, JSValue, LoadStatus, OffscreenRenderingContext, SimpleDialog,
+    WebViewId,
 };
 use url::Url;
 
@@ -59,16 +61,22 @@ use crate::profile::{
     normalize_bookmark_url,
 };
 use crate::protocols::ReaderDocument;
+use crate::ui::autofill::{
+    self, AutofillEngineEvent, AutofillFillMode, AutofillFillOutcome, AutofillFormMode,
+    AutofillProbeResult, AutofillUiAction, SavePromptMode, TabAutofillState,
+};
 use crate::ui::context_menu::{
     self, ContextMenuOutcome, ContextMenuPageState, PrintModalAction, PrintModalState,
     QrCodeModalState, QrModalAction, ShareModalAction, ShareModalState,
 };
 use crate::ui::devtools::{
     DevToolsPanel, FindMatchResult, build_find_clear_script, build_find_in_page_script,
-    build_find_step_script, build_page_source_script, parse_find_result, parse_page_source_result,
+    build_find_step_script, build_page_source_script, build_save_page_script, format_bytes,
+    parse_find_result, parse_page_source_result, parse_save_page_result,
 };
 use crate::ui::file_dialog::{
     FileDialogKind, FileDialogOutcome, FileDialogRequest, FileDialogResult,
+    sanitize_download_filename, unique_download_path,
 };
 use crate::ui::first_run::{FirstRunWizardState, format_password_import_status};
 use crate::ui::icons::{self, Icon};
@@ -93,6 +101,7 @@ pub enum DrawerTab {
 pub struct ChromeWindowActions {
     pub toggle_fullscreen: bool,
     pub open_new_window: bool,
+    pub focus_webview: bool,
     pub file_dialog: Option<FileDialogRequest>,
 }
 
@@ -137,6 +146,29 @@ impl Default for DeleteBrowsingDataModalState {
 enum UpdaterMessage {
     Checked(std::result::Result<UpdateCheckResult, String>),
     Installed(std::result::Result<String, String>),
+}
+
+/// Maximum bytes held in RAM for a pending download before automatically spilling to a temp file.
+const DOWNLOAD_MEMORY_SPILL_BYTES: usize = 4 * 1024 * 1024;
+
+enum DownloadStorage {
+    Memory(Vec<u8>),
+    TempFile(tempfile::NamedTempFile),
+    DirectFile(fs::File, PathBuf),
+    Cancelled,
+}
+
+struct PendingDownload {
+    suggested_filename: String,
+    total_bytes: u64,
+    storage: DownloadStorage,
+    finished: Option<Result<(), String>>,
+}
+
+struct PendingSavePageResult {
+    suggested_filename: String,
+    content: String,
+    is_raw_download: bool,
 }
 
 /// Cached browser chrome metadata avoiding per-frame theme rebuilds, encrypted bookmark
@@ -350,6 +382,7 @@ pub struct BrowserChrome {
     pub active_drawer: Option<DrawerTab>,
     pub webview_rect: egui::Rect,
     pub last_context_menu_rect: Option<egui::Rect>,
+    pub last_autofill_popup_rect: Option<egui::Rect>,
     last_painted_webview_id: Option<WebViewId>,
     last_webview_blit_rect: Arc<Mutex<Option<euclid::default::Rect<i32>>>>,
     cache: ChromeMetadataCache,
@@ -365,6 +398,18 @@ pub struct BrowserChrome {
     print_modal: Option<PrintModalState>,
     waker: Option<Box<dyn EventLoopWaker>>,
     file_dialog_busy: bool,
+
+    // --- Active Servo Downloads & Sequential Save Dialog Queue ---
+    active_downloads: HashMap<DownloadId, PendingDownload>,
+    download_dialog_queue: VecDeque<DownloadId>,
+    dialog_download_id: Option<DownloadId>,
+
+    // --- Event-Driven Password Autofill State & Channels ---
+    tab_autofill: HashMap<u64, TabAutofillState>,
+    autofill_probe_tx: Sender<(u64, String, bool, AutofillProbeResult)>,
+    autofill_probe_rx: Receiver<(u64, String, bool, AutofillProbeResult)>,
+    autofill_fill_tx: Sender<(u64, String, String, String, bool, AutofillFillOutcome)>,
+    autofill_fill_rx: Receiver<(u64, String, String, String, bool, AutofillFillOutcome)>,
 
     // --- Fallback TLS Inspection Channel ---
     tls_inspect_tx: Sender<TlsInspectResult>,
@@ -384,8 +429,8 @@ pub struct BrowserChrome {
     // --- View Source, Save Page, Reading Mode, Print & Save Image Async Channels ---
     view_source_tx: Sender<(String, String, bool)>,
     view_source_rx: Receiver<(String, String, bool)>,
-    save_page_tx: Sender<(String, String)>,
-    save_page_rx: Receiver<(String, String)>,
+    save_page_tx: Sender<PendingSavePageResult>,
+    save_page_rx: Receiver<PendingSavePageResult>,
     reader_tx: Sender<(ReaderDocument, bool)>,
     reader_rx: Receiver<(ReaderDocument, bool)>,
     print_screenshot_tx: Sender<Result<image::RgbaImage, String>>,
@@ -433,6 +478,7 @@ pub struct BrowserChrome {
     show_manual_pw_paths: bool,
     pw_status_msg: Option<String>,
     pw_status_is_warning: bool,
+    pw_drawer_cross_origin_confirm_id: Option<String>,
 
     // --- Extensions Drawer State ---
     ext_load_path: String,
@@ -461,6 +507,8 @@ impl BrowserChrome {
         let (print_screenshot_tx, print_screenshot_rx) = unbounded();
         let (print_html_tx, print_html_rx) = unbounded();
         let (save_image_tx, save_image_rx) = unbounded();
+        let (autofill_probe_tx, autofill_probe_rx) = unbounded();
+        let (autofill_fill_tx, autofill_fill_rx) = unbounded();
         let cache = ChromeMetadataCache::new(profile);
         let bookmarks_bar_visible = profile.bookmarks_bar_visible().unwrap_or(false);
         let drm_cdm_path_input = profile.widevine_cdm_path().unwrap_or_default();
@@ -472,6 +520,7 @@ impl BrowserChrome {
             active_drawer: None,
             webview_rect: egui::Rect::NOTHING,
             last_context_menu_rect: None,
+            last_autofill_popup_rect: None,
             last_painted_webview_id: None,
             last_webview_blit_rect: Arc::new(Mutex::new(None)),
             cache,
@@ -485,6 +534,14 @@ impl BrowserChrome {
             print_modal: None,
             waker: None,
             file_dialog_busy: false,
+            active_downloads: HashMap::new(),
+            download_dialog_queue: VecDeque::new(),
+            dialog_download_id: None,
+            tab_autofill: HashMap::new(),
+            autofill_probe_tx,
+            autofill_probe_rx,
+            autofill_fill_tx,
+            autofill_fill_rx,
             tls_inspect_tx,
             tls_inspect_rx,
             tls_inspect_in_flight: HashSet::new(),
@@ -537,6 +594,7 @@ impl BrowserChrome {
             show_manual_pw_paths: false,
             pw_status_msg: None,
             pw_status_is_warning: false,
+            pw_drawer_cross_origin_confirm_id: None,
             ext_load_path: String::new(),
             ext_status_msg: None,
             theme_status_msg: None,
@@ -672,7 +730,8 @@ impl BrowserChrome {
         });
     }
 
-    /// Captures the active page's HTML and opens a Save Page As file dialog (`Ctrl/Cmd+S`).
+    /// Captures the active page (extracting raw JSON/text/CSV payloads when viewing Servo's
+    /// built-in JSON/text wrappers, or HTML otherwise) and opens a Save file dialog (`Ctrl/Cmd+S`).
     pub fn request_save_page(&self, engine: &Rc<BrowserEngine>) {
         let Some(wv) = engine.active_webview() else {
             return;
@@ -686,16 +745,46 @@ impl BrowserChrome {
             .as_ref()
             .and_then(|m| m.url.clone())
             .or_else(|| wv.url());
-        let suggested = context_menu::suggested_filename_for_page(&title, url.as_ref(), "html");
+        let fallback_suggested =
+            context_menu::suggested_filename_for_page(&title, url.as_ref(), "html");
         let tx = self.save_page_tx.clone();
-        engine.eval_js_with_ui_notify(&wv, build_page_source_script(), move |res| {
-            let html = match res {
-                Ok(val) => parse_page_source_result(&val)
-                    .map(|(_, html)| html)
-                    .unwrap_or_else(|| "<!-- Unable to read document source -->".to_string()),
-                Err(err) => format!("<!-- Failed to extract page source: {err:?} -->"),
+        engine.eval_js_with_ui_notify(&wv, build_save_page_script(), move |res| {
+            let payload = match res {
+                Ok(val) => match parse_save_page_result(&val) {
+                    Some(snap) => {
+                        let ext = if snap.extension.trim().is_empty() {
+                            "html"
+                        } else {
+                            snap.extension.trim()
+                        };
+                        let raw_suggested =
+                            context_menu::suggested_filename_for_page(&title, url.as_ref(), ext);
+                        let suggested_filename = if snap.is_raw_download {
+                            let mime = (!snap.content_type.is_empty())
+                                .then_some(snap.content_type.as_str());
+                            sanitize_download_filename(&raw_suggested, mime)
+                        } else {
+                            raw_suggested
+                        };
+                        PendingSavePageResult {
+                            suggested_filename,
+                            content: snap.content,
+                            is_raw_download: snap.is_raw_download,
+                        }
+                    }
+                    None => PendingSavePageResult {
+                        suggested_filename: fallback_suggested,
+                        content: "<!-- Unable to read document source -->".to_string(),
+                        is_raw_download: false,
+                    },
+                },
+                Err(err) => PendingSavePageResult {
+                    suggested_filename: fallback_suggested,
+                    content: format!("<!-- Failed to extract page source: {err:?} -->"),
+                    is_raw_download: false,
+                },
             };
-            let _ = tx.send((suggested, html));
+            let _ = tx.send(payload);
         });
     }
 
@@ -796,6 +885,24 @@ impl BrowserChrome {
         self.page_action_toast = Some((msg, is_error, Instant::now() + Duration::from_secs(4)));
     }
 
+    /// Returns the earliest pending autofill delayed SPA hydration or post-submit drain timer,
+    /// allowing `app.rs` to schedule `ControlFlow::WaitUntil` with zero idle polling.
+    pub fn next_autofill_timer_deadline(&self) -> Option<Instant> {
+        let mut earliest: Option<Instant> = None;
+        for st in self.tab_autofill.values() {
+            for candidate in [st.delayed_probe_at, st.post_submit_probe_at]
+                .into_iter()
+                .flatten()
+            {
+                earliest = Some(match earliest {
+                    Some(cur) => cur.min(candidate),
+                    None => candidate,
+                });
+            }
+        }
+        earliest
+    }
+
     /// Returns `true` when an Astralis chrome modal (Bookmark editor, Delete browsing data,
     /// First-Run Setup / Browser Importer, Certificate Viewer, QR Code, Share, or Print) is open.
     pub fn has_modal_open(&self) -> bool {
@@ -819,6 +926,14 @@ impl BrowserChrome {
             || !self.print_html_rx.is_empty()
             || !self.save_image_rx.is_empty()
             || !self.tls_inspect_rx.is_empty()
+            || !self.autofill_probe_rx.is_empty()
+            || !self.autofill_fill_rx.is_empty()
+            || (!self.download_dialog_queue.is_empty()
+                && !self.file_dialog_busy
+                && self.dialog_download_id.is_none())
+            || self
+                .next_autofill_timer_deadline()
+                .is_some_and(|deadline| Instant::now() >= deadline)
             || self.devtools.has_pending_events()
             || self
                 .print_modal
@@ -840,6 +955,7 @@ impl BrowserChrome {
             || self.updater_rx.is_some()
             || !self.tls_inspect_in_flight.is_empty()
             || self.page_action_toast.is_some()
+            || self.last_autofill_popup_rect.is_some()
             || self.has_pending_async_events()
             || self
                 .first_run_wizard
@@ -1235,9 +1351,699 @@ impl BrowserChrome {
                     }
                 }
             }
+            FileDialogKind::SaveDownload => {
+                if let Some(id) = self.dialog_download_id.take() {
+                    match result.outcome {
+                        FileDialogOutcome::Selected(dest_path) => {
+                            self.finalize_or_stream_download_to_path(id, dest_path);
+                        }
+                        FileDialogOutcome::Cancelled => {
+                            let remove_now = if let Some(pending) = self.active_downloads.get_mut(&id) {
+                                pending.storage = DownloadStorage::Cancelled;
+                                pending.finished.is_some()
+                            } else {
+                                false
+                            };
+                            if remove_now {
+                                self.active_downloads.remove(&id);
+                            }
+                        }
+                        FileDialogOutcome::Unavailable(_) => {
+                            let suggested = self
+                                .active_downloads
+                                .get(&id)
+                                .map(|p| p.suggested_filename.clone())
+                                .unwrap_or_else(|| "download".to_string());
+                            let dir = dirs::download_dir()
+                                .or_else(dirs::home_dir)
+                                .unwrap_or_else(std::env::temp_dir);
+                            let _ = fs::create_dir_all(&dir);
+                            let dest_path = unique_download_path(&dir, &suggested);
+                            self.finalize_or_stream_download_to_path(id, dest_path);
+                        }
+                    }
+                }
+            }
         }
 
         effects
+    }
+
+    fn process_download_events(&mut self, engine: &BrowserEngine) {
+        for (_wv_id, id, event) in engine.drain_download_events() {
+            match event {
+                DownloadEvent::Started(info) => {
+                    let raw_name = info
+                        .suggested_filename
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            info.url
+                                .path_segments()
+                                .and_then(|mut segs| segs.rfind(|s| !s.is_empty()))
+                        })
+                        .unwrap_or("download");
+                    let sanitized = sanitize_download_filename(raw_name, info.mime_type.as_deref());
+                    self.active_downloads.insert(
+                        id,
+                        PendingDownload {
+                            suggested_filename: sanitized.clone(),
+                            total_bytes: 0,
+                            storage: DownloadStorage::Memory(Vec::new()),
+                            finished: None,
+                        },
+                    );
+                    self.download_dialog_queue.push_back(id);
+                    self.set_page_action_toast(format!("Preparing download '{sanitized}'…"), false);
+                }
+                DownloadEvent::Data(bytes) => {
+                    if bytes.is_empty() {
+                        continue;
+                    }
+                    let mut toast_err: Option<String> = None;
+                    if let Some(pending) = self.active_downloads.get_mut(&id) {
+                        pending.total_bytes = pending.total_bytes.saturating_add(bytes.len() as u64);
+                        let name = pending.suggested_filename.clone();
+                        match &mut pending.storage {
+                            DownloadStorage::Cancelled => {}
+                            DownloadStorage::DirectFile(file, dest_path) => {
+                                if let Err(err) = file.write_all(&bytes) {
+                                    let msg = format!(
+                                        "Failed writing '{}' to '{}': {err}",
+                                        name,
+                                        dest_path.display()
+                                    );
+                                    pending.storage = DownloadStorage::Cancelled;
+                                    pending.finished = Some(Err(msg.clone()));
+                                    toast_err = Some(msg);
+                                }
+                            }
+                            DownloadStorage::TempFile(tmp) => {
+                                if let Err(err) = tmp.write_all(&bytes) {
+                                    let msg = format!("Failed buffering download '{name}': {err}");
+                                    pending.storage = DownloadStorage::Cancelled;
+                                    pending.finished = Some(Err(msg.clone()));
+                                    toast_err = Some(msg);
+                                }
+                            }
+                            DownloadStorage::Memory(buf) => {
+                                if buf.len().saturating_add(bytes.len()) > DOWNLOAD_MEMORY_SPILL_BYTES
+                                {
+                                    match tempfile::NamedTempFile::new() {
+                                        Ok(mut tmp) => {
+                                            if let Err(err) = tmp
+                                                .write_all(buf)
+                                                .and_then(|()| tmp.write_all(&bytes))
+                                            {
+                                                let msg = format!(
+                                                    "Failed spilling download '{name}' to temp file: {err}"
+                                                );
+                                                pending.storage = DownloadStorage::Cancelled;
+                                                pending.finished = Some(Err(msg.clone()));
+                                                toast_err = Some(msg);
+                                            } else {
+                                                pending.storage = DownloadStorage::TempFile(tmp);
+                                            }
+                                        }
+                                        Err(err) => {
+                                            let msg = format!(
+                                                "Failed creating temp file for '{name}': {err}"
+                                            );
+                                            pending.storage = DownloadStorage::Cancelled;
+                                            pending.finished = Some(Err(msg.clone()));
+                                            toast_err = Some(msg);
+                                        }
+                                    }
+                                } else {
+                                    buf.extend_from_slice(&bytes);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(err) = toast_err {
+                        self.set_page_action_toast(err, true);
+                    }
+                }
+                DownloadEvent::Finished(result) => {
+                    let mut remove_id = false;
+                    let mut toast: Option<(String, bool)> = None;
+                    if let Some(pending) = self.active_downloads.get_mut(&id) {
+                        let name = pending.suggested_filename.clone();
+                        match result {
+                            Ok(()) => match &mut pending.storage {
+                                DownloadStorage::DirectFile(file, dest_path) => {
+                                    let flush_res = file.flush();
+                                    let dest_display = dest_path.display().to_string();
+                                    match flush_res {
+                                        Ok(()) => {
+                                            toast = Some((
+                                                format!(
+                                                    "Saved '{}' ({}) to '{}'.",
+                                                    name,
+                                                    format_bytes(pending.total_bytes),
+                                                    dest_display
+                                                ),
+                                                false,
+                                            ));
+                                        }
+                                        Err(err) => {
+                                            toast = Some((
+                                                format!("Failed finalizing '{name}': {err}"),
+                                                true,
+                                            ));
+                                        }
+                                    }
+                                    remove_id = true;
+                                }
+                                DownloadStorage::Cancelled => {
+                                    remove_id = true;
+                                }
+                                DownloadStorage::Memory(_) | DownloadStorage::TempFile(_) => {
+                                    if pending.finished.is_none() {
+                                        pending.finished = Some(Ok(()));
+                                    }
+                                }
+                            },
+                            Err(reason) => {
+                                if !matches!(pending.storage, DownloadStorage::Cancelled) {
+                                    toast =
+                                        Some((format!("Download '{name}' failed: {reason}"), true));
+                                }
+                                if let DownloadStorage::DirectFile(_, dest_path) = &pending.storage {
+                                    let _ = fs::remove_file(dest_path);
+                                }
+                                pending.storage = DownloadStorage::Cancelled;
+                                pending.finished = Some(Err(reason));
+                                if self.dialog_download_id != Some(id) {
+                                    remove_id = true;
+                                }
+                            }
+                        }
+                    }
+                    if remove_id {
+                        self.active_downloads.remove(&id);
+                    }
+                    if let Some((msg, is_err)) = toast {
+                        self.set_page_action_toast(msg, is_err);
+                    }
+                }
+            }
+        }
+    }
+
+    fn enqueue_raw_save_download(&mut self, suggested_filename: String, bytes: Vec<u8>) {
+        let id = DownloadId::new();
+        let total_bytes = bytes.len() as u64;
+        let storage = if bytes.len() > DOWNLOAD_MEMORY_SPILL_BYTES {
+            match tempfile::NamedTempFile::new().and_then(|mut tmp| {
+                tmp.write_all(&bytes)?;
+                Ok(tmp)
+            }) {
+                Ok(tmp) => DownloadStorage::TempFile(tmp),
+                Err(_) => DownloadStorage::Memory(bytes),
+            }
+        } else {
+            DownloadStorage::Memory(bytes)
+        };
+        self.active_downloads.insert(
+            id,
+            PendingDownload {
+                suggested_filename,
+                total_bytes,
+                storage,
+                finished: Some(Ok(())),
+            },
+        );
+        self.download_dialog_queue.push_back(id);
+    }
+
+    fn finalize_or_stream_download_to_path(&mut self, id: DownloadId, dest_path: PathBuf) {
+        let Some(mut pending) = self.active_downloads.remove(&id) else {
+            return;
+        };
+        let name = pending.suggested_filename.clone();
+        if let Some(Err(reason)) = pending.finished {
+            self.set_page_action_toast(format!("Download '{name}' failed: {reason}"), true);
+            return;
+        }
+        let mut dest_file = match fs::File::create(&dest_path) {
+            Ok(f) => f,
+            Err(err) => {
+                self.set_page_action_toast(
+                    format!("Failed to save '{}' to '{}': {err}", name, dest_path.display()),
+                    true,
+                );
+                return;
+            }
+        };
+        let stage_res: io::Result<()> = match &mut pending.storage {
+            DownloadStorage::Memory(buf) => dest_file.write_all(buf),
+            DownloadStorage::TempFile(tmp) => tmp
+                .as_file_mut()
+                .flush()
+                .and_then(|()| tmp.as_file_mut().seek(SeekFrom::Start(0)))
+                .and_then(|_| io::copy(tmp.as_file_mut(), &mut dest_file).map(|_| ())),
+            DownloadStorage::DirectFile(_, _) | DownloadStorage::Cancelled => Ok(()),
+        };
+        if let Err(err) = stage_res {
+            let _ = fs::remove_file(&dest_path);
+            self.set_page_action_toast(
+                format!("Failed to write '{}' to '{}': {err}", name, dest_path.display()),
+                true,
+            );
+            return;
+        }
+        if matches!(pending.finished, Some(Ok(()))) {
+            match dest_file.flush() {
+                Ok(()) => {
+                    self.set_page_action_toast(
+                        format!(
+                            "Saved '{}' ({}) to '{}'.",
+                            name,
+                            format_bytes(pending.total_bytes),
+                            dest_path.display()
+                        ),
+                        false,
+                    );
+                }
+                Err(err) => {
+                    self.set_page_action_toast(format!("Failed finalizing '{name}': {err}"), true);
+                }
+            }
+        } else {
+            self.set_page_action_toast(
+                format!("Downloading '{name}' to '{}'…", dest_path.display()),
+                false,
+            );
+            pending.storage = DownloadStorage::DirectFile(dest_file, dest_path);
+            self.active_downloads.insert(id, pending);
+        }
+    }
+
+    fn pop_next_download_dialog(&mut self) -> Option<FileDialogRequest> {
+        if self.dialog_download_id.is_some() {
+            return None;
+        }
+        while let Some(id) = self.download_dialog_queue.pop_front() {
+            if let Some(pending) = self.active_downloads.get(&id)
+                && !matches!(pending.storage, DownloadStorage::Cancelled)
+                && !matches!(pending.finished, Some(Err(_)))
+            {
+                let suggested = pending.suggested_filename.clone();
+                self.dialog_download_id = Some(id);
+                return Some(FileDialogRequest::save_download(suggested));
+            }
+            self.active_downloads.remove(&id);
+        }
+        None
+    }
+
+    fn trigger_autofill_probe(
+        &self,
+        engine: &Rc<BrowserEngine>,
+        tab_id: u64,
+        drain_submit: bool,
+    ) {
+        let Some(wv) = engine.webview_by_numeric_id(tab_id) else {
+            return;
+        };
+        let is_private = wv.is_private() || engine.profile.is_incognito;
+        let page_url = engine
+            .tabs_metadata()
+            .into_iter()
+            .find(|m| m.id == wv.id())
+            .and_then(|m| m.url)
+            .or_else(|| wv.url());
+        let Some(page_url) = page_url.filter(|u| matches!(u.scheme(), "http" | "https")) else {
+            return;
+        };
+        let effective_drain = drain_submit && !is_private;
+        let script = autofill::build_autofill_probe_script(effective_drain);
+        let tx = self.autofill_probe_tx.clone();
+        let fallback_url = page_url.as_str().to_string();
+        engine.eval_js_with_ui_notify(&wv, script, move |res| {
+            if let Ok(JSValue::String(raw)) = res
+                && let Some(probe) = autofill::parse_probe_result_json(&raw)
+            {
+                let _ = tx.send((tab_id, fallback_url, is_private, probe));
+            }
+        });
+    }
+
+    fn process_autofill_events(&mut self, engine: &Rc<BrowserEngine>, open_tabs: &[TabMetadata]) {
+        let now = Instant::now();
+        let open_numeric_ids: HashSet<u64> = open_tabs
+            .iter()
+            .map(|t| engine.numeric_tab_id(t.id))
+            .collect();
+        // Immediately drop (and zeroize!) autofill credentials for any closed tabs.
+        self.tab_autofill
+            .retain(|tab_id, _| open_numeric_ids.contains(tab_id));
+
+        for ev in engine.drain_autofill_events() {
+            match ev {
+                AutofillEngineEvent::UrlChanged { tab_id, url } => {
+                    let prev_had_form = {
+                        let st = self.tab_autofill.entry(tab_id).or_default();
+                        let had =
+                            st.form_mode.is_detected() || st.has_password || st.has_username;
+                        if had {
+                            st.post_submit_probe_at = Some(now + autofill::POST_SUBMIT_DRAIN_DELAY);
+                        }
+                        st.on_navigation(&url, now);
+                        had
+                    };
+                    if url.starts_with("http://") || url.starts_with("https://") {
+                        self.trigger_autofill_probe(engine, tab_id, prev_had_form);
+                    }
+                }
+                AutofillEngineEvent::LoadComplete { tab_id, url } => {
+                    if url.starts_with("http://") || url.starts_with("https://") {
+                        let st = self.tab_autofill.entry(tab_id).or_default();
+                        st.delayed_probe_at = Some(now + autofill::SPA_HYDRATION_PROBE_DELAY);
+                        self.trigger_autofill_probe(engine, tab_id, false);
+                    }
+                }
+                AutofillEngineEvent::InputFocused {
+                    tab_id,
+                    kind,
+                    rect_device_px,
+                } => {
+                    let st = self.tab_autofill.entry(tab_id).or_default();
+                    st.on_input_focused(kind, rect_device_px);
+                    self.trigger_autofill_probe(engine, tab_id, false);
+                }
+                AutofillEngineEvent::InputBlurred { tab_id } => {
+                    let should_drain = {
+                        let st = self.tab_autofill.entry(tab_id).or_default();
+                        let was_login = st.has_password
+                            || st.has_username
+                            || st.form_mode.is_detected()
+                            || st.active_ime_kind == Some(InputMethodType::Password);
+                        st.on_input_blurred();
+                        if was_login {
+                            st.post_submit_probe_at = Some(now + autofill::POST_SUBMIT_DRAIN_DELAY);
+                        }
+                        was_login
+                    };
+                    if should_drain {
+                        self.trigger_autofill_probe(engine, tab_id, true);
+                    }
+                }
+                AutofillEngineEvent::NavigationSubmitting { tab_id, .. } => {
+                    let should_drain = self.tab_autofill.get(&tab_id).is_some_and(|st| {
+                        st.form_mode.is_detected()
+                            || st.has_password
+                            || st.has_username
+                            || st.active_ime_kind.is_some()
+                    });
+                    if should_drain {
+                        self.trigger_autofill_probe(engine, tab_id, true);
+                    }
+                }
+            }
+        }
+
+        // Fire any due delayed SPA hydration or post-submit drain probes.
+        let mut due_probes: Vec<(u64, bool)> = Vec::new();
+        for (&tab_id, st) in self.tab_autofill.iter_mut() {
+            if let Some(at) = st.delayed_probe_at
+                && now >= at
+            {
+                st.delayed_probe_at = None;
+                due_probes.push((tab_id, false));
+            }
+            if let Some(at) = st.post_submit_probe_at
+                && now >= at
+            {
+                st.post_submit_probe_at = None;
+                due_probes.push((tab_id, true));
+            }
+        }
+        for (tab_id, drain_submit) in due_probes {
+            self.trigger_autofill_probe(engine, tab_id, drain_submit);
+        }
+
+        // Apply completed probe results and classify any submitted credentials.
+        while let Ok((tab_id, fallback_url, is_private, probe)) = self.autofill_probe_rx.try_recv()
+        {
+            if !open_numeric_ids.contains(&tab_id) {
+                continue;
+            }
+            let st = self.tab_autofill.entry(tab_id).or_default();
+            st.apply_probe(&probe);
+            if let Some(ime) = engine.active_input_method_for_tab(tab_id) {
+                st.active_ime_kind = Some(ime.input_method_type);
+                st.active_ime_rect_device_px = Some([
+                    ime.position.min.x,
+                    ime.position.min.y,
+                    ime.position.max.x,
+                    ime.position.max.y,
+                ]);
+            }
+            if !is_private
+                && let Some(ref creds) = probe.pending_submit
+            {
+                let effective_url_str = if !probe.url.is_empty() {
+                    probe.url.as_str()
+                } else if !creds.origin.is_empty() {
+                    creds.origin.as_str()
+                } else {
+                    fallback_url.as_str()
+                };
+                if let Ok(parsed_url) = Url::parse(effective_url_str) {
+                    if !creds.password.is_empty() {
+                        let origin = astralis_vault::normalize_origin(&parsed_url);
+                        let is_save_blocked = engine.profile.is_autofill_save_blocked(&origin);
+                        let staged = st.active_staged_username(&parsed_url, now).cloned();
+                        let vault = engine.profile.vault.read();
+                        if let Some(prompt) = autofill::classify_submitted_credentials(
+                            &vault,
+                            &parsed_url,
+                            creds,
+                            staged.as_ref(),
+                            is_private,
+                            is_save_blocked,
+                            now,
+                        ) {
+                            st.pending_save = Some(prompt);
+                        }
+                    } else if !creds.username.trim().is_empty() {
+                        st.stage_username(
+                            &parsed_url,
+                            creds.username.clone(),
+                            st.last_filled_entry_id.clone(),
+                            is_private,
+                            now,
+                        );
+                    }
+                }
+            }
+        }
+
+        // Apply completed autofill execution outcomes with truthful status & toast feedback.
+        while let Ok((tab_id, entry_id, username, page_url_str, is_private, outcome)) =
+            self.autofill_fill_rx.try_recv()
+        {
+            let (msg, is_warn) = autofill::format_fill_outcome_message(&outcome, &username);
+            self.pw_status_is_warning = is_warn;
+            self.pw_status_msg = Some(msg.clone());
+            self.set_page_action_toast(msg, is_warn);
+
+            if outcome.ok
+                && let Some(st) = self.tab_autofill.get_mut(&tab_id)
+            {
+                st.popup_dismissed_for_focus = true;
+                st.last_filled_entry_id = Some(entry_id.clone());
+                if outcome.filled_username
+                    && !outcome.filled_password
+                    && let Ok(parsed_url) = Url::parse(&page_url_str)
+                {
+                    st.stage_username(&parsed_url, username, Some(entry_id), is_private, now);
+                }
+            }
+        }
+    }
+
+    fn execute_fill_password_entry(
+        &mut self,
+        engine: &Rc<BrowserEngine>,
+        entry: &PasswordEntry,
+        mode: AutofillFillMode,
+    ) {
+        let Some(wv) = engine.active_webview() else {
+            return;
+        };
+        let tab_id = engine.numeric_tab_id(wv.id());
+        let is_private = wv.is_private() || engine.profile.is_incognito;
+        let page_url_str = engine
+            .active_tab_metadata()
+            .and_then(|m| m.url)
+            .or_else(|| wv.url())
+            .map(|u| u.as_str().to_string())
+            .unwrap_or_default();
+        let entry_id = entry.id.clone();
+        let username = entry.username.clone();
+        let script = autofill::build_autofill_script(&entry.username, &entry.password, mode);
+        let tx = self.autofill_fill_tx.clone();
+        engine.eval_js_with_ui_notify(&wv, script, move |res| {
+            let outcome = match res {
+                Ok(JSValue::String(raw)) => {
+                    autofill::parse_fill_outcome_json(&raw).unwrap_or_default()
+                }
+                _ => AutofillFillOutcome::default(),
+            };
+            let _ = tx.send((tab_id, entry_id, username, page_url_str, is_private, outcome));
+        });
+    }
+
+    fn execute_autofill_action(
+        &mut self,
+        engine: &Rc<BrowserEngine>,
+        action: AutofillUiAction,
+        active_url: Option<&Url>,
+        is_incognito: bool,
+    ) {
+        let active_tab_num_id = engine.active_tab_numeric_id();
+        match action {
+            AutofillUiAction::None => {}
+            AutofillUiAction::FillEntry { entry_id, mode } => {
+                let maybe_entry = engine
+                    .profile
+                    .vault
+                    .read()
+                    .passwords()
+                    .iter()
+                    .find(|e| e.id == entry_id)
+                    .cloned();
+                if let Some(entry) = maybe_entry {
+                    self.execute_fill_password_entry(engine, &entry, mode);
+                }
+            }
+            AutofillUiAction::OpenPasswordsDrawer => {
+                self.active_drawer = Some(DrawerTab::Passwords);
+                self.cache.invalidate_vault();
+            }
+            AutofillUiAction::DismissAutofillBar => {
+                if let Some(tab_id) = active_tab_num_id {
+                    self.tab_autofill
+                        .entry(tab_id)
+                        .or_default()
+                        .dismiss_bar_for_url(active_url);
+                }
+            }
+            AutofillUiAction::DismissFocusedPopup => {
+                if let Some(tab_id) = active_tab_num_id
+                    && let Some(st) = self.tab_autofill.get_mut(&tab_id)
+                {
+                    st.popup_dismissed_for_focus = true;
+                }
+            }
+            AutofillUiAction::ConfirmSavePassword => {
+                let Some(tab_id) = active_tab_num_id else {
+                    return;
+                };
+                if is_incognito {
+                    if let Some(st) = self.tab_autofill.get_mut(&tab_id) {
+                        st.dismiss_save_prompt();
+                    }
+                    return;
+                }
+                let Some(prompt) = self
+                    .tab_autofill
+                    .get_mut(&tab_id)
+                    .and_then(|st| st.pending_save.take())
+                else {
+                    return;
+                };
+                let host_label = prompt.host_display.clone();
+                let is_update = match prompt.mode {
+                    SavePromptMode::Save => {
+                        engine.profile.vault.write().add_password(PasswordEntry {
+                            id: String::new(),
+                            title: host_label.clone(),
+                            origin: prompt.origin.clone(),
+                            url: prompt.url.clone(),
+                            username: prompt.username.trim().to_string(),
+                            password: prompt.password.clone(),
+                            totp_secret: None,
+                            notes: String::new(),
+                            tags: Vec::new(),
+                            created_at: String::new(),
+                            updated_at: String::new(),
+                        });
+                        false
+                    }
+                    SavePromptMode::Update { ref existing_id } => {
+                        let mut vault = engine.profile.vault.write();
+                        if let Some(mut updated) = vault
+                            .passwords()
+                            .iter()
+                            .find(|e| e.id == *existing_id)
+                            .cloned()
+                        {
+                            updated.username = prompt.username.trim().to_string();
+                            updated.password = prompt.password.clone();
+                            let _ = vault.update_password(updated);
+                            true
+                        } else {
+                            vault.add_password(PasswordEntry {
+                                id: String::new(),
+                                title: host_label.clone(),
+                                origin: prompt.origin.clone(),
+                                url: prompt.url.clone(),
+                                username: prompt.username.trim().to_string(),
+                                password: prompt.password.clone(),
+                                totp_secret: None,
+                                notes: String::new(),
+                                tags: Vec::new(),
+                                created_at: String::new(),
+                                updated_at: String::new(),
+                            });
+                            false
+                        }
+                    }
+                };
+                match engine.profile.save_vault() {
+                    Ok(()) => {
+                        self.cache.invalidate_vault();
+                        let verb = if is_update { "Updated" } else { "Saved" };
+                        self.set_page_action_toast(
+                            format!("{verb} password for '{host_label}'."),
+                            false,
+                        );
+                    }
+                    Err(err) => {
+                        self.set_page_action_toast(
+                            format!("Failed to persist password vault: {err}"),
+                            true,
+                        );
+                    }
+                }
+            }
+            AutofillUiAction::NeverSaveForOrigin(origin) => {
+                if !is_incognito {
+                    let _ = engine.profile.add_autofill_never_save_origin(&origin);
+                }
+                if let Some(tab_id) = active_tab_num_id
+                    && let Some(st) = self.tab_autofill.get_mut(&tab_id)
+                {
+                    st.dismiss_save_prompt();
+                }
+                self.set_page_action_toast(
+                    "Astralis won't offer to save passwords for this site.".to_string(),
+                    false,
+                );
+            }
+            AutofillUiAction::DismissSavePrompt => {
+                if let Some(tab_id) = active_tab_num_id
+                    && let Some(st) = self.tab_autofill.get_mut(&tab_id)
+                {
+                    st.dismiss_save_prompt();
+                }
+            }
+        }
     }
 
     /// Returns the last painted WebView ID tracked by [`BrowserChrome::render`].
@@ -1270,8 +2076,8 @@ impl BrowserChrome {
         self.webview_rect.contains(egui::pos2(x, y))
     }
 
-    /// Renders all Astralis UI chrome, Bookmarks Bar, Find Bar, Side-Drawer, DevTools, dialogs,
-    /// and queues the Servo FBO blit callback.
+    /// Renders all Astralis UI chrome, Bookmarks Bar, Find Bar, Autofill & Save Password Bars,
+    /// Side-Drawer, DevTools, dialogs, and queues the Servo FBO blit callback.
     ///
     /// Only invokes `WebView::paint()` when `webview_needs_repaint` is `true` (or the viewport
     /// resized / active tab switched / Servo flagged a repaint), while always blitting the
@@ -1285,6 +2091,7 @@ impl BrowserChrome {
         is_window_fullscreen: bool,
     ) -> ChromeWindowActions {
         self.poll_updater_channel();
+        self.process_download_events(engine);
         while let Ok(res) = self.find_rx.try_recv() {
             self.find_result = res;
         }
@@ -1294,9 +2101,14 @@ impl BrowserChrome {
             engine.create_tab(src_url, is_private);
         }
         let mut pending_save_page_dialog: Option<FileDialogRequest> = None;
-        while let Ok((suggested_filename, html)) = self.save_page_rx.try_recv() {
-            self.pending_save_html = Some(html);
-            pending_save_page_dialog = Some(FileDialogRequest::save_page_as(suggested_filename));
+        while let Ok(res) = self.save_page_rx.try_recv() {
+            if res.is_raw_download {
+                self.enqueue_raw_save_download(res.suggested_filename, res.content.into_bytes());
+            } else {
+                self.pending_save_html = Some(res.content);
+                pending_save_page_dialog =
+                    Some(FileDialogRequest::save_page_as(res.suggested_filename));
+            }
         }
         while let Ok((doc, is_private)) = self.reader_rx.try_recv() {
             let id = engine.store_reader_document(doc);
@@ -1368,7 +2180,11 @@ impl BrowserChrome {
             .sync_theme(ui.ctx(), &engine.profile, is_incognito);
 
         let tabs = engine.tabs_metadata();
+        self.process_autofill_events(engine, &tabs);
+
         let active_meta = engine.active_tab_metadata();
+        let active_url = active_meta.as_ref().and_then(|m| m.url.clone());
+        let active_tab_num_id = active_meta.as_ref().map(|m| engine.numeric_tab_id(m.id));
         let is_doc_fullscreen = active_meta.as_ref().is_some_and(|m| m.is_fullscreen);
         self.sync_from_active_tab(active_meta.as_ref());
 
@@ -1382,7 +2198,8 @@ impl BrowserChrome {
 
         let mut window_actions = ChromeWindowActions::default();
 
-        // 1. Top Tab Strip + Navigation Toolbar + Bookmarks Bar + Find Bar (hidden during DOM fullscreen).
+        // 1. Top Tab Strip + Navigation Toolbar + Bookmarks Bar + Find Bar + Autofill/Save Bars
+        //    (hidden during DOM fullscreen).
         if !is_doc_fullscreen {
             self.render_tab_strip(ui, engine, &tabs, active_meta.as_ref(), colors, is_incognito);
             window_actions = self.render_toolbar(
@@ -1399,11 +2216,70 @@ impl BrowserChrome {
             if self.find_open {
                 self.render_find_bar(ui, engine, colors);
             }
+
+            // 1a. Save / Update Password Bar (strictly disabled in incognito mode).
+            let mut showing_save_bar = false;
+            if !is_incognito
+                && let Some(tab_num_id) = active_tab_num_id
+            {
+                let mut save_action = AutofillUiAction::None;
+                if let Some(st) = self.tab_autofill.get_mut(&tab_num_id)
+                    && let Some(ref mut prompt) = st.pending_save
+                {
+                    showing_save_bar = true;
+                    save_action = autofill::render_save_password_bar(ui, prompt, colors);
+                }
+                if save_action != AutofillUiAction::None {
+                    self.execute_autofill_action(
+                        engine,
+                        save_action,
+                        active_url.as_ref(),
+                        is_incognito,
+                    );
+                }
+            }
+
+            // 1b. Compact Top Autofill Bar (when login form detected & matches exist on secure origin).
+            if !showing_save_bar
+                && let Some(tab_num_id) = active_tab_num_id
+                && let Some(ref page_url) = active_url
+            {
+                let is_insecure_http = autofill::is_insecure_non_loopback_http(page_url);
+                let matching_pw_count =
+                    self.cache.vault_match_count(&engine.profile, Some(page_url));
+                let bar_info = self.tab_autofill.get(&tab_num_id).and_then(|st| {
+                    st.should_show_autofill_bar(Some(page_url), matching_pw_count, is_insecure_http)
+                        .then(|| (st.form_mode, st.last_filled_entry_id.clone()))
+                });
+                if let Some((form_mode, prio_id)) = bar_info {
+                    let candidates = autofill::candidates_for_url(
+                        &engine.profile.vault.read(),
+                        page_url,
+                        prio_id.as_deref(),
+                    );
+                    let bar_action =
+                        autofill::render_autofill_bar(ui, &candidates, form_mode, colors);
+                    if bar_action != AutofillUiAction::None {
+                        self.execute_autofill_action(
+                            engine,
+                            bar_action,
+                            Some(page_url),
+                            is_incognito,
+                        );
+                    }
+                }
+            }
         }
 
         if window_actions.file_dialog.is_none()
             && !self.file_dialog_busy
             && let Some(req) = pending_save_page_dialog
+        {
+            window_actions.file_dialog = Some(req);
+        }
+        if window_actions.file_dialog.is_none()
+            && !self.file_dialog_busy
+            && let Some(req) = self.pop_next_download_dialog()
         {
             window_actions.file_dialog = Some(req);
         }
@@ -1585,6 +2461,62 @@ impl BrowserChrome {
                     outcome,
                     &mut window_actions,
                 );
+            }
+        }
+
+        // 6b. Focused-Input Floating Autofill Suggestion Popup overlay.
+        self.last_autofill_popup_rect = None;
+        if !engine.has_active_context_menu()
+            && !self.has_modal_open()
+            && !ui.ctx().any_popup_open()
+            && webview_rect.width() >= 1.0
+            && webview_rect.height() >= 1.0
+            && let Some(tab_num_id) = active_tab_num_id
+            && let Some(ref page_url) = active_url
+        {
+            let matching_pw_count = self.cache.vault_match_count(&engine.profile, Some(page_url));
+            let live_ime = engine.active_input_method_for_tab(tab_num_id);
+            let popup_info = self.tab_autofill.get(&tab_num_id).and_then(|st| {
+                st.should_show_focused_popup(matching_pw_count).then(|| {
+                    let anchor_dev = live_ime
+                        .map(|ime| {
+                            [
+                                ime.position.min.x,
+                                ime.position.min.y,
+                                ime.position.max.x,
+                                ime.position.max.y,
+                            ]
+                        })
+                        .or(st.active_ime_rect_device_px);
+                    (
+                        anchor_dev,
+                        st.focused_rect_css,
+                        st.focused_kind,
+                        st.last_filled_entry_id.clone(),
+                    )
+                })
+            });
+            if let Some((anchor_dev, anchor_css, focused_kind, prio_id)) = popup_info {
+                let is_insecure_http = autofill::is_insecure_non_loopback_http(page_url);
+                let candidates = autofill::candidates_for_url(
+                    &engine.profile.vault.read(),
+                    page_url,
+                    prio_id.as_deref(),
+                );
+                let (popup_action, popup_rect) = autofill::render_focused_input_popup(
+                    ui.ctx(),
+                    webview_rect,
+                    anchor_dev,
+                    anchor_css,
+                    focused_kind,
+                    &candidates,
+                    is_insecure_http,
+                    colors,
+                );
+                self.last_autofill_popup_rect = popup_rect;
+                if popup_action != AutofillUiAction::None {
+                    self.execute_autofill_action(engine, popup_action, Some(page_url), is_incognito);
+                }
             }
         }
 
@@ -1891,7 +2823,7 @@ impl BrowserChrome {
                                                     colors.accent,
                                                 );
                                                 ui.ctx().request_repaint_after(
-                                                    Duration::from_millis(50),
+                                                    Duration::from_millis(16),
                                                 );
                                             }
                                             let title_color = if is_active {
@@ -2387,22 +3319,92 @@ impl BrowserChrome {
                                         self.trigger_bookmark_active(engine);
                                     }
 
-                                    // Vault match chip ONLY when `matching_pw_count > 0`.
-                                    if matching_pw_count > 0 {
-                                        let pw_label = matching_pw_count.to_string();
-                                        if compact_icon_count_chip(
+                                    // Omnibox Key Chip + Popover (shown when matching passwords exist or Save prompt active).
+                                    let active_tab_num_id =
+                                        active_meta.map(|m| engine.numeric_tab_id(m.id));
+                                    let (af_form_mode, af_has_pending_save, af_prio_id) =
+                                        active_tab_num_id
+                                            .and_then(|tid| self.tab_autofill.get(&tid))
+                                            .map(|st| {
+                                                (
+                                                    st.form_mode,
+                                                    !is_incognito && st.pending_save.is_some(),
+                                                    st.last_filled_entry_id.clone(),
+                                                )
+                                            })
+                                            .unwrap_or((AutofillFormMode::None, false, None));
+                                    if matching_pw_count > 0 || af_has_pending_save {
+                                        let pw_popup_id = Id::unique("astralis_autofill_popover");
+                                        let pw_popup_open = Popup::is_id_open(ui.ctx(), pw_popup_id);
+                                        let pw_label = if matching_pw_count > 0 {
+                                            matching_pw_count.to_string()
+                                        } else {
+                                            "Save".to_string()
+                                        };
+                                        let pw_hover = if pw_popup_open
+                                            || af_form_mode.is_detected()
+                                            || af_has_pending_save
+                                        {
+                                            colors.accent.gamma_multiply(0.18)
+                                        } else {
+                                            colors.tab_hover_bg
+                                        };
+                                        let pw_btn = compact_icon_count_chip(
                                             ui,
                                             Icon::Key,
                                             &pw_label,
                                             colors.accent,
-                                            colors.tab_hover_bg,
+                                            pw_hover,
                                         )
                                         .on_hover_text(
-                                            "Saved passwords for this site (Ctrl/Cmd+Shift+P)",
-                                        )
-                                        .clicked()
+                                            "Saved passwords & autofill for this site (Ctrl/Cmd+Shift+P)",
+                                        );
+                                        if (af_form_mode.is_detected()
+                                            || af_has_pending_save
+                                            || pw_popup_open)
+                                            && !pw_btn.hovered()
                                         {
-                                            self.toggle_drawer(DrawerTab::Passwords);
+                                            ui.painter().rect_stroke(
+                                                pw_btn.rect,
+                                                CornerRadius::same(10),
+                                                Stroke::new(
+                                                    0.85,
+                                                    colors.accent.gamma_multiply(0.55),
+                                                ),
+                                                StrokeKind::Inside,
+                                            );
+                                        }
+                                        let candidates = if (pw_popup_open || pw_btn.clicked())
+                                            && matching_pw_count > 0
+                                            && let Some(u) = active_url
+                                        {
+                                            autofill::candidates_for_url(
+                                                &engine.profile.vault.read(),
+                                                u,
+                                                af_prio_id.as_deref(),
+                                            )
+                                        } else {
+                                            Vec::new()
+                                        };
+                                        let is_insecure_http = active_url
+                                            .is_some_and(autofill::is_insecure_non_loopback_http);
+                                        let (pw_action, _) = autofill::render_autofill_popover(
+                                            &pw_btn,
+                                            pw_popup_id,
+                                            active_url,
+                                            &candidates,
+                                            af_form_mode,
+                                            is_insecure_http,
+                                            af_has_pending_save,
+                                            colors,
+                                        );
+                                        if pw_action != AutofillUiAction::None {
+                                            self.execute_autofill_action(
+                                                engine,
+                                                pw_action,
+                                                active_url,
+                                                is_incognito,
+                                            );
                                         }
                                     }
 
@@ -2469,6 +3471,7 @@ impl BrowserChrome {
                                         ) {
                                             engine.navigate_active(url);
                                         }
+                                        window_actions.focus_webview = true;
                                     }
                                 });
                             });
@@ -4039,7 +5042,12 @@ impl BrowserChrome {
         }
 
         // Quick autofill section for current site
-        if let Some(url) = active_meta.and_then(|m| m.url.as_ref()) {
+        let current_url = active_meta.and_then(|m| m.url.as_ref());
+        let current_host = current_url
+            .and_then(|u| u.host_str())
+            .unwrap_or("current page");
+        let mut matching_ids: HashSet<String> = HashSet::new();
+        if let Some(url) = current_url {
             let matches: Vec<PasswordEntry> = engine
                 .profile
                 .vault
@@ -4048,22 +5056,25 @@ impl BrowserChrome {
                 .into_iter()
                 .cloned()
                 .collect();
+            for m in &matches {
+                matching_ids.insert(m.id.clone());
+            }
             if !matches.is_empty() {
                 ui.add_space(4.0);
-                ui.label(RichText::new(format!("Matches for current page ({})", matches.len())).strong());
+                ui.label(
+                    RichText::new(format!("Matches for current page ({})", matches.len())).strong(),
+                );
+                let mut fill_match: Option<PasswordEntry> = None;
                 for entry in matches {
                     ui.horizontal(|ui| {
                         ui.label(format!("{} ({})", entry.title, entry.username));
-                        if ui.button("Autofill").clicked()
-                            && let Some(wv) = engine.active_webview()
-                        {
-                            let script = build_autofill_script(&entry.username, &entry.password);
-                            wv.evaluate_javascript(script, |_| {});
-                            self.pw_status_is_warning = false;
-                            self.pw_status_msg =
-                                Some(format!("Autofilled credentials for '{}'.", entry.username));
+                        if ui.button("Autofill").clicked() {
+                            fill_match = Some(entry);
                         }
                     });
+                }
+                if let Some(entry) = fill_match {
+                    self.execute_fill_password_entry(engine, &entry, AutofillFillMode::Auto);
                 }
                 ui.separator();
             }
@@ -4089,7 +5100,11 @@ impl BrowserChrome {
         };
 
         let mut delete_id: Option<String> = None;
+        let mut fill_entry: Option<PasswordEntry> = None;
         for entry in &entries {
+            let is_origin_match = matching_ids.contains(&entry.id);
+            let confirming_this =
+                self.pw_drawer_cross_origin_confirm_id.as_deref() == Some(entry.id.as_str());
             ui.group(|ui| {
                 ui.horizontal(|ui| {
                     ui.strong(&entry.title);
@@ -4097,21 +5112,53 @@ impl BrowserChrome {
                         if ui.button("Delete").clicked() {
                             delete_id = Some(entry.id.clone());
                         }
-                        if ui.button("Fill").clicked()
-                            && let Some(wv) = engine.active_webview()
-                        {
-                            let script = build_autofill_script(&entry.username, &entry.password);
-                            wv.evaluate_javascript(script, |_| {});
-                            self.pw_status_is_warning = false;
-                            self.pw_status_msg =
-                                Some(format!("Autofilled '{}'.", entry.username));
+                        if ui.button("Fill").clicked() {
+                            if is_origin_match {
+                                self.pw_drawer_cross_origin_confirm_id = None;
+                                fill_entry = Some(entry.clone());
+                            } else {
+                                self.pw_drawer_cross_origin_confirm_id = Some(entry.id.clone());
+                            }
                         }
                     });
                 });
                 ui.label(RichText::new(format!("{} · {}", entry.origin, entry.username)).small());
+                if confirming_this && !is_origin_match {
+                    ui.add_space(4.0);
+                    Frame::NONE
+                        .fill(colors.warning.gamma_multiply(0.14))
+                        .stroke(Stroke::new(0.85, colors.warning))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(egui::Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Different site ({}) — fill credentials onto '{}' anyway?",
+                                    entry.origin, current_host
+                                ))
+                                .small()
+                                .color(colors.warning),
+                            );
+                            ui.horizontal(|ui| {
+                                if ui.button("Confirm Fill").clicked() {
+                                    self.pw_drawer_cross_origin_confirm_id = None;
+                                    fill_entry = Some(entry.clone());
+                                }
+                                if ui.button("Cancel").clicked() {
+                                    self.pw_drawer_cross_origin_confirm_id = None;
+                                }
+                            });
+                        });
+                }
             });
         }
+        if let Some(entry) = fill_entry {
+            self.execute_fill_password_entry(engine, &entry, AutofillFillMode::Auto);
+        }
         if let Some(id) = delete_id {
+            if self.pw_drawer_cross_origin_confirm_id.as_deref() == Some(id.as_str()) {
+                self.pw_drawer_cross_origin_confirm_id = None;
+            }
             engine.profile.vault.write().delete_password(&id);
             let _ = engine.profile.save_vault();
             self.cache.invalidate_vault();
@@ -4143,9 +5190,20 @@ impl BrowserChrome {
                 }
             });
             if ui.button("Save Login").clicked() && !self.pw_new_password.is_empty() {
-                let origin = Url::parse(&self.pw_new_url)
+                let raw_url = self.pw_new_url.trim();
+                let normalized_url = if !raw_url.is_empty()
+                    && !raw_url.contains("://")
+                    && !raw_url.chars().any(char::is_whitespace)
+                    && !raw_url.starts_with("about:")
+                    && !raw_url.starts_with("mailto:")
+                {
+                    format!("https://{raw_url}")
+                } else {
+                    raw_url.to_string()
+                };
+                let origin = Url::parse(&normalized_url)
                     .map(|u| astralis_vault::normalize_origin(&u))
-                    .unwrap_or_else(|_| self.pw_new_url.clone());
+                    .unwrap_or_else(|_| normalized_url.clone());
                 let title = if self.pw_new_title.trim().is_empty() {
                     origin.clone()
                 } else {
@@ -4155,7 +5213,7 @@ impl BrowserChrome {
                     id: String::new(),
                     title,
                     origin,
-                    url: self.pw_new_url.clone(),
+                    url: normalized_url,
                     username: self.pw_new_username.clone(),
                     password: self.pw_new_password.clone(),
                     totp_secret: None,
@@ -5488,30 +6546,6 @@ fn format_unix_timestamp(ts: i64) -> String {
         .unwrap_or_else(|_| "Unknown".to_string())
 }
 
-/// Builds a safe, JSON-escaped JavaScript snippet that fills visible username and password
-/// inputs on the active page and dispatches standard `input` and `change` events.
-pub fn build_autofill_script(username: &str, password: &str) -> String {
-    let user_json = serde_json::to_string(username).unwrap_or_else(|_| "\"\"".to_string());
-    let pass_json = serde_json::to_string(password).unwrap_or_else(|_| "\"\"".to_string());
-    format!(
-        r#"(function() {{
-  const u = {user_json};
-  const p = {pass_json};
-  function fill(el, val) {{
-    if (!el) return;
-    el.focus();
-    el.value = val;
-    el.dispatchEvent(new Event('input', {{ bubbles: true }}));
-    el.dispatchEvent(new Event('change', {{ bubbles: true }}));
-  }}
-  const passEl = document.querySelector('input[type="password"]');
-  const userEl = document.querySelector('input[type="email"], input[autocomplete="username"], input[name*="user" i], input[name*="email" i], input[type="text"]');
-  if (userEl) fill(userEl, u);
-  if (passEl) fill(passEl, p);
-}})();"#
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5637,6 +6671,7 @@ mod tests {
             ChromeWindowActions {
                 toggle_fullscreen: false,
                 open_new_window: false,
+                focus_webview: false,
                 file_dialog: None,
             }
         );
@@ -5859,5 +6894,52 @@ mod tests {
             &profile,
         );
         assert_eq!(fs::read(&img_out).unwrap(), b"Hello");
+    }
+
+    #[test]
+    fn save_download_staging_queue_and_cancel_work() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let profile = BrowserProfile::new_ephemeral().expect("ephemeral profile");
+        let url = Url::parse("https://browserbench.org/Speedometer3.1/").expect("valid url");
+        let mut chrome = BrowserChrome::new(&url, &profile);
+
+        // Enqueue two sequential raw JSON/CSV downloads.
+        let json_payload = br#"{"score":42.5}"#.to_vec();
+        chrome.enqueue_raw_save_download("speedometer-3-2026-12-29T06-20-00.123Z.json".into(), json_payload.clone());
+        chrome.enqueue_raw_save_download("results.csv".into(), b"suite,score\nTodoMVC,10\n".to_vec());
+
+        // First dialog pops the JSON download.
+        let req1 = chrome.pop_next_download_dialog().expect("first download dialog");
+        assert_eq!(req1.kind, FileDialogKind::SaveDownload);
+        assert_eq!(
+            req1.default_file_name.as_deref(),
+            Some("speedometer-3-2026-12-29T06-20-00.123Z.json")
+        );
+        // While first dialog is open, pop_next_download_dialog returns None.
+        assert!(chrome.pop_next_download_dialog().is_none());
+
+        let json_out = tmp.path().join("speedometer.json");
+        chrome.apply_file_dialog_result(
+            FileDialogResult {
+                kind: FileDialogKind::SaveDownload,
+                outcome: FileDialogOutcome::Selected(json_out.clone()),
+            },
+            &profile,
+        );
+        assert_eq!(fs::read(&json_out).unwrap(), json_payload);
+        assert!(chrome.dialog_download_id.is_none());
+
+        // Second dialog pops the CSV download; cancelling drops it cleanly.
+        let req2 = chrome.pop_next_download_dialog().expect("second download dialog");
+        assert_eq!(req2.default_file_name.as_deref(), Some("results.csv"));
+        chrome.apply_file_dialog_result(
+            FileDialogResult {
+                kind: FileDialogKind::SaveDownload,
+                outcome: FileDialogOutcome::Cancelled,
+            },
+            &profile,
+        );
+        assert!(chrome.active_downloads.is_empty());
+        assert!(chrome.pop_next_download_dialog().is_none());
     }
 }

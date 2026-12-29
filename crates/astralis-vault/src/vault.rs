@@ -163,6 +163,22 @@ pub fn registrable_domain(host: &str) -> Option<String> {
         return None;
     }
 
+    if labels.len() >= 3 {
+        let last_three = format!(
+            "{}.{}.{}",
+            labels[labels.len() - 3],
+            labels[labels.len() - 2],
+            labels[labels.len() - 1]
+        );
+        if is_multi_part_public_suffix(&last_three) {
+            return if labels.len() >= 4 {
+                Some(format!("{}.{}", labels[labels.len() - 4], last_three))
+            } else {
+                None
+            };
+        }
+    }
+
     let last_two = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
     if is_multi_part_public_suffix(&last_two) {
         if labels.len() >= 3 {
@@ -183,18 +199,81 @@ fn is_loopback_host(host: &str) -> bool {
     h == "localhost" || h.ends_with(".localhost") || h == "127.0.0.1" || h == "::1"
 }
 
-fn extract_entry_url(entry: &PasswordEntry) -> Option<Url> {
-    if !entry.url.trim().is_empty()
-        && let Ok(u) = Url::parse(entry.url.trim())
-    {
-        return Some(u);
+fn is_ip_host(host: &str) -> bool {
+    host.trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<IpAddr>()
+        .is_ok()
+}
+
+/// Parses a stored URL or origin string, prepending `https://` when `Url::parse` fails,
+/// `"://"` is absent, and the string contains no whitespace (e.g. `"github.com"` or `"github.com/login"`).
+fn parse_normalized_url(raw: &str) -> Option<Url> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
     }
-    if !entry.origin.trim().is_empty()
-        && let Ok(u) = Url::parse(entry.origin.trim())
+    if let Ok(parsed) = Url::parse(trimmed) {
+        return Some(parsed);
+    }
+    if !trimmed.contains("://")
+        && !trimmed.chars().any(char::is_whitespace)
+        && let Ok(parsed) = Url::parse(&format!("https://{trimmed}"))
+        && parsed.has_host()
     {
-        return Some(u);
+        return Some(parsed);
     }
     None
+}
+
+/// Normalizes schemeless `url` and `origin` fields on a [`PasswordEntry`] (prepending `https://`
+/// when `Url::parse` fails, `"://"` is absent, and there is no whitespace) and derives missing
+/// `origin` from `url`.
+fn normalize_entry_urls(entry: &mut PasswordEntry) {
+    let trimmed_url = entry.url.trim();
+    if !trimmed_url.is_empty()
+        && Url::parse(trimmed_url).is_err()
+        && !trimmed_url.contains("://")
+        && !trimmed_url.chars().any(char::is_whitespace)
+    {
+        let candidate = format!("https://{trimmed_url}");
+        if Url::parse(&candidate).is_ok_and(|u| u.has_host()) {
+            entry.url = candidate;
+        }
+    }
+
+    let trimmed_origin = entry.origin.trim();
+    if trimmed_origin.is_empty() {
+        if let Some(parsed) = parse_normalized_url(&entry.url) {
+            let norm = normalize_origin(&parsed);
+            if !norm.is_empty() {
+                entry.origin = norm;
+            }
+        }
+    } else if Url::parse(trimmed_origin).is_err()
+        && !trimmed_origin.contains("://")
+        && !trimmed_origin.chars().any(char::is_whitespace)
+        && let Some(parsed) = parse_normalized_url(trimmed_origin)
+    {
+        let norm = normalize_origin(&parsed);
+        if !norm.is_empty() {
+            entry.origin = norm;
+        }
+    }
+}
+
+fn extract_entry_url(entry: &PasswordEntry) -> Option<Url> {
+    if let Some(u) = parse_normalized_url(&entry.url)
+        && u.has_host()
+    {
+        return Some(u);
+    }
+    if let Some(u) = parse_normalized_url(&entry.origin)
+        && u.has_host()
+    {
+        return Some(u);
+    }
+    parse_normalized_url(&entry.url).or_else(|| parse_normalized_url(&entry.origin))
 }
 
 /// High-level encrypted password and passkey vault manager.
@@ -361,23 +440,17 @@ impl Vault {
     // -------------------------------------------------------------------------
 
     /// Adds a password entry to the vault, auto-populating missing `id`, `origin`, and timestamps.
+    /// Normalizes schemeless URLs by prepending `https://` when `"://"` is absent and no whitespace is present.
     /// Returns the entry's `id`.
     pub fn add_password(&mut self, mut entry: PasswordEntry) -> String {
         let now = now_rfc3339();
         if entry.id.trim().is_empty() {
             entry.id = Uuid::new_v4().to_string();
         }
-        if entry.origin.trim().is_empty()
-            && let Ok(parsed) = Url::parse(entry.url.trim())
-        {
-            let norm = normalize_origin(&parsed);
-            if !norm.is_empty() {
-                entry.origin = norm;
-            }
-        }
+        normalize_entry_urls(&mut entry);
         if entry.title.trim().is_empty() {
-            entry.title = Url::parse(entry.url.trim())
-                .ok()
+            entry.title = parse_normalized_url(&entry.url)
+                .or_else(|| parse_normalized_url(&entry.origin))
                 .and_then(|u| u.host_str().map(str::to_string))
                 .unwrap_or_else(|| entry.origin.clone());
         }
@@ -405,6 +478,7 @@ impl Vault {
     }
 
     /// Replaces an existing password entry with matching `entry.id`.
+    /// Normalizes schemeless URLs by prepending `https://` when `"://"` is absent and no whitespace is present.
     pub fn update_password(&mut self, mut entry: PasswordEntry) -> Result<()> {
         let Some(existing) = self.payload.passwords.iter_mut().find(|e| e.id == entry.id) else {
             return Err(VaultError::NotFound(format!(
@@ -413,14 +487,7 @@ impl Vault {
             )));
         };
         let now = now_rfc3339();
-        if entry.origin.trim().is_empty()
-            && let Ok(parsed) = Url::parse(entry.url.trim())
-        {
-            let norm = normalize_origin(&parsed);
-            if !norm.is_empty() {
-                entry.origin = norm;
-            }
-        }
+        normalize_entry_urls(&mut entry);
         if entry.created_at.trim().is_empty() {
             entry.created_at = existing.created_at.clone();
         }
@@ -468,15 +535,36 @@ impl Vault {
             .collect()
     }
 
+    /// Finds an existing password entry matching the normalized origin of `url` and `username`.
+    ///
+    /// Used by browser autofill to classify a submitted credential as a new Save vs. an Update
+    /// of an existing vault entry.
+    pub fn find_by_origin_and_username(&self, url: &Url, username: &str) -> Option<&PasswordEntry> {
+        let target_origin = normalize_origin(url);
+        if target_origin.is_empty() {
+            return None;
+        }
+        let target_user = username.trim();
+        self.payload.passwords.iter().find(|entry| {
+            let Some(entry_url) = extract_entry_url(entry) else {
+                return false;
+            };
+            normalize_origin(&entry_url) == target_origin && entry.username.trim() == target_user
+        })
+    }
+
     /// Finds matching passwords for `url` using origin and registrable-domain (eTLD+1) matching.
     ///
     /// Ranking order:
     /// 1. Exact origin match (`scheme://host[:port]`)
-    /// 2. Same host match (e.g., `http` stored entry upgraded to `https` or alternate port)
+    /// 2. Same host match (e.g., `http` stored entry upgraded to `https` or alternate port on non-loopback domains)
     /// 3. Same registrable domain (`eTLD+1`, e.g., `login.example.com` matches `app.example.com`)
     ///
-    /// Security rule: An `https://` stored credential is NEVER returned for a non-loopback `http://`
-    /// target URL, preventing credential downgrade over unencrypted HTTP.
+    /// Security rules:
+    /// - An `https://` stored credential is NEVER returned for a non-loopback `http://` target URL,
+    ///   preventing credential downgrade over unencrypted HTTP.
+    /// - Loopback hosts (`localhost`, `*.localhost`, `127.0.0.1`, `::1`) and raw IP address hosts
+    ///   require an exact port match so services on different local/IP ports remain isolated.
     pub fn find_passwords_for_url(&self, url: &Url) -> Vec<&PasswordEntry> {
         let target_origin = normalize_origin(url);
         let Some(target_host_raw) = url.host_str() else {
@@ -486,6 +574,8 @@ impl Vault {
         let target_scheme = url.scheme().to_ascii_lowercase();
         let target_reg = registrable_domain(&target_host);
         let target_is_insecure_http = target_scheme == "http" && !is_loopback_host(&target_host);
+        let require_exact_port = is_loopback_host(&target_host) || is_ip_host(&target_host);
+        let target_port = url.port_or_known_default();
 
         let mut ranked: Vec<(u8, &PasswordEntry)> = Vec::new();
 
@@ -504,6 +594,11 @@ impl Vault {
                 (a, b) => a == b,
             };
             if !schemes_compatible {
+                continue;
+            }
+
+            // Enforce exact port match on loopback and IP hosts so distinct local/IP services never collide.
+            if require_exact_port && entry_url.port_or_known_default() != target_port {
                 continue;
             }
 

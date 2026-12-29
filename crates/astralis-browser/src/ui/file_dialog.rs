@@ -5,7 +5,7 @@
 //! parented to the `HWND`, and Linux uses XDG Desktop Portal (`libdbus` / `zenity`) with a
 //! graceful `kdialog` and inline manual-path fallback on minimal window managers.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
@@ -33,6 +33,7 @@ pub enum FileDialogKind {
     SaveImageAs,
     SavePdf,
     SaveQrPng,
+    SaveDownload,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,7 +53,8 @@ impl FileDialogKind {
             | Self::SavePageAs
             | Self::SaveImageAs
             | Self::SavePdf
-            | Self::SaveQrPng => DialogMode::SaveFile,
+            | Self::SaveQrPng
+            | Self::SaveDownload => DialogMode::SaveFile,
             Self::LoadExtensionFolder => DialogMode::PickFolder,
             Self::ImportPasswords
             | Self::ImportBookmarksHtml
@@ -183,6 +185,14 @@ impl FileDialogRequest {
             default_file_name: Some(suggested_file_name.into()),
         }
     }
+
+    pub fn save_download(suggested_file_name: impl Into<String>) -> Self {
+        Self {
+            kind: FileDialogKind::SaveDownload,
+            title: "Save Download".to_string(),
+            default_file_name: Some(suggested_file_name.into()),
+        }
+    }
 }
 
 /// Result status returned by a native file/folder dialog.
@@ -198,6 +208,301 @@ pub enum FileDialogOutcome {
 pub struct FileDialogResult {
     pub kind: FileDialogKind,
     pub outcome: FileDialogOutcome,
+}
+
+/// Maximum safe filename byte length (below 255-byte filesystem limits on Linux/macOS/Windows).
+const MAX_DOWNLOAD_FILENAME_BYTES: usize = 200;
+
+/// Sanitizes a raw suggested download filename (from `<a download>`, `Content-Disposition`,
+/// or a URL path segment) into a safe, cross-platform basename.
+///
+/// - Strips directory prefixes and path separators (`/` and `\`).
+/// - Replaces `:`, Windows-illegal characters (`< > " | ? *`), and control characters with `-`
+///   (e.g. Speedometer 3.1's `speedometer-3-2026-12-29T06:20:00.123Z.json` becomes
+///   `speedometer-3-2026-12-29T06-20-00.123Z.json`).
+/// - Guards against empty names, `.`, `..`, leading/trailing dots, and Windows reserved device
+///   names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`).
+/// - Appends an extension inferred from `mime_type` when the sanitized filename lacks one.
+pub fn sanitize_download_filename(raw: &str, mime_type: Option<&str>) -> String {
+    // Take only the final non-empty path component so traversal prefixes (`../../`) cannot leak.
+    let base_segment = raw
+        .trim()
+        .rsplit(['/', '\\'])
+        .find(|seg| !seg.is_empty())
+        .unwrap_or("");
+
+    let mut cleaned = String::with_capacity(base_segment.len());
+    for ch in base_segment.chars() {
+        if matches!(ch, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*') || ch.is_control() {
+            cleaned.push('-');
+        } else {
+            cleaned.push(ch);
+        }
+    }
+
+    // Trim whitespace and leading/trailing dots so hidden-dot names, `.`, and `..` cannot slip through.
+    let trimmed = cleaned
+        .trim()
+        .trim_start_matches('.')
+        .trim_end_matches(['.', ' '])
+        .trim();
+
+    let mut name = if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        "download".to_string()
+    } else {
+        trimmed.to_string()
+    };
+
+    // Guard Windows reserved device names (including with extensions, e.g. `CON.txt`, `nul.json`).
+    let first_dot_stem = name.split('.').next().unwrap_or("").trim();
+    if is_windows_reserved_name(first_dot_stem) {
+        name.insert(0, '_');
+    }
+
+    // Append MIME-inferred extension when the filename does not already carry a real extension.
+    if !has_effective_extension(&name)
+        && let Some(ext) = mime_type.and_then(extension_for_mime_type)
+    {
+        name.push('.');
+        name.push_str(ext);
+    }
+
+    truncate_filename_utf8(name, MAX_DOWNLOAD_FILENAME_BYTES)
+}
+
+/// Returns a collision-free download destination path inside `dir` for `filename`.
+///
+/// If `<dir>/<safe_filename>` already exists, tries `<stem> (1).<ext>`, `<stem> (2).<ext>`, etc.
+/// Used as a safe auto-save fallback in headless runs or environments without a native save dialog.
+pub fn unique_download_path(dir: &Path, filename: &str) -> PathBuf {
+    let safe_name = sanitize_download_filename(filename, None);
+    let direct = dir.join(&safe_name);
+    if !direct.exists() {
+        return direct;
+    }
+
+    let (stem, ext) = split_stem_and_extension(&safe_name);
+    for idx in 1u32..=10_000 {
+        let candidate_name = match ext {
+            Some(e) => format!("{stem} ({idx}).{e}"),
+            None => format!("{stem} ({idx})"),
+        };
+        let candidate = dir.join(candidate_name);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+
+    let suffix = uuid::Uuid::new_v4().simple();
+    let fallback_name = match ext {
+        Some(e) => format!("{stem}-{suffix}.{e}"),
+        None => format!("{stem}-{suffix}"),
+    };
+    dir.join(fallback_name)
+}
+
+fn is_windows_reserved_name(stem: &str) -> bool {
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn split_stem_and_extension(filename: &str) -> (&str, Option<&str>) {
+    if let Some(dot_idx) = filename.rfind('.')
+        && dot_idx > 0
+        && dot_idx + 1 < filename.len()
+    {
+        let ext = &filename[dot_idx + 1..];
+        if is_valid_extension_token(ext) {
+            return (&filename[..dot_idx], Some(ext));
+        }
+    }
+    (filename, None)
+}
+
+fn is_valid_extension_token(ext: &str) -> bool {
+    !ext.is_empty()
+        && ext.len() <= 12
+        && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+        && ext.bytes().any(|b| b.is_ascii_alphabetic())
+}
+
+fn has_effective_extension(filename: &str) -> bool {
+    let (_, Some(ext)) = split_stem_and_extension(filename) else {
+        return false;
+    };
+    // Avoid mistaking ISO-8601 UTC millisecond suffixes like `.123Z` for a file extension.
+    let bytes = ext.as_bytes();
+    !(bytes.len() >= 2
+        && matches!(bytes.last(), Some(b'Z' | b'z'))
+        && bytes[..bytes.len() - 1].iter().all(u8::is_ascii_digit))
+}
+
+fn extension_for_mime_type(raw_mime: &str) -> Option<&'static str> {
+    let essence = raw_mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if essence.is_empty() || essence == "application/octet-stream" {
+        return None;
+    }
+    let mapped = match essence.as_str() {
+        "application/json" | "text/json" => Some("json"),
+        "text/csv" | "application/csv" => Some("csv"),
+        "text/plain" => Some("txt"),
+        "text/html" | "application/xhtml+xml" => Some("html"),
+        "text/css" => Some("css"),
+        "text/javascript" | "application/javascript" => Some("js"),
+        "text/markdown" => Some("md"),
+        "application/pdf" => Some("pdf"),
+        "application/zip" | "application/x-zip-compressed" => Some("zip"),
+        "application/gzip" | "application/x-gzip" => Some("gz"),
+        "application/x-tar" => Some("tar"),
+        "image/png" => Some("png"),
+        "image/jpeg" => Some("jpg"),
+        "image/webp" => Some("webp"),
+        "image/gif" => Some("gif"),
+        "image/svg+xml" => Some("svg"),
+        "image/x-icon" | "image/vnd.microsoft.icon" => Some("ico"),
+        "audio/mpeg" => Some("mp3"),
+        "audio/wav" | "audio/x-wav" => Some("wav"),
+        "video/mp4" => Some("mp4"),
+        "video/webm" => Some("webm"),
+        "application/wasm" => Some("wasm"),
+        "application/xml" | "text/xml" => Some("xml"),
+        other if other.ends_with("+json") => Some("json"),
+        other if other.ends_with("+xml") => Some("xml"),
+        _ => None,
+    };
+    if mapped.is_some() {
+        return mapped;
+    }
+    mime_guess::get_mime_extensions_str(&essence)
+        .and_then(|exts| exts.first().copied())
+        .filter(|ext| is_valid_extension_token(ext))
+}
+
+fn truncate_filename_utf8(name: String, max_bytes: usize) -> String {
+    if name.len() <= max_bytes {
+        return name;
+    }
+    let (stem, ext) = split_stem_and_extension(&name);
+    let suffix_len = ext.map_or(0, |e| e.len() + 1);
+    if suffix_len < max_bytes {
+        let max_stem = max_bytes - suffix_len;
+        let mut end = 0;
+        for (idx, ch) in stem.char_indices() {
+            let next = idx + ch.len_utf8();
+            if next > max_stem {
+                break;
+            }
+            end = next;
+        }
+        let clipped = stem[..end].trim_end_matches(['.', ' ']);
+        let safe_stem = if clipped.is_empty() {
+            "download"
+        } else {
+            clipped
+        };
+        match ext {
+            Some(e) => format!("{safe_stem}.{e}"),
+            None => safe_stem.to_string(),
+        }
+    } else {
+        let mut end = 0;
+        for (idx, ch) in name.char_indices() {
+            let next = idx + ch.len_utf8();
+            if next > max_bytes {
+                break;
+            }
+            end = next;
+        }
+        name[..end].to_string()
+    }
+}
+
+fn default_initial_directory(kind: FileDialogKind) -> Option<PathBuf> {
+    match kind {
+        FileDialogKind::SaveDownload => dirs::download_dir().or_else(dirs::home_dir),
+        _ => dirs::home_dir(),
+    }
+}
+
+/// Derives a native dialog filter `(label, extensions)` dynamically from a suggested filename.
+///
+/// Never returns `"*"` so macOS `NSSavePanel::setAllowedFileTypes` stays safe.
+fn download_filter_for_filename(default_file_name: Option<&str>) -> Option<(String, Vec<String>)> {
+    let raw = default_file_name?.trim();
+    let (_, ext_raw) = split_stem_and_extension(raw);
+    let ext = ext_raw?.to_ascii_lowercase();
+    if !is_valid_extension_token(&ext) {
+        return None;
+    }
+
+    let (label, exts): (String, Vec<&str>) = match ext.as_str() {
+        "json" => ("JSON File (*.json)".to_string(), vec!["json"]),
+        "csv" => ("CSV File (*.csv)".to_string(), vec!["csv"]),
+        "txt" => ("Text File (*.txt)".to_string(), vec!["txt"]),
+        "pdf" => ("PDF Document (*.pdf)".to_string(), vec!["pdf"]),
+        "zip" => ("ZIP Archive (*.zip)".to_string(), vec!["zip"]),
+        "gz" => ("Gzip Archive (*.gz)".to_string(), vec!["gz"]),
+        "tar" => ("TAR Archive (*.tar)".to_string(), vec!["tar"]),
+        "png" => ("PNG Image (*.png)".to_string(), vec!["png"]),
+        "jpg" | "jpeg" => (
+            "JPEG Image (*.jpg, *.jpeg)".to_string(),
+            vec!["jpg", "jpeg"],
+        ),
+        "webp" => ("WebP Image (*.webp)".to_string(), vec!["webp"]),
+        "gif" => ("GIF Image (*.gif)".to_string(), vec!["gif"]),
+        "svg" => ("SVG Image (*.svg)".to_string(), vec!["svg"]),
+        "html" | "htm" => (
+            "Webpage HTML (*.html, *.htm)".to_string(),
+            vec!["html", "htm"],
+        ),
+        "xml" => ("XML File (*.xml)".to_string(), vec!["xml"]),
+        "md" => ("Markdown File (*.md)".to_string(), vec!["md"]),
+        "js" | "mjs" => (
+            "JavaScript File (*.js, *.mjs)".to_string(),
+            vec!["js", "mjs"],
+        ),
+        "css" => ("CSS Stylesheet (*.css)".to_string(), vec!["css"]),
+        "mp4" => ("MP4 Video (*.mp4)".to_string(), vec!["mp4"]),
+        "webm" => ("WebM Video (*.webm)".to_string(), vec!["webm"]),
+        "mp3" => ("MP3 Audio (*.mp3)".to_string(), vec!["mp3"]),
+        "wav" => ("WAV Audio (*.wav)".to_string(), vec!["wav"]),
+        "wasm" => ("WebAssembly (*.wasm)".to_string(), vec!["wasm"]),
+        other => (
+            format!("{} File (*.{other})", other.to_ascii_uppercase()),
+            vec![other],
+        ),
+    };
+
+    Some((label, exts.into_iter().map(str::to_string).collect()))
 }
 
 /// Initiates a native non-blocking file dialog parented to `window` and delivers its result back
@@ -232,13 +537,14 @@ pub fn spawn_file_dialog(
         .set_title(req.title)
         .set_parent(window);
 
+    let default_name_ref = req.default_file_name.clone();
     if let Some(default_name) = req.default_file_name {
         dialog = dialog.set_file_name(default_name);
     }
-    if let Some(home) = dirs::home_dir() {
-        dialog = dialog.set_directory(home);
+    if let Some(initial_dir) = default_initial_directory(req.kind) {
+        dialog = dialog.set_directory(initial_dir);
     }
-    dialog = apply_dialog_filters(dialog, req.kind);
+    dialog = apply_dialog_filters(dialog, req.kind, default_name_ref.as_deref());
 
     let kind = req.kind;
     match kind.dialog_mode() {
@@ -258,8 +564,9 @@ pub fn spawn_file_dialog(
 }
 
 fn apply_dialog_filters(
-    dialog: rfd::AsyncFileDialog,
+    mut dialog: rfd::AsyncFileDialog,
     kind: FileDialogKind,
+    default_file_name: Option<&str>,
 ) -> rfd::AsyncFileDialog {
     match kind {
         // NEVER pass `"*"` as an extension filter on macOS (NSSavePanel::setAllowedFileTypes
@@ -358,6 +665,17 @@ fn apply_dialog_filters(
         }
         FileDialogKind::SavePdf => dialog.add_filter("PDF Document (*.pdf)", &["pdf"]),
         FileDialogKind::SaveQrPng => dialog.add_filter("PNG Image (*.png)", &["png"]),
+        FileDialogKind::SaveDownload => {
+            if let Some((label, exts)) = download_filter_for_filename(default_file_name) {
+                dialog = dialog.add_filter(label, &exts);
+            }
+            // NEVER pass `"*"` on macOS; add `"All Files"` only on non-macOS platforms.
+            #[cfg(not(target_os = "macos"))]
+            {
+                dialog = dialog.add_filter("All Files", &["*"]);
+            }
+            dialog
+        }
     }
 }
 
@@ -457,29 +775,45 @@ fn find_in_path(binary: &str) -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "linux")]
-fn kdialog_filter(kind: FileDialogKind) -> Option<&'static str> {
+fn kdialog_filter(kind: FileDialogKind, default_file_name: Option<&str>) -> Option<String> {
     match kind {
         FileDialogKind::ImportPasswords => {
-            Some("*.csv *.json *.avault *.db *.sqlite|Password Files\n*|All Files")
+            Some("*.csv *.json *.avault *.db *.sqlite|Password Files\n*|All Files".to_string())
         }
         FileDialogKind::FirstRunImportFile => {
-            Some("*.csv *.html *.htm *.json *.avault|Browser Exports\n*|All Files")
+            Some("*.csv *.html *.htm *.json *.avault|Browser Exports\n*|All Files".to_string())
         }
-        FileDialogKind::ExportPasswordsCsv => Some("*.csv|Chrome CSV"),
-        FileDialogKind::ExportVaultAvault => Some("*.avault|Astralis Encrypted Vault"),
-        FileDialogKind::ExportVaultJson => Some("*.json|Astralis Vault JSON"),
+        FileDialogKind::ExportPasswordsCsv => Some("*.csv|Chrome CSV".to_string()),
+        FileDialogKind::ExportVaultAvault => Some("*.avault|Astralis Encrypted Vault".to_string()),
+        FileDialogKind::ExportVaultJson => Some("*.json|Astralis Vault JSON".to_string()),
         FileDialogKind::ImportBookmarksHtml | FileDialogKind::ExportBookmarksHtml => {
-            Some("*.html *.htm|Bookmarks HTML")
+            Some("*.html *.htm|Bookmarks HTML".to_string())
         }
-        FileDialogKind::LoadExtensionFile => Some("*.zip *.xpi *.crx|Browser Extensions"),
-        FileDialogKind::PickWidevineCdm => Some("*.so|Shared Libraries\n*|All Files"),
+        FileDialogKind::LoadExtensionFile => Some("*.zip *.xpi *.crx|Browser Extensions".to_string()),
+        FileDialogKind::PickWidevineCdm => Some("*.so|Shared Libraries\n*|All Files".to_string()),
         FileDialogKind::LoadExtensionFolder => None,
-        FileDialogKind::SavePageAs => Some("*.html *.htm|Webpage HTML\n*|All Files"),
+        FileDialogKind::SavePageAs => Some("*.html *.htm|Webpage HTML\n*|All Files".to_string()),
         FileDialogKind::SaveImageAs => {
-            Some("*.png *.jpg *.jpeg *.webp *.gif *.svg|Images\n*|All Files")
+            Some("*.png *.jpg *.jpeg *.webp *.gif *.svg|Images\n*|All Files".to_string())
         }
-        FileDialogKind::SavePdf => Some("*.pdf|PDF Document"),
-        FileDialogKind::SaveQrPng => Some("*.png|PNG Image"),
+        FileDialogKind::SavePdf => Some("*.pdf|PDF Document".to_string()),
+        FileDialogKind::SaveQrPng => Some("*.png|PNG Image".to_string()),
+        FileDialogKind::SaveDownload => {
+            if let Some((label, exts)) = download_filter_for_filename(default_file_name) {
+                let globs = exts
+                    .iter()
+                    .map(|e| format!("*.{e}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let short_label = label
+                    .split(" (")
+                    .next()
+                    .unwrap_or(&label);
+                Some(format!("{globs}|{short_label}\n*|All Files"))
+            } else {
+                Some("*|All Files".to_string())
+            }
+        }
     }
 }
 
@@ -493,13 +827,13 @@ fn spawn_kdialog_fallback(
     let _ = thread::Builder::new()
         .name("astralis-kdialog".to_string())
         .spawn(move || {
-            let start_dir = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+            let start_dir = default_initial_directory(kind).unwrap_or_else(|| PathBuf::from("."));
             let mut cmd = std::process::Command::new(&kdialog_bin);
             cmd.arg("--title").arg(&req.title);
             match kind.dialog_mode() {
                 DialogMode::PickFile => {
                     cmd.arg("--getopenfilename").arg(&start_dir);
-                    if let Some(filter) = kdialog_filter(kind) {
+                    if let Some(filter) = kdialog_filter(kind, req.default_file_name.as_deref()) {
                         cmd.arg(filter);
                     }
                 }
@@ -509,7 +843,7 @@ fn spawn_kdialog_fallback(
                         None => start_dir,
                     };
                     cmd.arg("--getsavefilename").arg(&initial);
-                    if let Some(filter) = kdialog_filter(kind) {
+                    if let Some(filter) = kdialog_filter(kind, req.default_file_name.as_deref()) {
                         cmd.arg(filter);
                     }
                 }
@@ -623,12 +957,150 @@ mod tests {
         assert_eq!(save_qr.kind.dialog_mode(), DialogMode::SaveFile);
         assert_eq!(save_qr.default_file_name.as_deref(), Some("qrcode.png"));
 
+        let save_dl = FileDialogRequest::save_download("speedometer-3-results.json");
+        assert_eq!(save_dl.kind, FileDialogKind::SaveDownload);
+        assert_eq!(save_dl.kind.dialog_mode(), DialogMode::SaveFile);
+        assert_eq!(
+            save_dl.default_file_name.as_deref(),
+            Some("speedometer-3-results.json")
+        );
+
         #[cfg(target_os = "linux")]
         {
-            assert!(kdialog_filter(FileDialogKind::SavePageAs).is_some());
-            assert!(kdialog_filter(FileDialogKind::SaveImageAs).is_some());
-            assert!(kdialog_filter(FileDialogKind::SavePdf).is_some());
-            assert!(kdialog_filter(FileDialogKind::SaveQrPng).is_some());
+            assert!(kdialog_filter(FileDialogKind::SavePageAs, None).is_some());
+            assert!(kdialog_filter(FileDialogKind::SaveImageAs, None).is_some());
+            assert!(kdialog_filter(FileDialogKind::SavePdf, None).is_some());
+            assert!(kdialog_filter(FileDialogKind::SaveQrPng, None).is_some());
+            assert_eq!(
+                kdialog_filter(FileDialogKind::SaveDownload, Some("metrics.json")).as_deref(),
+                Some("*.json|JSON File\n*|All Files")
+            );
+            assert_eq!(
+                kdialog_filter(FileDialogKind::SaveDownload, Some("README")).as_deref(),
+                Some("*|All Files")
+            );
         }
+    }
+
+    #[test]
+    fn download_filter_derives_dynamic_extensions_without_wildcard() {
+        let (label, exts) = download_filter_for_filename(Some("results.json")).unwrap();
+        assert_eq!(label, "JSON File (*.json)");
+        assert_eq!(exts, vec!["json"]);
+        assert!(!exts.iter().any(|e| e == "*"));
+
+        let (label, exts) = download_filter_for_filename(Some("export.CSV")).unwrap();
+        assert_eq!(label, "CSV File (*.csv)");
+        assert_eq!(exts, vec!["csv"]);
+
+        let (label, exts) = download_filter_for_filename(Some("diagram.svg")).unwrap();
+        assert_eq!(label, "SVG Image (*.svg)");
+        assert_eq!(exts, vec!["svg"]);
+
+        let (label, exts) = download_filter_for_filename(Some("Cargo.toml")).unwrap();
+        assert_eq!(label, "TOML File (*.toml)");
+        assert_eq!(exts, vec!["toml"]);
+
+        assert!(download_filter_for_filename(Some("extensionless")).is_none());
+        assert!(download_filter_for_filename(None).is_none());
+    }
+
+    #[test]
+    fn sanitize_download_filename_handles_speedometer_colons_traversal_reserved_and_mime() {
+        // Speedometer 3.1 ISO timestamp contains colons (`:`) which break Windows NTFS / macOS HFS+.
+        assert_eq!(
+            sanitize_download_filename(
+                "speedometer-3-2026-12-29T06:20:00.123Z.json",
+                Some("application/json")
+            ),
+            "speedometer-3-2026-12-29T06-20-00.123Z.json"
+        );
+        // ISO timestamp without `.json` should still infer `.json` from MIME rather than treating `.123Z` as ext.
+        assert_eq!(
+            sanitize_download_filename(
+                "speedometer-3-2026-12-29T06:20:00.123Z",
+                Some("application/json; charset=utf-8")
+            ),
+            "speedometer-3-2026-12-29T06-20-00.123Z.json"
+        );
+
+        // Path traversal and directory prefixes stripped cleanly.
+        assert_eq!(
+            sanitize_download_filename("../../etc/passwd", None),
+            "passwd"
+        );
+        assert_eq!(
+            sanitize_download_filename(r"C:\Users\alice\Downloads\report.csv", Some("text/csv")),
+            "report.csv"
+        );
+
+        // Windows-illegal characters & control chars replaced with `-`.
+        assert_eq!(
+            sanitize_download_filename("a<b>c\"d|e?f*g\x00\n.txt", None),
+            "a-b-c-d-e-f-g--.txt"
+        );
+
+        // Dot / dot-dot / empty names fall back safely to `download` (+ MIME ext when given).
+        assert_eq!(sanitize_download_filename("", None), "download");
+        assert_eq!(sanitize_download_filename(".", None), "download");
+        assert_eq!(sanitize_download_filename("..", Some("text/csv")), "download.csv");
+        assert_eq!(sanitize_download_filename("///", Some("application/pdf")), "download.pdf");
+
+        // Windows reserved device names (with or without extensions, any case) get prefixed with `_`.
+        for reserved in ["CON", "prn", "Aux.txt", "nul.json", "COM1", "com9.csv", "LPT1.pdf", "lpt9"]
+        {
+            let out = sanitize_download_filename(reserved, None);
+            assert!(
+                out.starts_with('_'),
+                "expected reserved name '{reserved}' to be prefixed with '_', got '{out}'"
+            );
+        }
+
+        // MIME extension inference (including charset params and +json / svg+xml).
+        assert_eq!(
+            sanitize_download_filename("metrics", Some("application/json; charset=utf-8")),
+            "metrics.json"
+        );
+        assert_eq!(
+            sanitize_download_filename("icon", Some("image/svg+xml")),
+            "icon.svg"
+        );
+        assert_eq!(
+            sanitize_download_filename("rawbin", Some("application/octet-stream")),
+            "rawbin"
+        );
+
+        // Very long names are truncated under filesystem limits while preserving extension.
+        let long_name = format!("{}.json", "a".repeat(300));
+        let clipped = sanitize_download_filename(&long_name, Some("application/json"));
+        assert!(clipped.len() <= MAX_DOWNLOAD_FILENAME_BYTES);
+        assert!(clipped.ends_with(".json"));
+    }
+
+    #[test]
+    fn unique_download_path_avoids_collisions_and_escapes() {
+        let dir = tempfile::tempdir().unwrap();
+        let p0 = unique_download_path(dir.path(), "report.json");
+        assert_eq!(p0, dir.path().join("report.json"));
+        std::fs::write(&p0, b"{}").unwrap();
+
+        let p1 = unique_download_path(dir.path(), "report.json");
+        assert_eq!(p1, dir.path().join("report (1).json"));
+        std::fs::write(&p1, b"{}").unwrap();
+
+        let p2 = unique_download_path(dir.path(), "report.json");
+        assert_eq!(p2, dir.path().join("report (2).json"));
+
+        // Extensionless collision handling
+        let r0 = unique_download_path(dir.path(), "README");
+        assert_eq!(r0, dir.path().join("README"));
+        std::fs::write(&r0, b"hi").unwrap();
+        let r1 = unique_download_path(dir.path(), "README");
+        assert_eq!(r1, dir.path().join("README (1)"));
+
+        // Traversal attempt stays inside `dir`
+        let escaped = unique_download_path(dir.path(), "../../evil.txt");
+        assert_eq!(escaped.parent(), Some(dir.path()));
+        assert_eq!(escaped.file_name().and_then(|n| n.to_str()), Some("evil.txt"));
     }
 }

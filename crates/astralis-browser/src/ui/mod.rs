@@ -2,6 +2,7 @@
 //! and Servo's `WindowRenderingContext` / `OffscreenRenderingContext`.
 
 pub mod app;
+pub mod autofill;
 pub mod chrome;
 pub mod context_menu;
 pub mod devtools;

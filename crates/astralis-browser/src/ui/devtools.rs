@@ -1383,6 +1383,74 @@ pub fn build_page_source_script() -> String {
         .to_string()
 }
 
+/// Builds a JS script for Save Page As (`Ctrl/Cmd+S`) that detects non-HTML documents wrapped
+/// by Servo's built-in viewers (e.g., `application/json` / `+json` via `#raw-view` in
+/// `json-viewer.html`, or `text/plain` / `text/csv` wrapped in a single `<pre>`) and extracts
+/// the raw text content and appropriate file extension instead of saving viewer HTML.
+pub fn build_save_page_script() -> String {
+    r#"(function() {
+  try {
+    const url = String(location.href || "");
+    const ctRaw = String(document.contentType || "");
+    const ct = ctRaw.split(";")[0].trim().toLowerCase();
+    if (ct === "application/json" || ct === "text/json" || ct.endsWith("+json")) {
+      const rawView = document.getElementById("raw-view");
+      if (rawView) {
+        return JSON.stringify({
+          url: url,
+          content: rawView.textContent || "",
+          contentType: ct,
+          extension: "json",
+          isRawDownload: true
+        });
+      }
+      if (document.body && document.body.children.length === 1 && document.body.children[0].tagName === "PRE") {
+        return JSON.stringify({
+          url: url,
+          content: document.body.children[0].textContent || "",
+          contentType: ct,
+          extension: "json",
+          isRawDownload: true
+        });
+      }
+    }
+    if (ct === "text/plain" || ct === "text/csv" || ct === "application/csv") {
+      const ext = ct.indexOf("csv") !== -1 ? "csv" : "txt";
+      if (document.body && document.body.children.length === 1 && document.body.children[0].tagName === "PRE") {
+        return JSON.stringify({
+          url: url,
+          content: document.body.children[0].textContent || "",
+          contentType: ct,
+          extension: ext,
+          isRawDownload: true
+        });
+      }
+    }
+    let dt = "";
+    if (document.doctype && document.doctype.name) {
+      dt = "<!DOCTYPE " + document.doctype.name + ">\n";
+    }
+    const html = dt + (document.documentElement ? document.documentElement.outerHTML : "");
+    return JSON.stringify({
+      url: url,
+      content: html,
+      contentType: ct || "text/html",
+      extension: "html",
+      isRawDownload: false
+    });
+  } catch (e) {
+    return JSON.stringify({
+      url: String(location.href || ""),
+      content: "<!-- Failed to read source: " + String(e) + " -->",
+      contentType: "text/html",
+      extension: "html",
+      isRawDownload: false
+    });
+  }
+})();"#
+        .to_string()
+}
+
 /// Builds a JS script that resolves the DOM element at viewport CSS coordinates `(css_x, css_y)`,
 /// highlights it on the page, and returns its dot-separated child-index path as JSON.
 pub fn build_element_path_at_point_script(css_x: f32, css_y: f32) -> String {
@@ -1514,6 +1582,26 @@ pub fn parse_page_source_result(val: &JSValue) -> Option<(String, String)> {
     let s = extract_json_string(val)?;
     let parsed: RawSource = serde_json::from_str(s).ok()?;
     Some((parsed.url, parsed.html))
+}
+
+/// Extracted document snapshot returned by [`build_save_page_script`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavePageSnapshot {
+    pub url: String,
+    pub content: String,
+    #[serde(default)]
+    pub content_type: String,
+    #[serde(default)]
+    pub extension: String,
+    #[serde(default)]
+    pub is_raw_download: bool,
+}
+
+/// Parses a Save Page As [`JSValue`] response returned by [`build_save_page_script`].
+pub fn parse_save_page_result(val: &JSValue) -> Option<SavePageSnapshot> {
+    let s = extract_json_string(val)?;
+    serde_json::from_str(s).ok()
 }
 
 /// Parses an element-at-point JSON payload returned by [`build_element_path_at_point_script`].
@@ -3919,5 +4007,29 @@ mod tests {
         assert_eq!(parse_element_path_json(r#"{"path":null}"#), None);
         assert_eq!(parse_element_path_json(r#"{"path":""}"#), None);
         assert_eq!(parse_element_path_json("invalid"), None);
+    }
+
+    #[test]
+    fn builds_and_parses_save_page_script_for_json_text_and_html() {
+        let js = build_save_page_script();
+        assert!(js.contains("document.contentType"));
+        assert!(js.contains("raw-view"));
+        assert!(js.contains("isRawDownload"));
+
+        let json_snap = parse_save_page_result(&JSValue::String(
+            r#"{"url":"https://example.org/data.json","content":"{\"ok\":true}","contentType":"application/json","extension":"json","isRawDownload":true}"#.to_string(),
+        ))
+        .expect("valid raw JSON save snapshot");
+        assert!(json_snap.is_raw_download);
+        assert_eq!(json_snap.extension, "json");
+        assert_eq!(json_snap.content_type, "application/json");
+        assert_eq!(json_snap.content, r#"{"ok":true}"#);
+
+        let html_snap = parse_save_page_result(&JSValue::String(
+            r#"{"url":"https://example.org/","content":"<!DOCTYPE html>\n<html></html>","contentType":"text/html","extension":"html","isRawDownload":false}"#.to_string(),
+        ))
+        .expect("valid HTML save snapshot");
+        assert!(!html_snap.is_raw_download);
+        assert_eq!(html_snap.extension, "html");
     }
 }

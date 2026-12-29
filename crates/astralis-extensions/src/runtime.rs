@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -525,6 +526,22 @@ impl ExtensionEntry {
         }
     }
 
+    fn has_network_rules(&self) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let has_static = self.dnr.enabled_static_rulesets().iter().any(|id| {
+            self.package
+                .static_rulesets
+                .get(id)
+                .is_some_and(|rules| !rules.is_empty())
+        });
+        has_static
+            || !self.dnr.get_dynamic_rules(None).is_empty()
+            || !self.dnr.get_session_rules(None).is_empty()
+            || !self.dnr.get_web_request_rules().is_empty()
+    }
+
     fn effective_action_state(&self, tab_id: Option<u64>) -> ActionState {
         let mut state = self.action_global.clone();
         if let Some(tid) = tab_id
@@ -580,6 +597,9 @@ pub struct ExtensionRegistry {
     host_delegate: RwLock<Arc<dyn ExtensionHostDelegate>>,
     storage_backend: RwLock<Arc<dyn ExtensionStorageBackend>>,
     default_scheme: RwLock<String>,
+    /// Atomic fast-path indicator: `true` iff at least one enabled extension currently has
+    /// active static, dynamic, session, or MV2 `webRequest` network rules.
+    has_active_network_rules: AtomicBool,
 }
 
 impl Default for ExtensionRegistry {
@@ -596,7 +616,19 @@ impl ExtensionRegistry {
             host_delegate: RwLock::new(Arc::new(NoopHostDelegate)),
             storage_backend: RwLock::new(Arc::new(MemoryStorageBackend)),
             default_scheme: RwLock::new(DEFAULT_EXTENSION_SCHEME.to_string()),
+            has_active_network_rules: AtomicBool::new(false),
         }
+    }
+
+    /// Returns `true` if any currently enabled extension has active network interception rules.
+    pub fn has_active_network_rules(&self) -> bool {
+        self.has_active_network_rules.load(Ordering::Acquire)
+    }
+
+    fn refresh_active_network_rules_flag(&self, map: &BTreeMap<String, ExtensionEntry>) {
+        let any_active = map.values().any(ExtensionEntry::has_network_rules);
+        self.has_active_network_rules
+            .store(any_active, Ordering::Release);
     }
 
     /// Configures a custom [`ExtensionHostDelegate`] (builder-style).
@@ -709,15 +741,21 @@ impl ExtensionRegistry {
             alarms: BTreeMap::new(),
         };
 
-        self.extensions.write().insert(id.clone(), entry);
+        let mut map = self.extensions.write();
+        map.insert(id.clone(), entry);
+        self.refresh_active_network_rules_flag(&map);
         Ok(id)
     }
 
     /// Uninstalls an extension and deletes its persisted storage.
     pub fn uninstall(&self, ext_id: &str) -> Result<()> {
-        let removed = self.extensions.write().remove(ext_id);
-        if removed.is_none() {
-            return Err(ExtensionError::NotFound(ext_id.to_string()));
+        {
+            let mut map = self.extensions.write();
+            let removed = map.remove(ext_id);
+            if removed.is_none() {
+                return Err(ExtensionError::NotFound(ext_id.to_string()));
+            }
+            self.refresh_active_network_rules_flag(&map);
         }
         let backend = Arc::clone(&self.storage_backend.read());
         backend.delete_extension(ext_id)?;
@@ -731,6 +769,7 @@ impl ExtensionRegistry {
             .get_mut(ext_id)
             .ok_or_else(|| ExtensionError::NotFound(ext_id.to_string()))?;
         entry.enabled = enabled;
+        self.refresh_active_network_rules_flag(&map);
         Ok(())
     }
 
@@ -843,7 +882,9 @@ impl ExtensionRegistry {
         }
         require_permission(&entry.package.manifest, ext_id, "webRequest")?;
         require_permission(&entry.package.manifest, ext_id, "webRequestBlocking")?;
-        entry.dnr.add_web_request_rules(rules)
+        entry.dnr.add_web_request_rules(rules)?;
+        self.refresh_active_network_rules_flag(&map);
+        Ok(())
     }
 
     /// Generates a standalone `chrome` + `browser` JavaScript API shim for an extension page
@@ -1020,6 +1061,9 @@ impl ExtensionRegistry {
         ctx: &RequestContext,
         is_incognito: bool,
     ) -> NetworkRuleOutcome {
+        if !self.has_active_network_rules.load(Ordering::Acquire) {
+            return NetworkRuleOutcome::Allow;
+        }
         let scheme = self.default_scheme.read().clone();
         let map = self.extensions.read();
 
@@ -1688,6 +1732,7 @@ impl ExtensionRegistry {
                 .dnr
                 .update_dynamic_rules(&parsed.remove_rule_ids, parsed.add_rules)?;
         }
+        self.refresh_active_network_rules_flag(&map);
 
         Ok(Value::Null)
     }
@@ -1748,12 +1793,23 @@ impl ExtensionRegistry {
             .ok_or_else(|| ExtensionError::NotFound(ext_id.to_string()))?;
         require_dnr_permission(&entry.package.manifest, ext_id)?;
 
+        let mut update_res = Ok(());
         for id in &parsed.disable_ruleset_ids {
-            entry.dnr.set_static_ruleset_enabled(id, false)?;
+            if let Err(err) = entry.dnr.set_static_ruleset_enabled(id, false) {
+                update_res = Err(err);
+                break;
+            }
         }
-        for id in &parsed.enable_ruleset_ids {
-            entry.dnr.set_static_ruleset_enabled(id, true)?;
+        if update_res.is_ok() {
+            for id in &parsed.enable_ruleset_ids {
+                if let Err(err) = entry.dnr.set_static_ruleset_enabled(id, true) {
+                    update_res = Err(err);
+                    break;
+                }
+            }
         }
+        self.refresh_active_network_rules_flag(&map);
+        update_res?;
         Ok(Value::Null)
     }
 
@@ -2297,3 +2353,213 @@ fn parse_hex_color(hex: &str) -> Result<[u8; 4]> {
         ))),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dnr::{ResourceType, WebRequestBlockingResponse};
+    use crate::loader::derive_extension_id;
+
+    fn make_mv3_package(
+        name: &str,
+        manifest_json: &str,
+        static_rulesets: BTreeMap<String, Vec<DnrRule>>,
+    ) -> LoadedExtensionPackage {
+        let manifest = ExtensionManifest::parse_str(manifest_json).unwrap();
+        LoadedExtensionPackage {
+            id: derive_extension_id(name.as_bytes()),
+            manifest,
+            source: ExtensionSource::InMemory,
+            files: BTreeMap::new(),
+            static_rulesets,
+        }
+    }
+
+    #[test]
+    fn zero_rule_atomic_fast_path_tracks_static_dynamic_session_webrequest_and_toggle() {
+        let reg = ExtensionRegistry::new();
+        assert!(!reg.has_active_network_rules());
+
+        let tracker_ctx = RequestContext::new(
+            Url::parse("https://tracker.example/pixel.js").unwrap(),
+            ResourceType::Script,
+        );
+        assert_eq!(
+            reg.evaluate_network_request(&tracker_ctx, false),
+            NetworkRuleOutcome::Allow
+        );
+
+        // 1. Extension with NO rules keeps fast path inactive.
+        let plain_pkg = make_mv3_package(
+            "plain-ext",
+            r#"{"manifest_version": 3, "name": "Plain", "version": "1.0"}"#,
+            BTreeMap::new(),
+        );
+        let plain_id = reg.install_package(plain_pkg).unwrap();
+        assert!(!reg.has_active_network_rules());
+
+        // 2. Extension with initially DISABLED static ruleset keeps fast path inactive until enabled.
+        let static_rules = DnrEngine::parse_rules_json(
+            r#"[{
+                "id": 1,
+                "priority": 1,
+                "action": { "type": "block" },
+                "condition": { "urlFilter": "tracker.example" }
+            }]"#,
+        )
+        .unwrap();
+        let mut rulesets = BTreeMap::new();
+        rulesets.insert("ruleset_1".to_string(), static_rules);
+        let dnr_pkg = make_mv3_package(
+            "dnr-ext",
+            r#"{
+                "manifest_version": 3,
+                "name": "DNR Blocker",
+                "version": "1.0",
+                "permissions": ["declarativeNetRequest"],
+                "declarative_net_request": {
+                    "rule_resources": [
+                        { "id": "ruleset_1", "enabled": false, "path": "rules.json" }
+                    ]
+                }
+            }"#,
+            rulesets,
+        );
+        let dnr_id = reg.install_package(dnr_pkg).unwrap();
+        assert!(!reg.has_active_network_rules());
+        assert_eq!(
+            reg.evaluate_network_request(&tracker_ctx, false),
+            NetworkRuleOutcome::Allow
+        );
+
+        // Enabling static ruleset flips flag on and blocks request.
+        reg.handle_api_call(
+            &dnr_id,
+            "declarativeNetRequest.updateEnabledRulesets",
+            json!({ "enableRulesetIds": ["ruleset_1"] }),
+            false,
+        )
+        .unwrap();
+        assert!(reg.has_active_network_rules());
+        assert_eq!(
+            reg.evaluate_network_request(&tracker_ctx, false),
+            NetworkRuleOutcome::Block
+        );
+
+        // Disabling the extension flips flag back off.
+        reg.set_enabled(&dnr_id, false).unwrap();
+        assert!(!reg.has_active_network_rules());
+        assert_eq!(
+            reg.evaluate_network_request(&tracker_ctx, false),
+            NetworkRuleOutcome::Allow
+        );
+
+        // Re-enabling the extension restores active rules.
+        reg.set_enabled(&dnr_id, true).unwrap();
+        assert!(reg.has_active_network_rules());
+        assert_eq!(
+            reg.evaluate_network_request(&tracker_ctx, false),
+            NetworkRuleOutcome::Block
+        );
+
+        // Disabling the static ruleset turns flag off again.
+        reg.handle_api_call(
+            &dnr_id,
+            "declarativeNetRequest.updateEnabledRulesets",
+            json!({ "disableRulesetIds": ["ruleset_1"] }),
+            false,
+        )
+        .unwrap();
+        assert!(!reg.has_active_network_rules());
+
+        // 3. Adding and removing dynamic & session rules updates the flag cleanly.
+        reg.handle_api_call(
+            &dnr_id,
+            "declarativeNetRequest.updateDynamicRules",
+            json!({
+                "addRules": [{
+                    "id": 10,
+                    "priority": 1,
+                    "action": { "type": "block" },
+                    "condition": { "urlFilter": "tracker.example" }
+                }]
+            }),
+            false,
+        )
+        .unwrap();
+        assert!(reg.has_active_network_rules());
+        assert_eq!(
+            reg.evaluate_network_request(&tracker_ctx, false),
+            NetworkRuleOutcome::Block
+        );
+
+        reg.handle_api_call(
+            &dnr_id,
+            "declarativeNetRequest.updateDynamicRules",
+            json!({ "removeRuleIds": [10] }),
+            false,
+        )
+        .unwrap();
+        assert!(!reg.has_active_network_rules());
+
+        reg.handle_api_call(
+            &dnr_id,
+            "declarativeNetRequest.updateSessionRules",
+            json!({
+                "addRules": [{
+                    "id": 20,
+                    "priority": 1,
+                    "action": { "type": "block" },
+                    "condition": { "urlFilter": "tracker.example" }
+                }]
+            }),
+            false,
+        )
+        .unwrap();
+        assert!(reg.has_active_network_rules());
+
+        // Uninstalling extension with active rules flips flag back off.
+        reg.uninstall(&dnr_id).unwrap();
+        assert!(!reg.has_active_network_rules());
+        assert_eq!(
+            reg.evaluate_network_request(&tracker_ctx, false),
+            NetworkRuleOutcome::Allow
+        );
+
+        // 4. MV2 webRequest rules also activate the flag.
+        let mv2_pkg = make_mv3_package(
+            "mv2-ext",
+            r#"{
+                "manifest_version": 2,
+                "name": "MV2 Blocker",
+                "version": "1.0",
+                "permissions": ["webRequest", "webRequestBlocking", "<all_urls>"]
+            }"#,
+            BTreeMap::new(),
+        );
+        let mv2_id = reg.install_package(mv2_pkg).unwrap();
+        assert!(!reg.has_active_network_rules());
+
+        reg.register_web_request_rules(
+            &mv2_id,
+            vec![WebRequestRule {
+                id: 1,
+                priority: 1,
+                urls: vec!["*://tracker.example/*".to_string()],
+                types: vec![ResourceType::Script],
+                action: WebRequestBlockingResponse::Cancel,
+            }],
+        )
+        .unwrap();
+        assert!(reg.has_active_network_rules());
+        assert_eq!(
+            reg.evaluate_network_request(&tracker_ctx, false),
+            NetworkRuleOutcome::Block
+        );
+
+        reg.uninstall(&mv2_id).unwrap();
+        reg.uninstall(&plain_id).unwrap();
+        assert!(!reg.has_active_network_rules());
+    }
+}
+
