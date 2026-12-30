@@ -11,6 +11,7 @@ pub mod spec_network_storage;
 pub mod v0111_regressions;
 pub mod v0113_regressions;
 pub mod v0114_regressions;
+pub mod v0115_regressions;
 pub mod wasm_compliance;
 pub mod webgl_compliance;
 pub mod webgpu_compliance;

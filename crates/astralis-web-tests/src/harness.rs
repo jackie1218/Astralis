@@ -133,6 +133,7 @@ pub struct WebViewOptions {
     pub user_content_manager: Option<Rc<UserContentManager>>,
     pub delegate: Option<Rc<TestWebViewDelegate>>,
     pub clipboard_delegate: Option<Rc<dyn ClipboardDelegate>>,
+    pub hidpi_scale_factor: Option<f32>,
 }
 
 impl WebViewOptions {
@@ -144,6 +145,7 @@ impl WebViewOptions {
             user_content_manager: None,
             delegate: None,
             clipboard_delegate: None,
+            hidpi_scale_factor: None,
         }
     }
 
@@ -168,6 +170,12 @@ impl WebViewOptions {
     /// Attaches a custom [`ClipboardDelegate`] for deterministic headless clipboard testing.
     pub fn clipboard_delegate(mut self, clipboard_delegate: Rc<dyn ClipboardDelegate>) -> Self {
         self.clipboard_delegate = Some(clipboard_delegate);
+        self
+    }
+
+    /// Sets the initial HiDPI device-pixel-ratio scale factor for the [`WebView`].
+    pub fn hidpi_scale_factor(mut self, scale: f32) -> Self {
+        self.hidpi_scale_factor = Some(scale);
         self
     }
 }
@@ -292,6 +300,9 @@ impl SpecHarness {
         }
         if let Some(clipboard) = opts.clipboard_delegate {
             builder = builder.clipboard_delegate(clipboard);
+        }
+        if let Some(scale) = opts.hidpi_scale_factor {
+            builder = builder.hidpi_scale_factor(euclid::Scale::new(scale));
         }
 
         let webview = builder.build();
