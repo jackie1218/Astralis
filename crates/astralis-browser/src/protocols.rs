@@ -75,11 +75,20 @@ pub struct RpcContext {
     private_webviews: RwLock<HashSet<WebViewId>>,
     view_sources: RwLock<Vec<(String, ViewSourceDocument)>>,
     reader_docs: RwLock<Vec<(String, ReaderDocument)>>,
+    graphics_accel: RwLock<crate::drm::GraphicsAccelStatus>,
 }
 
 impl RpcContext {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn set_graphics_accel(&self, status: crate::drm::GraphicsAccelStatus) {
+        *self.graphics_accel.write() = status;
+    }
+
+    pub fn graphics_accel(&self) -> crate::drm::GraphicsAccelStatus {
+        self.graphics_accel.read().clone()
     }
 
     pub fn register_private_webview(&self, id: WebViewId) {
@@ -1470,6 +1479,18 @@ pub fn render_internal_page_with_ctx(
         "settings" => {
             let cache_stats = profile.cache.stats();
             let drm_status = crate::drm::detect_drm_status(profile.widevine_cdm_path().as_deref());
+            let graphics_accel = rpc_ctx.map(RpcContext::graphics_accel).unwrap_or_default();
+            let gl_details = if !graphics_accel.gl_vendor.is_empty()
+                || !graphics_accel.gl_version.is_empty()
+            {
+                format!(
+                    r#"<br><span class="muted">Vendor: {} · OpenGL: {}</span>"#,
+                    escape_html(&graphics_accel.gl_vendor),
+                    escape_html(&graphics_accel.gl_version),
+                )
+            } else {
+                String::new()
+            };
             (
                 "Settings — Astralis".to_string(),
                 format!(
@@ -1483,6 +1504,7 @@ pub fn render_internal_page_with_ctx(
   <div class="card"><h3>Passwords &amp; Passkeys</h3><p>{} logins · {} passkeys stored.<br><a href="astralis://passwords">View vault summary →</a></p></div>
   <div class="card"><h3>Extensions (MV2 / MV3)</h3><p>{} installed extensions.<br><a href="astralis://extensions">Inspect extensions →</a></p></div>
   <div class="card"><h3>Security &amp; Storage</h3><p>HTTPS mode: <code>{:?}</code><br>Encrypted cache: {} entries ({} bytes)<br><a href="astralis://security">Security dashboard →</a></p></div>
+  <div class="card"><h3>Graphics &amp; Hardware Acceleration</h3><p>Page rendering: <strong>{}</strong><br>GPU renderer: <code>{}</code>{gl_details}<br>Video acceleration: <strong>{}</strong></p></div>
   <div class="card"><h3>Media &amp; DRM</h3><p>Media backend: <code>{}</code><br>W3C EME ClearKey (<code>org.w3.clearkey</code>): <strong>{}</strong> · MSE: <strong>{}</strong><br>Widevine CDM (<code>com.widevine.alpha</code>): <strong>{}</strong><br><span class="muted">{}</span></p></div>
 </section>"#,
                     profile.list_bookmarks().len(),
@@ -1494,6 +1516,9 @@ pub fn render_internal_page_with_ctx(
                     profile.https_policy.mode(),
                     cache_stats.entry_count,
                     cache_stats.total_encrypted_bytes,
+                    escape_html(graphics_accel.page_rendering_label()),
+                    escape_html(&graphics_accel.gl_renderer),
+                    escape_html(graphics_accel.video_accel_label()),
                     escape_html(drm_status.media_backend_label()),
                     if drm_status.eme_clearkey_enabled {
                         "Enabled"
@@ -2591,8 +2616,21 @@ mod tests {
         let profile = BrowserProfile::new_ephemeral().unwrap();
         let html = render_internal_page(&profile, "settings", None, false);
         assert!(html.contains("Media &amp; DRM"));
+        assert!(html.contains("Graphics &amp; Hardware Acceleration"));
         assert!(html.contains("org.w3.clearkey"));
         assert!(html.contains("Not configured"));
+
+        let rpc_ctx = RpcContext::new();
+        rpc_ctx.set_graphics_accel(crate::drm::GraphicsAccelStatus::from_gl_info(
+            "AMD Radeon <RX 7900>".to_string(),
+            "AMD".to_string(),
+            "4.6 Core".to_string(),
+            true,
+        ));
+        let hw_html = render_internal_page_with_ctx(&profile, Some(&rpc_ctx), "settings", None, false);
+        assert!(hw_html.contains("Hardware GPU (WebRender)"));
+        assert!(hw_html.contains("AMD Radeon &lt;RX 7900&gt;"));
+        assert!(hw_html.contains("Vendor: AMD · OpenGL: 4.6 Core"));
     }
 
     #[test]

@@ -1,6 +1,6 @@
-# Media Playback, W3C EME & DRM Architecture
+# Media Playback, Hardware Acceleration, W3C EME & DRM Architecture
 
-This guide explains what HTML5 media and Digital Rights Management (DRM) capabilities Astralis supports today, how to enable audio/video playback via GStreamer, how Astralis's pluggable Widevine CDM readiness works, and the legal and architectural requirements for commercial Widevine streaming (Netflix, Disney+, Spotify, Prime Video, etc.).
+This guide explains what HTML5 media, hardware video/page rendering acceleration, and Digital Rights Management (DRM / EME) capabilities Astralis supports today, platform GStreamer dependencies, how Astralis's pluggable Widevine CDM readiness works, and the legal and architectural requirements for commercial Widevine streaming (Netflix, Disney+, Spotify, Prime Video, etc.).
 
 ---
 
@@ -8,36 +8,41 @@ This guide explains what HTML5 media and Digital Rights Management (DRM) capabil
 
 | Capability | Status | Details |
 | --- | --- | --- |
+| **HTML5 `<audio>` / `<video>` Playback** | **Enabled by default (`media-gstreamer`)** | Default builds enable Servo's GStreamer media backend (`media-gstreamer`) across Linux, macOS, and Windows with lazy initialization (zero startup cost until media APIs are used). |
+| **Hardware Page & Video Acceleration** | **Enabled by default (headed desktop)** | Headed rendering runs on the hardware GPU via WebRender (`EGL` on Linux Wayland/X11, Metal-backed Core OpenGL on macOS, ANGLE D3D11 on Windows) with zero CPU readback. Video playback enables zero-copy GL texture presentation (`media_glvideo_enabled = true` in headed single-process mode) plus modern Linux VA-API (`va`) / NVDEC, macOS VideoToolbox (`gstapplemedia`), and Windows D3D11/DXVA (`gstd3d11`) hardware decoding with automatic software fallback. Live GPU and video acceleration status is displayed in `astralis://settings` and the **Media, DRM & System** drawer. |
 | **W3C EME (`org.w3.clearkey`)** | **Supported** | Full `navigator.requestMediaKeySystemAccess`, `MediaKeySystemAccess`, `MediaKeys`, `MediaKeySession`, `MediaKeyStatusMap`, `MediaKeyMessageEvent`, `MediaEncryptedEvent`, and `HTMLMediaElement.setMediaKeys()` enabled by default (`dom_encrypted_media_enabled = true`). Supports `"keyids"`, `"cenc"`, and `"webm"` init data with JWK license updates. |
-| **W3C Media Capabilities (`navigator.mediaCapabilities`)** | **Supported** | `decodingInfo()` and `encodingInfo()` enabled by default (`dom_media_capabilities_enabled = true`), reporting honest codec support backed by Servo's active media backend. |
-| **HTML5 `<audio>` / `<video>` Playback** | **Opt-in (`--features media-gstreamer`)** | Default cross-platform builds compile Servo with `servo-media-dummy` to avoid heavy system GStreamer runtime dependencies. Building with `--features media-gstreamer` enables real GStreamer playback. |
+| **W3C Media Capabilities (`navigator.mediaCapabilities`)** | **Supported** | `decodingInfo()` and `encodingInfo()` enabled by default (`dom_media_capabilities_enabled = true`), reporting honest codec support backed by GStreamer. |
 | **W3C Media Source Extensions (MSE)** | **Not yet supported** | `window.MediaSource` and `SourceBuffer` (required by DASH/HLS adaptive streaming players such as Shaka Player, dash.js, and hls.js) are not yet implemented in Servo. |
 | **Google Widevine (`com.widevine.alpha`)** | **Not supported (honest `NotSupportedError`)** | Astralis NEVER bundles, auto-downloads, or spoofs a Widevine CDM. `requestMediaKeySystemAccess("com.widevine.alpha", ...)` honestly rejects with `DOMException("NotSupportedError")` per W3C EME §3.1. |
 
 ---
 
-## 2. Building with GStreamer Audio & Video Support
+## 2. GStreamer Dependencies & Runtime Notes
 
-To enable HTML5 `<audio>` / `<video>` decoding in Astralis, install GStreamer 1.22+ development libraries and codec plugins for your platform and build with `--features media-gstreamer`:
+Because `media-gstreamer` is enabled by default, building from source requires GStreamer 1.22+ development packages and plugins:
 
 ```bash
-# Ubuntu / Debian example
+# Ubuntu 24.04 / Debian build & runtime packages
 sudo apt-get install -y \
-  libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
-  libgstreamer-plugins-bad1.0-dev gstreamer1.0-plugins-base \
-  gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly \
-  gstreamer1.0-libav
+  libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgstreamer-plugins-bad1.0-dev \
+  gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
+  gstreamer1.0-plugins-ugly gstreamer1.0-libav gstreamer1.0-gl \
+  gstreamer1.0-nice gstreamer1.0-pulseaudio gstreamer1.0-alsa gstreamer1.0-pipewire \
+  gstreamer1.0-tools
 
-cargo build --release -p astralis-browser --features media-gstreamer
+cargo build --release -p astralis-browser
 ```
+
+- **Prebuilt releases**: The Linux AppImage bundles GStreamer runtime libraries, curated plugins (including `libgstopengl.so`, `libgstva.so`, and `libgstnvcodec.so`), and `gst-plugin-scanner`; the macOS `.tar.gz` bundles relocated & ad-hoc codesigned `lib/*.dylib` plugins (including VideoToolbox `libgstapplemedia.dylib`); and the Windows `.zip` bundles all required GStreamer runtime and plugin DLLs (including `gstd3d11.dll`) alongside `astralis.exe`. The lean Linux `.tar.gz` links against system GStreamer packages.
+- **Escape hatches**: Pass `--pref media_glvideo_enabled=false` to disable zero-copy GL video presentation, or set `ASTRALIS_DISABLE_GST_VA=1` on Linux to disable modern VA-API (`va`) decoders. GL video is automatically kept disabled in `--headless` and `--multiprocess` modes.
 
 ---
 
 ## 3. Pluggable Widevine CDM Readiness (Read-Only Detection)
 
-Astralis exposes a read-only Widevine CDM status inspector in both:
+Astralis exposes live GPU/video acceleration diagnostics and a read-only Widevine CDM status inspector in both:
 
-- **`astralis://settings`** (*Media & DRM* card)
+- **`astralis://settings`** (*Graphics & Hardware Acceleration* and *Media & DRM* cards)
 - **Side Drawer -> `Media, DRM & System`** (accessible from the `⋮` overflow menu or `Ctrl/Cmd+,`)
 
 Users or downstream packagers can point Astralis at a locally installed Widevine CDM library (`libwidevinecdm.so` on Linux, `libwidevinecdm.dylib` on macOS, `widevinecdm.dll` on Windows) in either of two ways:

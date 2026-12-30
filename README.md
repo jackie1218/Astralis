@@ -12,7 +12,7 @@ Astralis embeds Servo via the [`servo/`](servo/) git submodule pointing to [`jac
 
 - **Open, LLM-friendly contribution policy**: All anti-LLM / AI-forbidding policy gates and co-author lint restrictions have been removed from the fork so both human and AI-assisted contributors can hack on the browser and engine seamlessly.
 - **First-class in-process private browsing**: Our fork extends `libservo` with `WebViewBuilder::private(bool)`, `WebView::is_private()`, and `SiteDataManager::clear_private_data()`, enabling isolated normal and Incognito tabs inside the same browser session.
-- **Zero external `resources/` deployment**: Astralis compiles Servo with `bundled` enabled (baking default resources and FreeType into the binary) and keeps `media-gstreamer` opt-in so default cross-platform builds remain fast and lightweight.
+- **Zero external `resources/` deployment & built-in media**: Astralis compiles Servo with `bundled` (baking default resources and FreeType into the binary) and `media-gstreamer` enabled by default, with GPU-accelerated WebRender page rendering and hardware-accelerated video playback across Linux, macOS, and Windows.
 
 ---
 
@@ -29,7 +29,8 @@ Astralis embeds Servo via the [`servo/`](servo/) git submodule pointing to [`jac
 - **Manifest v2 & v3 WebExtensions ([`docs/EXTENSIONS.md`](docs/EXTENSIONS.md))**: Load unpacked directories, `.zip`/`.xpi`, and Chrome `.crx` (CRX2 & CRX3) packages via native file/folder pickers or CLI. Includes MV3 `declarativeNetRequest`, MV2 `webRequest`, dual `chrome.*`/`browser.*` callback & Promise JS shims, isolated per-extension storage, `web_accessible_resources` origin checks, and Incognito default-off gating.
 - **True Incognito Mode ([`docs/SECURITY.md`](docs/SECURITY.md))**: Per-tab/per-window private browsing backed by Servo's private storage/resource threads, zero persistent disk writes, ephemeral overlays for cookies/cache/HTTPS exceptions/permissions/extensions, instant purge on close, and unmistakable purple-tinted Incognito chrome.
 - **Defense-in-Depth Security ([`docs/SECURITY.md`](docs/SECURITY.md))**: HTTPS-First (default) and HTTPS-Only navigation upgrades, built-in zero-telemetry tracker & malware content blocker (Adblock + hosts rules), RFC 3492 IDN/Punycode homograph & embedded-credential URL guard, omnibox `javascript:` paste sanitization, and W3C Secure Context permission enforcement.
-- **Verified Auto-Updater ([`crates/astralis-updater`](crates/astralis-updater/))**: Discovers releases from GitHub Releases, compares SemVer tags, strictly verifies streaming SHA-256 digests against `SHA256SUMS.txt`, extracts archives with zip-slip protection, and atomically swaps binaries (and sibling Windows DLLs) with rollback.
+- **Hardware-Accelerated Rendering & GStreamer Media ([`docs/MEDIA_AND_DRM.md`](docs/MEDIA_AND_DRM.md))**: GPU-accelerated WebRender webpage compositing with zero CPU readback plus built-in GStreamer HTML5 `<audio>`/`<video>` playback, zero-copy GL video on Linux (with VA-API/NVDEC), macOS VideoToolbox decoding, Windows D3D11/DXVA decoding, and W3C EME ClearKey (`org.w3.clearkey`).
+- **Verified Auto-Updater ([`crates/astralis-updater`](crates/astralis-updater/))**: Discovers releases from GitHub Releases, compares SemVer tags, strictly verifies streaming SHA-256 digests against `SHA256SUMS.txt`, extracts archives with zip-slip protection, and atomically swaps binaries (including Windows sibling DLLs and macOS `lib/*.dylib` bundles) with rollback.
 
 ---
 
@@ -39,8 +40,9 @@ Astralis embeds Servo via the [`servo/`](servo/) git submodule pointing to [`jac
 
 Download the latest release from [GitHub Releases](https://github.com/jackie1218/Astralis/releases/latest) (all binaries are checksummed in `SHA256SUMS.txt`):
 
-- **Linux AppImage (`astralis-<tag>-linux-x86_64.AppImage`)**: Make executable and run directly (`chmod +x astralis-*.AppImage && ./astralis-*.AppImage`). Running `--update` or clicking **Download & Install Update** inside the AppImage automatically fetches, SHA-256-verifies, and atomically replaces the AppImage file in place. You can also build an AppImage locally with `scripts/package-appimage.sh target/release/astralis out/astralis-linux-x86_64.AppImage`.
-- **Linux / macOS archive (`.tar.gz`)** & **Windows portable bundle (`.zip`)**: Extract and launch `astralis` / `astralis.exe`.
+- **Linux AppImage (`astralis-<tag>-linux-x86_64.AppImage`)**: Self-contained with bundled GStreamer runtime & plugins (`libgstopengl.so`, `libgstva.so`, `libgstnvcodec.so`, codecs, WebRTC). Make executable and run directly (`chmod +x astralis-*.AppImage && ./astralis-*.AppImage`). Running `--update` or clicking **Download & Install Update** inside the AppImage automatically fetches, SHA-256-verifies, and atomically replaces the AppImage file in place. You can also build an AppImage locally with `scripts/package-appimage.sh target/release/astralis out/astralis-linux-x86_64.AppImage`.
+- **Linux `.tar.gz`**: Distro-linked lean binary using system GStreamer packages (`gstreamer1.0-plugins-{base,good,bad,ugly}`, `gstreamer1.0-libav`, `gstreamer1.0-gl`).
+- **macOS `.tar.gz`** & **Windows portable `.zip`**: Extract and launch `astralis` / `astralis.exe` (both bundle GStreamer runtime & hardware-decode plugins alongside the binary).
 
 ### 1. Clone with Submodule
 
@@ -57,7 +59,7 @@ git submodule update --init --depth 1
 
 ### 2. Install Platform Prerequisites
 
-Astralis requires **Rust >= 1.89.0** (stable recommended; Edition 2024) and **Python 3.11+**. GStreamer is **not** required unless you opt into `--features media-gstreamer`.
+Astralis requires **Rust >= 1.89.0** (stable recommended; Edition 2024), **Python 3.11+**, and **GStreamer 1.22+** (enabled by default via `media-gstreamer`).
 
 #### Linux (Ubuntu 24.04 / Debian)
 
@@ -68,6 +70,11 @@ sudo apt-get install -y \
   libdbus-1-dev libudev-dev libunwind-dev liblzma-dev \
   libfreetype6-dev libharfbuzz-dev libglib2.0-dev \
   libegl1-mesa-dev libgles2-mesa-dev libgl1-mesa-dri \
+  libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgstreamer-plugins-bad1.0-dev \
+  gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
+  gstreamer1.0-plugins-ugly gstreamer1.0-libav gstreamer1.0-gl \
+  gstreamer1.0-nice gstreamer1.0-pulseaudio gstreamer1.0-alsa gstreamer1.0-pipewire \
+  gstreamer1.0-tools \
   libx11-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
   libxmu-dev xorg-dev libxkbcommon-dev libxkbcommon-x11-dev \
   fonts-liberation fonts-dejavu-core
@@ -75,20 +82,27 @@ sudo apt-get install -y \
 
 #### macOS (Apple Silicon / Intel)
 
-Ensure Xcode Command Line Tools (`xcode-select --install`) and Homebrew are installed:
+Ensure Xcode Command Line Tools (`xcode-select --install`), Homebrew, and the official `GStreamer.framework` runtime + development `.pkg` installers (1.22+) are installed:
 
 ```bash
 brew install cmake pkg-config
+# After installing GStreamer.framework into /Library/Frameworks/GStreamer.framework/Versions/1.0:
+export PATH="/Library/Frameworks/GStreamer.framework/Versions/1.0/bin:$PATH"
+export PKG_CONFIG_PATH="/Library/Frameworks/GStreamer.framework/Versions/1.0/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+export DYLD_FALLBACK_LIBRARY_PATH="/Library/Frameworks/GStreamer.framework/Versions/1.0/lib${DYLD_FALLBACK_LIBRARY_PATH:+:$DYLD_FALLBACK_LIBRARY_PATH}"
 ```
 
 #### Windows (x86_64 MSVC)
 
-1. Install **Visual Studio 2022** with the *Desktop development with C++* workload, **Python 3.12**, and **LLVM 20.1** (providing `clang-cl.exe`, `lld-link.exe`, and `libclang.dll`).
+1. Install **Visual Studio 2022** with the *Desktop development with C++* workload, **Python 3.12**, **LLVM 20.1** (providing `clang-cl.exe`, `lld-link.exe`, and `libclang.dll`), and the official **GStreamer 1.22+ MSVC x86_64** runtime + development MSIs (e.g. under `C:\gst\gstreamer\1.0\msvc_x86_64`).
 2. Configure environment variables in PowerShell (short `CARGO_TARGET_DIR` avoids Windows `MAX_PATH` issues):
 
 ```powershell
+$gstRoot = "C:\gst\gstreamer\1.0\msvc_x86_64"
 $env:LIBCLANG_PATH = "C:\llvm\bin"
-$env:PATH = "C:\llvm\bin;$env:PATH"
+$env:GSTREAMER_1_0_ROOT_MSVC_X86_64 = $gstRoot
+$env:PKG_CONFIG_PATH = "$gstRoot\lib\pkgconfig"
+$env:PATH = "$gstRoot\bin;C:\llvm\bin;$env:PATH"
 $env:CARGO_TARGET_DIR = "C:\t"
 $env:PYTHON3 = "python"
 ```
@@ -96,7 +110,7 @@ $env:PYTHON3 = "python"
 ### 3. Build & Launch
 
 ```bash
-# Release build (recommended for fast rendering)
+# Release build (recommended for fast rendering; includes GStreamer media by default)
 cargo build --release -p astralis-browser
 
 # Launch Astralis (Linux / macOS)
@@ -107,22 +121,7 @@ cargo build --release -p astralis-browser
 ./target/release/astralis --incognito
 ```
 
-On Windows, copy ANGLE's `libEGL.dll` and `libGLESv2.dll` (built under `%CARGO_TARGET_DIR%\release\build\mozangle-*\out\`) next to `astralis.exe` before launching:
-
-```powershell
-$rel = "$env:CARGO_TARGET_DIR\release"
-Get-ChildItem "$rel\build" -Recurse -Include libEGL.dll,libGLESv2.dll |
-  Copy-Item -Destination $rel -Force
-& "$rel\astralis.exe"
-```
-
-#### Optional GStreamer Media Playback
-
-To compile with HTML5 `<audio>` / `<video>` GStreamer support, install your platform's GStreamer 1.22+ development libraries and build with:
-
-```bash
-cargo build --release -p astralis-browser --features media-gstreamer
-```
+On Windows, copy ANGLE's `libEGL.dll` and `libGLESv2.dll` (built under `%CARGO_TARGET_DIR%\release\build\mozangle-*\out\`) and the required GStreamer runtime & plugin DLLs next to `astralis.exe` before launching (see `.github/workflows/release.yml` for the automated bundling step).
 
 ---
 
@@ -192,7 +191,7 @@ Astralis supports Servo's WebDriver Classic and WPT runner CLI contract so `./se
 - [**Vault Format Specification (`.avault` v1)**](docs/VAULT_FORMAT.md) — Open cryptographic specification, Passkey COSE/CBOR layout, OS keyring schema, and browser import formats.
 - [**Security Architecture**](docs/SECURITY.md) — Threat model, HTTPS-First, URL guard, content blocker, permission boundaries, and Incognito guarantees.
 - [**WebExtension Engine (MV2 & MV3)**](docs/EXTENSIONS.md) — Supported manifests, JS APIs, DNR/webRequest rules, packaging formats, and incognito gating.
-- [**Media Playback, EME & DRM Guide**](docs/MEDIA_AND_DRM.md) — W3C EME ClearKey support, optional GStreamer playback, pluggable Widevine CDM readiness, and commercial DRM/MSE prerequisites.
+- [**Media Playback, EME & DRM Guide**](docs/MEDIA_AND_DRM.md) — Default GStreamer playback, GPU & hardware video acceleration, W3C EME ClearKey support, pluggable Widevine CDM readiness, and commercial DRM/MSE prerequisites.
 - [**Testing & WPT Guide**](docs/TESTING.md) — 3-tier test strategy (core crates, headless web-spec conformance suite, public browser test sites, and full WPT via `scripts/run-wpt.py`).
 
 ---

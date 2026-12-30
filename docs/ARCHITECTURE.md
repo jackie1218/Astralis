@@ -83,12 +83,12 @@ Astralis depends on `servo/components/servo` (`libservo`), `servo/components/all
 - [`.cargo/config.toml`](../.cargo/config.toml): Configures `lld-link.exe` and `clang-cl.exe` for Windows MSVC targets, `MACOSX_DEPLOYMENT_TARGET = "13.0"`, `SERVO_STYLE_THREAD_STACK_SIZE_KB = "8192"`, and `AARCH64_UNKNOWN_LINUX_GNU_JEMALLOC_SYS_WITH_LG_PAGE = "16"`.
 - [`Cargo.toml`](../Cargo.toml): Mirrors Servo's per-package profile optimizations (`servo-script` `codegen-units = 16` to avoid Windows >4 GiB `.rlib` link limits, `opt-level = 3` for `crypto-bigint`/`sha1`/`sha2` for fast WebCrypto in dev builds) and defines `checked-release`, `medium`, and `production` profiles.
 
-Default Cargo features on `astralis-browser` enable `default_web_features` (WebGL, WebGPU, WebXR, SubtleCrypto, Brotli compression streams, Clipboard, Geolocation), `bundled` (baked-in Servo resources + FreeType), `devtools`, `js_jit`, `multiprocess`, and `jemalloc` (plus `servo/no-wgl` on Windows for ANGLE EGL/GLESv2). `media-gstreamer` is kept opt-in so standard developer builds and cross-platform CI runs compile cleanly without heavy GStreamer SDK dependencies.
+Default Cargo features on `astralis-browser` enable `default_web_features` (WebGL, WebGPU, WebXR, SubtleCrypto, Brotli compression streams, Clipboard, Geolocation), `bundled` (baked-in Servo resources + FreeType), `devtools`, `js_jit`, `media-gstreamer` (GStreamer HTML5 audio/video & WebRTC media stack), `multiprocess`, and `jemalloc` (plus `servo/no-wgl` on Windows for ANGLE EGL/GLESv2).
 
-### Headed vs. Headless Rendering
+### Headed vs. Headless Rendering & Hardware Acceleration
 
-- **Headed Desktop Mode**: Creates a `winit 0.30` window and Servo `WindowRenderingContext`, derives an `OffscreenRenderingContext` (`offscreen_context(size)`), and shares its `glow` OpenGL context with `egui_glow 0.38`. Each frame, `egui` draws the tab strip, toolbar, and optional side-drawer, resizes the active `WebView` to the remaining viewport rectangle, calls `webview.paint()`, and blits Servo's framebuffer into `egui`'s background layer via `PaintCallback`.
-- **Headless Mode (`--headless` & `astralis-web-tests`)**: Uses Servo's pure-software `SoftwareRenderingContext` coupled with a `Mutex`/`Condvar` `EventLoopWaker` — requiring zero X11, Wayland, or hardware GPU drivers. Powers `--dump-dom`, `--screenshot`, `--webdriver`, and all automated conformance tests.
+- **Headed Desktop Mode**: Creates a `winit 0.30` window and hardware-accelerated Servo `WindowRenderingContext` (`EGL` on Linux Wayland/X11, Metal-backed Core OpenGL on macOS, ANGLE D3D11 on Windows), initializes GL-accelerated media playback (`Servo::initialize_gl_accelerated_media_for_window`) with `media_glvideo_enabled = true` in single-process mode, derives a GPU `OffscreenRenderingContext` (`offscreen_context(size)`), and shares its `glow` OpenGL context with `egui_glow 0.38`. Each frame, WebRender paints on GPU into the FBO, performs a GPU-to-GPU `glBlitFramebuffer` into the window surface with zero CPU readback, and composites `egui` chrome before swapping buffers. Live `GL_RENDERER`/`GL_VENDOR`/`GL_VERSION` and hardware video acceleration diagnostics are logged on startup and surfaced in `astralis://settings` and the System drawer.
+- **Headless Mode (`--headless` & `astralis-web-tests`)**: Uses Servo's pure-software `SoftwareRenderingContext` coupled with a `Mutex`/`Condvar` `EventLoopWaker` (keeping `media_glvideo_enabled = false`) — requiring zero X11, Wayland, or hardware GPU drivers while still exercising real GStreamer media capabilities. Powers `--dump-dom`, `--screenshot`, `--webdriver`, and all automated conformance tests.
 
 ### `WebViewDelegate` Interception Pipeline
 
@@ -179,7 +179,8 @@ sequenceDiagram
 
 | Platform | GitHub Actions Runner | Release Asset Filename | Packaged Contents |
 | --- | --- | --- | --- |
-| Linux x86_64 | `ubuntu-24.04` | `astralis-<TAG>-linux-x86_64.tar.gz` | `astralis`, `LICENSE`, `README.md` |
-| macOS arm64 | `macos-15` | `astralis-<TAG>-macos-aarch64.tar.gz` | `astralis`, `LICENSE`, `README.md` |
-| Windows x86_64 | `windows-2022` | `astralis-<TAG>-windows-x86_64.zip` | `astralis.exe`, `libEGL.dll`, `libGLESv2.dll`, MSVC CRT DLLs (if present), `LICENSE`, `README.md` |
+| Linux x86_64 | `ubuntu-24.04` | `astralis-<TAG>-linux-x86_64.tar.gz` | `astralis`, `LICENSE`, `README.md` (links system GStreamer) |
+| Linux x86_64 (AppImage) | `ubuntu-24.04` | `astralis-<TAG>-linux-x86_64.AppImage` | `astralis` + bundled GStreamer runtime, curated plugins (`libgstopengl.so`, `libgstva.so`, `libgstnvcodec.so`, codecs, WebRTC), `gst-plugin-scanner`, desktop metadata |
+| macOS arm64 | `macos-15` | `astralis-<TAG>-macos-aarch64.tar.gz` | `astralis`, ad-hoc codesigned `lib/*.dylib` (GStreamer runtime + plugins incl. `libgstapplemedia.dylib`), `LICENSE`, `README.md` |
+| Windows x86_64 | `windows-2022` | `astralis-<TAG>-windows-x86_64.zip` | `astralis.exe`, `libEGL.dll`, `libGLESv2.dll`, GStreamer runtime & plugin DLLs (incl. `gstd3d11.dll`), MSVC CRT DLLs (if present), `LICENSE`, `README.md` |
 | All Platforms | `publish-release` | `SHA256SUMS.txt` | GNU `sha256sum` manifest verified by `astralis-updater::verify::parse_sha256sums` |

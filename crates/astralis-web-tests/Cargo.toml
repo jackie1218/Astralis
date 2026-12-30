@@ -17,6 +17,7 @@ servo = { workspace = true, default-features = false, features = [
     "devtools",
     "geolocation",
     "js_jit",
+    "media-gstreamer",
     "multiprocess",
 ] }
 url = { workspace = true }

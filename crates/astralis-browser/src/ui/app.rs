@@ -219,7 +219,26 @@ impl AstralisApp {
             .make_current()
             .map_err(|err| anyhow!("failed to make WindowRenderingContext current: {err:?}"))?;
 
+        let gl_video_initialized = if self.cli.multiprocess {
+            false
+        } else {
+            servo::Servo::initialize_gl_accelerated_media_for_window(&window_rendering_context)
+        };
+
         let offscreen_ctx = Rc::new(window_rendering_context.offscreen_context(inner_size));
+        let (gl_renderer, gl_vendor, gl_version) = {
+            use glow::HasContext as _;
+            let gl = offscreen_ctx.glow_gl_api();
+            // SAFETY: `window_rendering_context.make_current()` succeeded above on this thread.
+            unsafe {
+                (
+                    gl.get_parameter_string(glow::RENDERER),
+                    gl.get_parameter_string(glow::VENDOR),
+                    gl.get_parameter_string(glow::VERSION),
+                )
+            }
+        };
+
         let egui_glow = EguiGlow::new(
             event_loop,
             offscreen_ctx.glow_gl_api(),
@@ -239,6 +258,31 @@ impl AstralisApp {
             false,
         )?;
 
+        let gl_video_active = cfg!(feature = "media-gstreamer")
+            && gl_video_initialized
+            && engine.default_preferences.media_glvideo_enabled;
+        let graphics_accel = crate::drm::GraphicsAccelStatus::from_gl_info(
+            gl_renderer,
+            gl_vendor,
+            gl_version,
+            gl_video_active,
+        );
+        info!(
+            "Graphics renderer: '{}' (vendor: '{}', GL: '{}', page_rendering: {}, video_accel: {})",
+            graphics_accel.gl_renderer,
+            graphics_accel.gl_vendor,
+            graphics_accel.gl_version,
+            graphics_accel.page_rendering_label(),
+            graphics_accel.video_accel_label(),
+        );
+        if !graphics_accel.hardware_rendering {
+            warn!(
+                "Software OpenGL rasterizer detected ('{}'); hardware GPU page rendering is inactive",
+                graphics_accel.gl_renderer
+            );
+        }
+        engine.set_graphics_accel_status(graphics_accel.clone());
+
         update_engine_geometry(&engine, &window);
 
         let webdriver = match self.cli.webdriver {
@@ -257,6 +301,7 @@ impl AstralisApp {
         );
 
         let mut chrome = BrowserChrome::new(&initial_url, &engine.profile);
+        chrome.set_graphics_accel_status(graphics_accel);
         chrome.set_event_loop_waker(self.waker.clone_box());
         if self.cli.allows_first_run_wizard() && !engine.profile.first_run_completed() {
             chrome.open_first_run_wizard(Arc::clone(&engine.profile), true);

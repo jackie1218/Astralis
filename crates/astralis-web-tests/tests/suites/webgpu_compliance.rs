@@ -931,5 +931,196 @@ pub fn run(harness: &SpecHarness) {
         Ok(())
     });
 
+    suite.run("occlusion_query_set_render_pass_readback", || {
+        let view = harness.load_html("<!DOCTYPE html><html><body></body></html>")?;
+
+        let res = harness.eval_async_json(
+            &view,
+            r#"
+            if (!navigator.gpu) {
+              return { available: false, reason: 'navigator.gpu is unavailable' };
+            }
+            const hasBegin = typeof GPURenderPassEncoder.prototype.beginOcclusionQuery === 'function';
+            const hasEnd = typeof GPURenderPassEncoder.prototype.endOcclusionQuery === 'function';
+            const adapter = await navigator.gpu.requestAdapter();
+            if (!adapter) {
+              return { available: false, hasBegin, hasEnd, reason: 'navigator.gpu.requestAdapter() returned null' };
+            }
+
+            const device = await adapter.requestDevice();
+            const uncapturedErrors = [];
+            device.addEventListener('uncapturederror', (ev) => {
+              uncapturedErrors.push(ev.error ? ev.error.message : String(ev));
+            });
+
+            device.pushErrorScope('validation');
+
+            const shaderCode = `
+              @vertex
+              fn vs_front(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+                var pos = array<vec2<f32>, 3>(
+                  vec2<f32>(-1.0, -1.0),
+                  vec2<f32>( 3.0, -1.0),
+                  vec2<f32>(-1.0,  3.0),
+                );
+                return vec4<f32>(pos[vid], 0.2, 1.0);
+              }
+
+              @vertex
+              fn vs_back(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+                var pos = array<vec2<f32>, 3>(
+                  vec2<f32>(-0.5, -0.5),
+                  vec2<f32>( 0.5, -0.5),
+                  vec2<f32>( 0.0,  0.5),
+                );
+                return vec4<f32>(pos[vid], 0.8, 1.0);
+              }
+
+              @fragment
+              fn fs_main() -> @location(0) vec4<f32> {
+                return vec4<f32>(1.0, 0.8, 0.1, 1.0);
+              }
+            `;
+
+            const module = device.createShaderModule({ code: shaderCode });
+            const depthStencil = {
+              format: 'depth24plus',
+              depthWriteEnabled: true,
+              depthCompare: 'less',
+            };
+            const pipeFront = device.createRenderPipeline({
+              layout: 'auto',
+              vertex: { module, entryPoint: 'vs_front' },
+              fragment: { module, entryPoint: 'fs_main', targets: [{ format: 'rgba8unorm' }] },
+              primitive: { topology: 'triangle-list' },
+              depthStencil,
+            });
+            const pipeBack = device.createRenderPipeline({
+              layout: 'auto',
+              vertex: { module, entryPoint: 'vs_back' },
+              fragment: { module, entryPoint: 'fs_main', targets: [{ format: 'rgba8unorm' }] },
+              primitive: { topology: 'triangle-list' },
+              depthStencil,
+            });
+
+            const colorTex = device.createTexture({
+              size: [32, 32, 1],
+              format: 'rgba8unorm',
+              usage: GPUTextureUsage.RENDER_ATTACHMENT,
+            });
+            const depthTex = device.createTexture({
+              size: [32, 32, 1],
+              format: 'depth24plus',
+              usage: GPUTextureUsage.RENDER_ATTACHMENT,
+            });
+            const querySet = device.createQuerySet({ type: 'occlusion', count: 2 });
+            const resolveBuf = device.createBuffer({
+              size: 16,
+              usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC,
+            });
+            const readbackBuf = device.createBuffer({
+              size: 16,
+              usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+            });
+
+            const encoder = device.createCommandEncoder();
+            const pass = encoder.beginRenderPass({
+              colorAttachments: [{
+                view: colorTex.createView(),
+                loadOp: 'clear',
+                clearValue: { r: 0, g: 0, b: 0, a: 1 },
+                storeOp: 'store',
+              }],
+              depthStencilAttachment: {
+                view: depthTex.createView(),
+                depthClearValue: 1.0,
+                depthLoadOp: 'clear',
+                depthStoreOp: 'store',
+              },
+              occlusionQuerySet: querySet,
+            });
+
+            // Query 0: fullscreen front triangle at z=0.2 (must pass depth test)
+            pass.setPipeline(pipeFront);
+            pass.beginOcclusionQuery(0);
+            pass.draw(3);
+            pass.endOcclusionQuery();
+
+            // Query 1: smaller back triangle at z=0.8 completely occluded by z=0.2
+            pass.setPipeline(pipeBack);
+            pass.beginOcclusionQuery(1);
+            pass.draw(3);
+            pass.endOcclusionQuery();
+
+            pass.end();
+
+            encoder.resolveQuerySet(querySet, 0, 2, resolveBuf, 0);
+            encoder.copyBufferToBuffer(resolveBuf, 0, readbackBuf, 0, 16);
+            device.queue.submit([encoder.finish()]);
+
+            await readbackBuf.mapAsync(GPUMapMode.READ);
+            const counts = Array.from(new BigUint64Array(readbackBuf.getMappedRange()), (v) => Number(v));
+            readbackBuf.unmap();
+
+            const validationErr = await device.popErrorScope();
+            readbackBuf.destroy();
+            resolveBuf.destroy();
+            querySet.destroy();
+            depthTex.destroy();
+            colorTex.destroy();
+            device.destroy();
+
+            return {
+              available: true,
+              hasBegin,
+              hasEnd,
+              validationError: validationErr ? validationErr.message : null,
+              uncapturedErrors,
+              query0: counts[0],
+              query1: counts[1],
+            };
+            "#,
+        )?;
+
+        if res["available"] != true {
+            // Even without a WebGPU adapter, IDL exposure can be checked if navigator.gpu exists.
+            if res["hasBegin"].is_boolean() {
+                assert_eq!(res["hasBegin"], true, "beginOcclusionQuery must exist on prototype");
+                assert_eq!(res["hasEnd"], true, "endOcclusionQuery must exist on prototype");
+            }
+            eprintln!(
+                "  [skip] WebGPU occlusion query unavailable: {}",
+                res["reason"].as_str().unwrap_or("unknown")
+            );
+            return Ok(());
+        }
+
+        assert_eq!(res["hasBegin"], true, "beginOcclusionQuery must exist on prototype");
+        assert_eq!(res["hasEnd"], true, "endOcclusionQuery must exist on prototype");
+        assert!(
+            res["validationError"].is_null(),
+            "Occlusion query validation error: {}",
+            res["validationError"]
+        );
+        let uncaptured = res["uncapturedErrors"]
+            .as_array()
+            .ok_or_else(|| format!("Expected uncapturedErrors array, got {res}"))?;
+        assert!(
+            uncaptured.is_empty(),
+            "Occlusion query uncaptured errors: {uncaptured:?}"
+        );
+        let q0 = res["query0"].as_u64().unwrap_or(0);
+        let q1 = res["query1"].as_u64().unwrap_or(u64::MAX);
+        assert!(
+            q0 > 0,
+            "Visible front draw occlusion query must pass (> 0 samples), got {q0}"
+        );
+        assert_eq!(
+            q1, 0,
+            "Fully occluded back draw occlusion query must report 0 passing samples, got {q1}"
+        );
+        Ok(())
+    });
+
     suite.finish();
 }

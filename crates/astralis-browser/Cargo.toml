@@ -22,6 +22,7 @@ default = [
     "bundled",
     "devtools",
     "js_jit",
+    "media-gstreamer",
     "multiprocess",
     "jemalloc",
 ]

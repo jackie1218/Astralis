@@ -1267,6 +1267,22 @@ impl BrowserEngine {
         if !explicit_scrollbar_css_pref {
             preferences.layout_css_scrollbar_styling_enabled = true;
         }
+        let explicit_glvideo_pref = cli.pref.iter().any(|raw| {
+            let key = raw
+                .split_once('=')
+                .map_or(raw.as_str(), |(k, _)| k)
+                .trim()
+                .replace(['.', '-'], "_");
+            key == "media_glvideo_enabled"
+        });
+        if !explicit_glvideo_pref {
+            preferences.media_glvideo_enabled = !is_headless && !opts.multiprocess;
+        }
+        // GL-accelerated video requires a headed single-process OpenGL context;
+        // raw EGLDisplay/EGLContext pointers must never cross multiprocess boundaries (Servo #24211).
+        if is_headless || opts.multiprocess {
+            preferences.media_glvideo_enabled = false;
+        }
 
         let rpc_ctx = Arc::new(RpcContext::new());
         let protocol_registry = build_protocol_registry(Arc::clone(&profile), Arc::clone(&rpc_ctx));
@@ -1395,6 +1411,17 @@ impl BrowserEngine {
         engine.restore_cookies_from_encrypted_store();
 
         Ok(engine)
+    }
+
+    /// Records runtime GPU renderer and hardware video acceleration diagnostics so both
+    /// `astralis://settings` and the System drawer report live graphics capabilities.
+    pub fn set_graphics_accel_status(&self, status: crate::drm::GraphicsAccelStatus) {
+        self.shared.rpc_ctx.set_graphics_accel(status);
+    }
+
+    /// Returns the recorded GPU rendering and hardware video acceleration diagnostics.
+    pub fn graphics_accel_status(&self) -> crate::drm::GraphicsAccelStatus {
+        self.shared.rpc_ctx.graphics_accel()
     }
 
     /// Rebuilds extension content scripts & stylesheets on both normal and private

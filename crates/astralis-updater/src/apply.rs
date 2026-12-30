@@ -472,7 +472,7 @@ fn apply_update_with_mode(
         .prefix(".astralis-update-staging-")
         .tempdir_in(install_dir)?;
 
-    let (swap_plan, updated_runtime_libs) = if verified.info.target.is_appimage() {
+    let (swap_plan, updated_runtime_libs, created_dirs) = if verified.info.target.is_appimage() {
         // Standalone AppImage bundles are directly executable files; stage a copy inside
         // `install_dir` for same-filesystem atomic replacement without extraction.
         let staged_appimage = staging_dir.path().join("astralis.AppImage");
@@ -486,6 +486,7 @@ fn apply_update_with_mode(
 
         (
             vec![(staged_appimage, target_exe.to_path_buf(), true)],
+            Vec::new(),
             Vec::new(),
         )
     } else {
@@ -508,7 +509,7 @@ fn apply_update_with_mode(
         {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&staged_exe, fs::Permissions::from_mode(0o755))?;
-            for lib in &staged_runtime_libs {
+            for (lib, _) in &staged_runtime_libs {
                 if fs::symlink_metadata(lib)
                     .map(|m| m.file_type().is_file())
                     .unwrap_or(false)
@@ -518,23 +519,39 @@ fn apply_update_with_mode(
             }
         }
 
+        // Ensure sibling `lib/` directory exists safely (never following a symlink) if needed.
+        let mut created_dirs = Vec::new();
+        if staged_runtime_libs
+            .iter()
+            .any(|(_, rel)| rel.parent().is_some_and(|p| !p.as_os_str().is_empty()))
+            && ensure_safe_install_subdir(install_dir, "lib", target_exe)?
+        {
+            created_dirs.push(install_dir.join("lib"));
+        }
+
         // Build swap plan: runtime libraries first, then the main executable.
         let mut swap_plan: Vec<(PathBuf, PathBuf, bool)> =
             Vec::with_capacity(staged_runtime_libs.len() + 1);
         let mut updated_runtime_libs = Vec::with_capacity(staged_runtime_libs.len());
 
-        for staged_lib in staged_runtime_libs {
-            if let Some(lib_name) = staged_lib.file_name() {
-                let dest_lib = install_dir.join(lib_name);
-                updated_runtime_libs.push(dest_lib.clone());
-                swap_plan.push((staged_lib, dest_lib, false));
-            }
+        for (staged_lib, rel_dest) in staged_runtime_libs {
+            let dest_lib = install_dir.join(rel_dest);
+            updated_runtime_libs.push(dest_lib.clone());
+            swap_plan.push((staged_lib, dest_lib, false));
         }
         swap_plan.push((staged_exe, target_exe.to_path_buf(), true));
-        (swap_plan, updated_runtime_libs)
+        (swap_plan, updated_runtime_libs, created_dirs)
     };
 
-    let backup_exe = execute_swap_plan(&swap_plan, staging_dir.path(), mode, target_exe)?;
+    let backup_exe = match execute_swap_plan(&swap_plan, staging_dir.path(), mode, target_exe) {
+        Ok(backup) => backup,
+        Err(err) => {
+            for dir in created_dirs.iter().rev() {
+                let _ = fs::remove_dir(dir);
+            }
+            return Err(err);
+        }
+    };
 
     Ok(AppliedUpdate {
         version: verified.info.version.clone(),
@@ -542,6 +559,33 @@ fn apply_update_with_mode(
         backup_exe,
         updated_runtime_libs,
     })
+}
+
+fn ensure_safe_install_subdir(
+    install_dir: &Path,
+    subdir_name: &str,
+    target_exe: &Path,
+) -> Result<bool> {
+    validate_single_filename(subdir_name)?;
+    let subdir = install_dir.join(subdir_name);
+    match fs::symlink_metadata(&subdir) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(UpdaterError::PathTraversal {
+            path: subdir.display().to_string(),
+        }),
+        Ok(meta) if meta.file_type().is_dir() => Ok(false),
+        Ok(_) => Err(UpdaterError::ApplyFailed {
+            target: target_exe.display().to_string(),
+            reason: format!(
+                "expected '{}' to be a directory for runtime libraries",
+                subdir.display()
+            ),
+        }),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir(&subdir)?;
+            Ok(true)
+        }
+        Err(err) => Err(UpdaterError::Io(err)),
+    }
 }
 
 struct SwappedRecord {
@@ -589,16 +633,30 @@ fn swap_single_entry(
     idx: usize,
     mode: SwapMode,
 ) -> io::Result<Option<PathBuf>> {
+    let dest_exists = match fs::symlink_metadata(dest) {
+        Ok(meta) => {
+            if meta.file_type().is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::IsADirectory,
+                    format!("destination {} is a directory", dest.display()),
+                ));
+            }
+            if meta.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("destination {} is a symlink", dest.display()),
+                ));
+            }
+            true
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+        Err(err) => return Err(err),
+    };
+
     match mode {
         SwapMode::AtomicUnix => {
             // Save a hard-link backup inside staging_root so rollback can atomically restore `dest`.
-            let backup = if dest.exists() {
-                if dest.is_dir() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::IsADirectory,
-                        format!("destination {} is a directory", dest.display()),
-                    ));
-                }
+            let backup = if dest_exists {
                 let backup_path = staging_root.join(format!(".rollback-{idx}"));
                 if fs::hard_link(dest, &backup_path).is_ok() {
                     Some(backup_path)
@@ -614,15 +672,9 @@ fn swap_single_entry(
             fs::rename(staged, dest).map(|()| backup)
         }
         SwapMode::RenameToOld => {
-            let backup = if dest.exists() {
-                if dest.is_dir() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::IsADirectory,
-                        format!("destination {} is a directory", dest.display()),
-                    ));
-                }
+            let backup = if dest_exists {
                 let old_path = old_backup_path(dest);
-                if old_path.exists() {
+                if fs::symlink_metadata(&old_path).is_ok() {
                     let _ = fs::remove_file(&old_path);
                 }
                 fs::rename(dest, &old_path)?;
@@ -675,7 +727,7 @@ pub fn old_backup_path(path: &Path) -> PathBuf {
 }
 
 /// Removes leftover `.old` backup files (the previous executable and any sibling runtime library `.old`
-/// backups) on the next launch after a Windows-style update swap.
+/// backups, including under `lib/`) on the next launch after a Windows-style update swap.
 ///
 /// Returns the list of removed `.old` paths. Succeeds with an empty list if no `.old` files exist.
 pub fn cleanup_old_binary(current_exe: &Path) -> Result<Vec<PathBuf>> {
@@ -691,26 +743,36 @@ pub fn cleanup_old_binary(current_exe: &Path) -> Result<Vec<PathBuf>> {
         _ => Path::new("."),
     };
 
-    if install_dir.is_dir() {
-        for entry in fs::read_dir(install_dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            if removed.contains(&path) {
-                continue;
-            }
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if let Some(original_name) = name.strip_suffix(".old")
-                && is_runtime_library(original_name)
-                && remove_if_exists(&path)?
-            {
-                removed.push(path);
-            }
-        }
+    cleanup_old_runtime_libs_in_dir(install_dir, &mut removed)?;
+    let lib_dir = install_dir.join("lib");
+    if fs::symlink_metadata(&lib_dir).is_ok_and(|m| m.file_type().is_dir()) {
+        cleanup_old_runtime_libs_in_dir(&lib_dir, &mut removed)?;
     }
 
     Ok(removed)
+}
+
+fn cleanup_old_runtime_libs_in_dir(dir: &Path, removed: &mut Vec<PathBuf>) -> Result<()> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if removed.contains(&path) {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if let Some(original_name) = name.strip_suffix(".old")
+            && is_runtime_library(original_name)
+            && remove_if_exists(&path)?
+        {
+            removed.push(path);
+        }
+    }
+    Ok(())
 }
 
 fn remove_if_exists(path: &Path) -> Result<bool> {
@@ -737,7 +799,12 @@ fn locate_binary(extracted_files: &[PathBuf], expected_name: &str) -> Option<Pat
     candidates.first().map(|p| (*p).clone())
 }
 
-fn locate_sibling_runtime_libs(staged_exe: &Path) -> Result<Vec<PathBuf>> {
+/// Locates sibling runtime shared libraries both directly next to `staged_exe` (e.g. Windows
+/// `*.dll`) and inside a sibling `lib/` directory (e.g. macOS GStreamer `lib/*.dylib`).
+///
+/// Returns `(staged_file_path, relative_dest_path)` pairs sorted deterministically.
+/// Rejects symlinks at `lib/` or on any runtime library entry to prevent symlink traversal.
+fn locate_sibling_runtime_libs(staged_exe: &Path) -> Result<Vec<(PathBuf, PathBuf)>> {
     let Some(dir) = staged_exe.parent() else {
         return Ok(Vec::new());
     };
@@ -750,18 +817,63 @@ fn locate_sibling_runtime_libs(staged_exe: &Path) -> Result<Vec<PathBuf>> {
             continue;
         }
         let meta = fs::symlink_metadata(&path)?;
-        if !meta.file_type().is_file() && !meta.file_type().is_symlink() {
-            continue;
-        }
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
+        if meta.file_type().is_symlink() {
+            if name == "lib" || is_runtime_library(name) {
+                return Err(UpdaterError::PathTraversal {
+                    path: path.display().to_string(),
+                });
+            }
+            continue;
+        }
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        validate_single_filename(name)?;
         if is_runtime_library(name) {
-            libs.push(path);
+            let rel = PathBuf::from(name);
+            libs.push((path, rel));
         }
     }
 
-    libs.sort();
+    let staged_lib_dir = dir.join("lib");
+    match fs::symlink_metadata(&staged_lib_dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(UpdaterError::PathTraversal {
+                path: staged_lib_dir.display().to_string(),
+            });
+        }
+        Ok(meta) if meta.file_type().is_dir() => {
+            for entry in fs::read_dir(&staged_lib_dir)? {
+                let entry = entry?;
+                let path = entry.path();
+                let entry_meta = fs::symlink_metadata(&path)?;
+                if entry_meta.file_type().is_symlink() {
+                    return Err(UpdaterError::PathTraversal {
+                        path: path.display().to_string(),
+                    });
+                }
+                if !entry_meta.file_type().is_file() {
+                    continue;
+                }
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                validate_single_filename(name)?;
+                if is_runtime_library(name) {
+                    let rel = PathBuf::from("lib").join(name);
+                    libs.push((path, rel));
+                }
+            }
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(UpdaterError::Io(err)),
+    }
+
+    libs.sort_by(|a, b| a.1.cmp(&b.1));
     Ok(libs)
 }
 
@@ -1266,5 +1378,161 @@ mod tests {
             let mode = fs::metadata(&target_appimage).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o755);
         }
+    }
+
+    fn make_tar_gz_with_entries(entries: &[(&str, &[u8], u32)]) -> Vec<u8> {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        {
+            let mut builder = tar::Builder::new(&mut encoder);
+            for &(path, contents, mode) in entries {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(contents.len() as u64);
+                header.set_mode(mode);
+                header.set_entry_type(tar::EntryType::Regular);
+                header.set_cksum();
+                builder.append_data(&mut header, path, contents).unwrap();
+            }
+            builder.finish().unwrap();
+        }
+        encoder.finish().unwrap()
+    }
+
+    fn make_verified_macos_update(tmp: &Path, archive_bytes: &[u8]) -> VerifiedUpdate {
+        let archive_path = tmp.join("astralis-v0.2.0-macos-aarch64.tar.gz");
+        fs::write(&archive_path, archive_bytes).unwrap();
+        let sha256 = compute_sha256_bytes(archive_bytes);
+
+        VerifiedUpdate {
+            info: UpdateInfo {
+                version: semver::Version::new(0, 2, 0),
+                tag_name: "v0.2.0".to_string(),
+                release_name: None,
+                release_notes: None,
+                html_url: String::new(),
+                published_at: None,
+                prerelease: false,
+                target: PlatformTarget::MacosAarch64,
+                asset: ReleaseAsset {
+                    name: "astralis-v0.2.0-macos-aarch64.tar.gz".to_string(),
+                    browser_download_url: String::new(),
+                    size: archive_bytes.len() as u64,
+                    content_type: None,
+                },
+                checksums_asset: ReleaseAsset {
+                    name: SHA256SUMS_ASSET_NAME.to_string(),
+                    browser_download_url: String::new(),
+                    size: 0,
+                    content_type: None,
+                },
+            },
+            archive_path,
+            checksums_path: tmp.join(SHA256SUMS_ASSET_NAME),
+            sha256,
+        }
+    }
+
+    #[test]
+    fn macos_tar_gz_swaps_lib_dylibs_atomically_and_rolls_back_on_error() {
+        let tmp = tempdir().unwrap();
+        let install_dir = tmp.path().join("install");
+        let lib_dir = install_dir.join("lib");
+        fs::create_dir_all(&lib_dir).unwrap();
+
+        let target_exe = install_dir.join("astralis");
+        let existing_gst = lib_dir.join("libgstreamer-1.0.0.dylib");
+        fs::write(&target_exe, b"old-macos-bin-v0.1.0").unwrap();
+        fs::write(&existing_gst, b"old-gst-dylib-v0.1.0").unwrap();
+
+        let tar_bytes = make_tar_gz_with_entries(&[
+            ("astralis", b"new-macos-bin-v0.2.0", 0o755),
+            ("lib/libgstreamer-1.0.0.dylib", b"new-gst-dylib-v0.2.0", 0o644),
+            ("lib/libgstapplemedia.dylib", b"new-vt-plugin-v0.2.0", 0o644),
+            ("LICENSE", b"GPL-3.0", 0o644),
+        ]);
+        let verified = make_verified_macos_update(tmp.path(), &tar_bytes);
+
+        let applied = apply_update_with_mode(&verified, &target_exe, SwapMode::AtomicUnix).unwrap();
+        assert_eq!(applied.version, semver::Version::new(0, 2, 0));
+        assert_eq!(applied.target_exe, target_exe);
+        assert_eq!(
+            applied.updated_runtime_libs,
+            vec![
+                lib_dir.join("libgstapplemedia.dylib"),
+                lib_dir.join("libgstreamer-1.0.0.dylib"),
+            ]
+        );
+        assert_eq!(fs::read(&target_exe).unwrap(), b"new-macos-bin-v0.2.0");
+        assert_eq!(fs::read(&existing_gst).unwrap(), b"new-gst-dylib-v0.2.0");
+        assert_eq!(
+            fs::read(lib_dir.join("libgstapplemedia.dylib")).unwrap(),
+            b"new-vt-plugin-v0.2.0"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let bin_mode = fs::metadata(&target_exe).unwrap().permissions().mode() & 0o777;
+            let lib_mode = fs::metadata(&existing_gst).unwrap().permissions().mode() & 0o777;
+            assert_eq!(bin_mode, 0o755);
+            assert_eq!(lib_mode, 0o755);
+        }
+
+        // Now verify atomic rollback restores existing `lib/*.dylib` and deletes newly added ones
+        // when the final executable swap fails (simulated with a blocking directory at target_exe).
+        let rb_dir = tmp.path().join("rollback_install");
+        let rb_lib_dir = rb_dir.join("lib");
+        fs::create_dir_all(&rb_lib_dir).unwrap();
+        let rb_existing_gst = rb_lib_dir.join("libgstreamer-1.0.0.dylib");
+        fs::write(&rb_existing_gst, b"original-gst-dylib").unwrap();
+
+        let blocking_exe = rb_dir.join("astralis");
+        fs::create_dir_all(&blocking_exe).unwrap();
+        fs::write(blocking_exe.join("sentinel"), b"keep").unwrap();
+
+        let err = apply_update_with_mode(&verified, &blocking_exe, SwapMode::AtomicUnix)
+            .unwrap_err();
+        assert!(matches!(err, UpdaterError::ApplyFailed { .. }));
+        assert_eq!(fs::read(&rb_existing_gst).unwrap(), b"original-gst-dylib");
+        assert!(!rb_lib_dir.join("libgstapplemedia.dylib").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinks_in_lib_directory_during_apply() {
+        let tmp = tempdir().unwrap();
+        let install_dir = tmp.path().join("install");
+        fs::create_dir_all(&install_dir).unwrap();
+        let target_exe = install_dir.join("astralis");
+        fs::write(&target_exe, b"original-bin").unwrap();
+
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        {
+            let mut builder = tar::Builder::new(&mut encoder);
+            let mut bin_hdr = tar::Header::new_gnu();
+            let bin_data = b"new-bin";
+            bin_hdr.set_size(bin_data.len() as u64);
+            bin_hdr.set_mode(0o755);
+            bin_hdr.set_entry_type(tar::EntryType::Regular);
+            bin_hdr.set_cksum();
+            builder
+                .append_data(&mut bin_hdr, "astralis", &bin_data[..])
+                .unwrap();
+
+            let mut sym_hdr = tar::Header::new_gnu();
+            sym_hdr.set_size(0);
+            sym_hdr.set_mode(0o777);
+            sym_hdr.set_entry_type(tar::EntryType::Symlink);
+            builder
+                .append_link(&mut sym_hdr, "lib/libevil.dylib", "../astralis")
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        let evil_tar = encoder.finish().unwrap();
+        let verified = make_verified_macos_update(tmp.path(), &evil_tar);
+
+        let err = apply_update_with_mode(&verified, &target_exe, SwapMode::AtomicUnix).unwrap_err();
+        assert!(matches!(err, UpdaterError::PathTraversal { .. }));
+        assert_eq!(fs::read(&target_exe).unwrap(), b"original-bin");
+        assert!(!install_dir.join("lib").exists());
     }
 }

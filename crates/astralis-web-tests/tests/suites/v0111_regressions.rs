@@ -437,7 +437,7 @@ pub fn run(harness: &SpecHarness) {
             ),
         )?;
 
-        let (blob_info, blob_bytes, blob_fin) = wait_for_completed_download(&harness, &delegate)?;
+        let (blob_info, blob_bytes, blob_fin) = wait_for_completed_download(harness, &delegate)?;
         harness.spin_for(Duration::from_millis(120));
 
         assert_eq!(
@@ -481,7 +481,7 @@ pub fn run(harness: &SpecHarness) {
             "document.getElementById('metrics-link').click(); true",
         )?;
 
-        let (cd_info, cd_bytes, cd_fin) = wait_for_completed_download(&harness, &delegate)?;
+        let (cd_info, cd_bytes, cd_fin) = wait_for_completed_download(harness, &delegate)?;
         harness.spin_for(Duration::from_millis(120));
 
         assert_eq!(
@@ -549,7 +549,7 @@ pub fn run(harness: &SpecHarness) {
             "Direct navigation to application/json must render Servo's json-viewer with #raw-view"
         );
 
-        let snap = eval_json_string_payload(&harness, &json_view, &save_page_script)?;
+        let snap = eval_json_string_payload(harness, &json_view, &save_page_script)?;
         assert_eq!(
             snap["isRawDownload"], true,
             "Save Page As on application/json must report isRawDownload == true, got {snap}"
@@ -572,7 +572,7 @@ pub fn run(harness: &SpecHarness) {
         let html_view = harness.load_html(
             "<!DOCTYPE html><html><head><title>Plain HTML</title></head><body><p>Hello</p></body></html>",
         )?;
-        let html_snap = eval_json_string_payload(&harness, &html_view, &save_page_script)?;
+        let html_snap = eval_json_string_payload(harness, &html_view, &save_page_script)?;
         assert_eq!(html_snap["isRawDownload"], false);
         assert_eq!(html_snap["extension"], "html");
         assert!(
@@ -784,7 +784,7 @@ pub fn run(harness: &SpecHarness) {
 </html>"#,
         );
 
-        let ucm = autofill.observer_user_content_manager(&harness);
+        let ucm = autofill.observer_user_content_manager(harness);
         let (view, _del) =
             harness.open_webview(WebViewOptions::new(page_url).user_content_manager(ucm))?;
 
@@ -795,7 +795,7 @@ pub fn run(harness: &SpecHarness) {
         assert!(observer_active, "autofill observer UserScript must be active");
 
         let probe_initial =
-            eval_json_string_payload(&harness, &view, &autofill.build_probe_script(false))?;
+            eval_json_string_payload(harness, &view, &autofill.build_probe_script(false))?;
         assert_eq!(probe_initial["formMode"], "login");
         assert_eq!(probe_initial["hasUsername"], true);
         assert_eq!(probe_initial["hasPassword"], true);
@@ -804,7 +804,7 @@ pub fn run(harness: &SpecHarness) {
         // Focusing password field reports focusedKind == "password" and a valid CSS bounding box.
         harness.eval_js(&view, "document.getElementById('pw').focus(); true")?;
         let probe_focused =
-            eval_json_string_payload(&harness, &view, &autofill.build_probe_script(false))?;
+            eval_json_string_payload(harness, &view, &autofill.build_probe_script(false))?;
         assert_eq!(probe_focused["focusedKind"], "password");
         assert!(
             probe_focused["focusedRectCss"]["width"].as_f64().unwrap_or(0.0) >= 200.0,
@@ -813,7 +813,7 @@ pub fn run(harness: &SpecHarness) {
 
         // Fill credentials and verify DOM values + dispatched input/change events.
         let fill_outcome = eval_json_string_payload(
-            &harness,
+            harness,
             &view,
             &autofill.build_fill_script("alice@astralis.test", "S3cr3t!Pass", "auto"),
         )?;
@@ -842,19 +842,19 @@ pub fn run(harness: &SpecHarness) {
             "document.getElementById('login-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })); true",
         )?;
         let no_drain =
-            eval_json_string_payload(&harness, &view, &autofill.build_probe_script(false))?;
+            eval_json_string_payload(harness, &view, &autofill.build_probe_script(false))?;
         assert!(
             no_drain["pendingSubmit"].is_null(),
             "probe(false) must NOT drain submitted credentials"
         );
         let drained =
-            eval_json_string_payload(&harness, &view, &autofill.build_probe_script(true))?;
+            eval_json_string_payload(harness, &view, &autofill.build_probe_script(true))?;
         assert_eq!(drained["pendingSubmit"]["username"], "alice@astralis.test");
         assert_eq!(drained["pendingSubmit"]["password"], "S3cr3t!Pass");
         assert_eq!(drained["pendingSubmit"]["step"], "login");
 
         let drained_again =
-            eval_json_string_payload(&harness, &view, &autofill.build_probe_script(true))?;
+            eval_json_string_payload(harness, &view, &autofill.build_probe_script(true))?;
         assert!(
             drained_again["pendingSubmit"].is_null(),
             "pendingSubmit must be cleared after draining once"
@@ -913,12 +913,12 @@ pub fn run(harness: &SpecHarness) {
 </html>"#,
         );
 
-        let ucm = autofill.observer_user_content_manager(&harness);
+        let ucm = autofill.observer_user_content_manager(harness);
         let (view, _del) =
             harness.open_webview(WebViewOptions::new(page_url).user_content_manager(ucm))?;
 
         let fill_res = eval_json_string_payload(
-            &harness,
+            harness,
             &view,
             &autofill.build_fill_script("react.user@example.com", "ReactControlled#99", "auto"),
         )?;
@@ -971,13 +971,13 @@ pub fn run(harness: &SpecHarness) {
 </html>"#,
         );
         {
-            let ucm = autofill.observer_user_content_manager(&harness);
+            let ucm = autofill.observer_user_content_manager(harness);
             let (view, _del) =
                 harness.open_webview(WebViewOptions::new(shadow_url).user_content_manager(ucm))?;
 
             harness.eval_js(&view, "window.__su.focus(); true")?;
             let probe =
-                eval_json_string_payload(&harness, &view, &autofill.build_probe_script(false))?;
+                eval_json_string_payload(harness, &view, &autofill.build_probe_script(false))?;
             assert_eq!(probe["formMode"], "login");
             assert_eq!(probe["hasUsername"], true);
             assert_eq!(probe["hasPassword"], true);
@@ -987,7 +987,7 @@ pub fn run(harness: &SpecHarness) {
             );
 
             let fill = eval_json_string_payload(
-                &harness,
+                harness,
                 &view,
                 &autofill.build_fill_script("shadow@hbo.test", "ShadowPass!77", "auto"),
             )?;
@@ -1029,18 +1029,18 @@ pub fn run(harness: &SpecHarness) {
 </html>"#,
         );
         {
-            let ucm = autofill.observer_user_content_manager(&harness);
+            let ucm = autofill.observer_user_content_manager(harness);
             let (view, _del) =
                 harness.open_webview(WebViewOptions::new(two_step_url).user_content_manager(ucm))?;
 
             let step1_probe =
-                eval_json_string_payload(&harness, &view, &autofill.build_probe_script(false))?;
+                eval_json_string_payload(harness, &view, &autofill.build_probe_script(false))?;
             assert_eq!(step1_probe["formMode"], "username-step");
             assert_eq!(step1_probe["hasUsername"], true);
             assert_eq!(step1_probe["hasPassword"], false);
 
             let step1_fill = eval_json_string_payload(
-                &harness,
+                harness,
                 &view,
                 &autofill.build_fill_script("twostep@astralis.test", "Step2Secret!42", "auto"),
             )?;
@@ -1057,7 +1057,7 @@ pub fn run(harness: &SpecHarness) {
             harness.eval_js(&view, "document.getElementById('next-btn').click(); true")?;
 
             let step2_probe =
-                eval_json_string_payload(&harness, &view, &autofill.build_probe_script(true))?;
+                eval_json_string_payload(harness, &view, &autofill.build_probe_script(true))?;
             assert_eq!(step2_probe["formMode"], "password-step");
             assert_eq!(step2_probe["hasUsername"], false);
             assert_eq!(step2_probe["hasPassword"], true);
@@ -1068,7 +1068,7 @@ pub fn run(harness: &SpecHarness) {
             assert_eq!(step2_probe["pendingSubmit"]["step"], "username-step");
 
             let step2_fill = eval_json_string_payload(
-                &harness,
+                harness,
                 &view,
                 &autofill.build_fill_script("twostep@astralis.test", "Step2Secret!42", "auto"),
             )?;
@@ -1101,18 +1101,18 @@ pub fn run(harness: &SpecHarness) {
 </html>"#,
         );
         {
-            let ucm = autofill.observer_user_content_manager(&harness);
+            let ucm = autofill.observer_user_content_manager(harness);
             let (view, _del) =
                 harness.open_webview(WebViewOptions::new(reject_url).user_content_manager(ucm))?;
 
             let probe =
-                eval_json_string_payload(&harness, &view, &autofill.build_probe_script(false))?;
+                eval_json_string_payload(harness, &view, &autofill.build_probe_script(false))?;
             assert_eq!(probe["formMode"], "none", "non-login/hidden page must classify as none: {probe}");
             assert_eq!(probe["hasUsername"], false);
             assert_eq!(probe["hasPassword"], false);
 
             let fill = eval_json_string_payload(
-                &harness,
+                harness,
                 &view,
                 &autofill.build_fill_script("victim@example.com", "TopSecret!", "auto"),
             )?;
@@ -1152,7 +1152,7 @@ pub fn run(harness: &SpecHarness) {
                 .to_vec(),
         );
         {
-            let ucm = autofill.observer_user_content_manager(&harness);
+            let ucm = autofill.observer_user_content_manager(harness);
             let (view, _del) = harness
                 .open_webview(WebViewOptions::new(strict_csp_url).user_content_manager(ucm))?;
 
@@ -1182,10 +1182,10 @@ pub fn run(harness: &SpecHarness) {
             )?;
 
             let probe =
-                eval_json_string_payload(&harness, &view, &autofill.build_probe_script(false))?;
+                eval_json_string_payload(harness, &view, &autofill.build_probe_script(false))?;
             assert_eq!(probe["formMode"], "login");
             let fill = eval_json_string_payload(
-                &harness,
+                harness,
                 &view,
                 &autofill.build_fill_script("csp@astralis.test", "CspSafe#123", "auto"),
             )?;
@@ -1302,7 +1302,7 @@ pub fn run(harness: &SpecHarness) {
             let cy = (rect_json["y"].as_f64().unwrap() + rect_json["h"].as_f64().unwrap() * 0.5)
                 as f32;
 
-            let before_img = flush_raf_and_screenshot(&harness, &view, &delegate)?;
+            let before_img = flush_raf_and_screenshot(harness, &view, &delegate)?;
             let interior = PixelRect::from_dom_rect_inset(&rect_json, 4.0, &before_img)?;
             assert_eq!(
                 count_non_white_pixels(&before_img, interior, 5),
@@ -1313,7 +1313,7 @@ pub fn run(harness: &SpecHarness) {
             // Real mouse click focuses the Shadow DOM text control and paints the caret.
             delegate.new_frame_ready.set(false);
             harness.click_at(&view, &delegate, cx, cy)?;
-            let focus_img = flush_raf_and_screenshot(&harness, &view, &delegate)?;
+            let focus_img = flush_raf_and_screenshot(harness, &view, &delegate)?;
             let focus_px = diff_pixels_in_rect(&before_img, &focus_img, interior, 12);
             assert!(
                 focus_px > 0,
@@ -1323,7 +1323,7 @@ pub fn run(harness: &SpecHarness) {
             // Real keyboard events type "hello" and render glyphs + advanced caret.
             delegate.new_frame_ready.set(false);
             harness.type_text(&view, &delegate, "hello")?;
-            let typed_img = flush_raf_and_screenshot(&harness, &view, &delegate)?;
+            let typed_img = flush_raf_and_screenshot(harness, &view, &delegate)?;
             let dom_val = harness.eval_string(&view, &format!("{js_ref}.value"))?;
             assert_eq!(
                 dom_val, "hello",
@@ -1338,7 +1338,7 @@ pub fn run(harness: &SpecHarness) {
             // Blur via real click on #blur-btn clears caret while keeping rendered text.
             delegate.new_frame_ready.set(false);
             harness.click_at(&view, &delegate, 630.0, 502.0)?;
-            let blur_img = flush_raf_and_screenshot(&harness, &view, &delegate)?;
+            let blur_img = flush_raf_and_screenshot(harness, &view, &delegate)?;
             let blur_px = diff_pixels_in_rect(&typed_img, &blur_img, interior, 12);
             assert!(
                 blur_px > 0,
@@ -1400,7 +1400,7 @@ pub fn run(harness: &SpecHarness) {
 
         let (view, delegate) = harness.open_webview(WebViewOptions::new(page_url))?;
         harness.wait_for_frame(&view, &delegate)?;
-        let before_img = flush_raf_and_screenshot(&harness, &view, &delegate)?;
+        let before_img = flush_raf_and_screenshot(harness, &view, &delegate)?;
 
         let get_rect = |id: &str| -> Result<(JsonValue, PixelRect, f32, f32), String> {
             let r = harness.eval_json(
@@ -1426,7 +1426,7 @@ pub fn run(harness: &SpecHarness) {
             );
             delegate.new_frame_ready.set(false);
             harness.click_at(&view, &delegate, cx, cy)?;
-            let focus_img = flush_raf_and_screenshot(&harness, &view, &delegate)?;
+            let focus_img = flush_raf_and_screenshot(harness, &view, &delegate)?;
             let focus_px = diff_pixels_in_rect(&before_img, &focus_img, interior, 12);
             let bright_px = count_bright_pixels(&focus_img, interior, 180);
             assert!(
@@ -1443,7 +1443,7 @@ pub fn run(harness: &SpecHarness) {
 
         delegate.new_frame_ready.set(false);
         harness.click_at(&view, &delegate, light_cx, light_cy)?;
-        let light_focus_img = flush_raf_and_screenshot(&harness, &view, &delegate)?;
+        let light_focus_img = flush_raf_and_screenshot(harness, &view, &delegate)?;
         let light_caret_px = diff_pixels_in_rect(&before_img, &light_focus_img, light_interior, 12);
         assert!(
             light_caret_px > 0,
@@ -1460,7 +1460,7 @@ pub fn run(harness: &SpecHarness) {
         let switch_start = Instant::now();
         delegate.new_frame_ready.set(false);
         harness.click_at(&view, &delegate, dark_cx, dark_cy)?;
-        let dark_frame1_img = flush_raf_and_screenshot(&harness, &view, &delegate)?;
+        let dark_frame1_img = flush_raf_and_screenshot(harness, &view, &delegate)?;
         let switch_elapsed = switch_start.elapsed();
         let dark_diff_px = diff_pixels_in_rect(&before_img, &dark_frame1_img, dark_interior, 12);
         let dark_bright_px = count_bright_pixels(&dark_frame1_img, dark_interior, 180);

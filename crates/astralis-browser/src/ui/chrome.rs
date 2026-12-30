@@ -488,6 +488,7 @@ pub struct BrowserChrome {
     theme_status_msg: Option<String>,
 
     // --- Media, DRM & System Drawer State ---
+    graphics_accel: crate::drm::GraphicsAccelStatus,
     cached_drm_status: Option<DrmStatus>,
     drm_cdm_path_input: String,
     drm_status_msg: Option<String>,
@@ -599,6 +600,7 @@ impl BrowserChrome {
             ext_status_msg: None,
             theme_status_msg: None,
             cached_drm_status: None,
+            graphics_accel: crate::drm::GraphicsAccelStatus::headless(),
             drm_cdm_path_input,
             drm_status_msg: None,
             update_status: format!("Astralis v{} installed.", crate::VERSION),
@@ -606,6 +608,12 @@ impl BrowserChrome {
             updater_busy: false,
             updater_rx: None,
         }
+    }
+
+    /// Updates the live GPU rendering and hardware video acceleration diagnostics shown in the
+    /// System drawer.
+    pub fn set_graphics_accel_status(&mut self, status: crate::drm::GraphicsAccelStatus) {
+        self.graphics_accel = status;
     }
 
     /// Installs the `winit` event-loop waker so background browser discovery and import threads
@@ -5708,6 +5716,50 @@ impl BrowserChrome {
         {
             self.open_first_run_wizard(Arc::clone(&engine.profile), false);
         }
+
+        ui.separator();
+        ui.label(RichText::new("Graphics & Hardware Acceleration").strong());
+        let page_col = if self.graphics_accel.hardware_rendering {
+            colors.accent
+        } else {
+            colors.warning
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Page rendering:");
+            ui.label(
+                RichText::new(self.graphics_accel.page_rendering_label())
+                    .strong()
+                    .color(page_col),
+            );
+        });
+        ui.label(format!("GPU renderer: {}", self.graphics_accel.gl_renderer));
+        if !self.graphics_accel.gl_vendor.is_empty() || !self.graphics_accel.gl_version.is_empty() {
+            ui.label(
+                RichText::new(format!(
+                    "Vendor: {} · OpenGL: {}",
+                    self.graphics_accel.gl_vendor, self.graphics_accel.gl_version
+                ))
+                .small()
+                .color(colors.text_muted),
+            );
+        }
+        let video_col = if self.graphics_accel.gl_video_active
+            || (cfg!(feature = "media-gstreamer")
+                && !self.graphics_accel.is_headless
+                && (cfg!(target_os = "macos") || cfg!(target_os = "windows")))
+        {
+            colors.accent
+        } else {
+            colors.text_secondary
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Video acceleration:");
+            ui.label(
+                RichText::new(self.graphics_accel.video_accel_label())
+                    .strong()
+                    .color(video_col),
+            );
+        });
 
         ui.separator();
         ui.label(RichText::new("Media & DRM").strong());

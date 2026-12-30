@@ -1,8 +1,9 @@
-//! Media backend and Digital Rights Management (DRM / EME) capability detection.
+//! Media backend, hardware graphics/video acceleration, and Digital Rights Management (DRM / EME)
+//! capability detection.
 //!
 //! Astralis ships with native W3C Encrypted Media Extensions (EME) ClearKey
-//! (`org.w3.clearkey`) support via Servo and optional GStreamer playback when built
-//! with `--features media-gstreamer`.
+//! (`org.w3.clearkey`) support via Servo and enables GStreamer audio/video playback by default
+//! (`media-gstreamer` default feature).
 //!
 //! For proprietary Google Widevine (`com.widevine.alpha`), Astralis NEVER bundles,
 //! auto-downloads, or spoofs a Widevine CDM. Instead, this module performs read-only
@@ -21,6 +22,120 @@ pub const WIDEVINE_CDM_PATH_ENV: &str = "ASTRALIS_WIDEVINE_CDM_PATH";
 
 /// Encrypted profile settings key storing an optional user-configured Widevine CDM path.
 pub const WIDEVINE_CDM_SETTING_KEY: &str = "widevine_cdm_path";
+
+/// Returns `true` if the OpenGL `GL_RENDERER` string identifies a CPU/software rasterizer
+/// (such as Mesa `llvmpipe`/`softpipe`, `SwiftShader`, or `Microsoft Basic Render Driver`).
+pub fn is_software_gl_renderer(renderer: &str) -> bool {
+    let lower = renderer.to_ascii_lowercase();
+    if lower.contains("llvmpipe")
+        || lower.contains("softpipe")
+        || lower.contains("swrast")
+        || lower.contains("swiftshader")
+        || lower.contains("basic render driver")
+        || lower.contains("apple software")
+        || lower.contains("lavapipe")
+        || lower.contains("gdi generic")
+    {
+        return true;
+    }
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|token| token == "warp")
+}
+
+/// Runtime GPU page-rendering and hardware video acceleration diagnostics surfaced on
+/// `astralis://settings` and in the System drawer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GraphicsAccelStatus {
+    /// OpenGL `GL_RENDERER` string, or `"Software (headless)"` in headless mode.
+    pub gl_renderer: String,
+    /// OpenGL `GL_VENDOR` string (empty in headless mode).
+    pub gl_vendor: String,
+    /// OpenGL `GL_VERSION` string (empty in headless mode).
+    pub gl_version: String,
+    /// Whether headed webpage rendering runs on a hardware GPU rather than a software rasterizer.
+    pub hardware_rendering: bool,
+    /// Whether the browser is running in `--headless` software rendering mode.
+    pub is_headless: bool,
+    /// Whether zero-copy GL-accelerated video presentation is active for this session.
+    pub gl_video_active: bool,
+}
+
+impl Default for GraphicsAccelStatus {
+    fn default() -> Self {
+        Self::headless()
+    }
+}
+
+impl GraphicsAccelStatus {
+    /// Constructs diagnostics for `--headless` software rendering sessions.
+    pub fn headless() -> Self {
+        Self {
+            gl_renderer: "Software (headless)".to_string(),
+            gl_vendor: String::new(),
+            gl_version: String::new(),
+            hardware_rendering: false,
+            is_headless: true,
+            gl_video_active: false,
+        }
+    }
+
+    /// Constructs diagnostics from live OpenGL context parameters queried in headed desktop mode.
+    pub fn from_gl_info(
+        gl_renderer: String,
+        gl_vendor: String,
+        gl_version: String,
+        gl_video_active: bool,
+    ) -> Self {
+        let trimmed_renderer = gl_renderer.trim();
+        let hardware_rendering =
+            !trimmed_renderer.is_empty() && !is_software_gl_renderer(trimmed_renderer);
+        Self {
+            gl_renderer: if trimmed_renderer.is_empty() {
+                "Unknown OpenGL renderer".to_string()
+            } else {
+                gl_renderer
+            },
+            gl_vendor,
+            gl_version,
+            hardware_rendering,
+            is_headless: false,
+            gl_video_active,
+        }
+    }
+
+    /// Human-readable summary of webpage/compositor rendering acceleration.
+    pub fn page_rendering_label(&self) -> &'static str {
+        if self.is_headless {
+            "Software (headless)"
+        } else if self.hardware_rendering {
+            "Hardware GPU (WebRender)"
+        } else {
+            "Software rasterizer (fallback)"
+        }
+    }
+
+    /// Human-readable summary of HTML5 video playback hardware acceleration.
+    pub fn video_accel_label(&self) -> &'static str {
+        if !cfg!(feature = "media-gstreamer") {
+            "Unavailable (GStreamer disabled)"
+        } else if self.is_headless {
+            "Software decode (headless)"
+        } else if self.gl_video_active {
+            if self.hardware_rendering {
+                "Hardware GL zero-copy (GStreamer)"
+            } else {
+                "GL video texture (software GPU fallback)"
+            }
+        } else if cfg!(target_os = "macos") {
+            "Hardware decode (VideoToolbox) · CPU texture upload"
+        } else if cfg!(target_os = "windows") {
+            "Hardware decode (D3D11/DXVA) · CPU texture upload"
+        } else {
+            "GStreamer software/CPU frame upload (GL video disabled)"
+        }
+    }
+}
 
 /// Detection state for a user-supplied Widevine CDM binary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,7 +174,7 @@ impl DrmStatus {
         if self.media_backend == "gstreamer" {
             "GStreamer (enabled)"
         } else {
-            "Dummy (rebuild with --features media-gstreamer for audio/video playback)"
+            "Dummy (rebuild with default features or --features media-gstreamer for audio/video playback)"
         }
     }
 
@@ -175,6 +290,11 @@ mod tests {
                 "dummy"
             }
         );
+        if cfg!(feature = "media-gstreamer") {
+            assert_eq!(status.media_backend_label(), "GStreamer (enabled)");
+        } else {
+            assert!(status.media_backend_label().starts_with("Dummy"));
+        }
         assert!(status.eme_clearkey_enabled);
         assert!(!status.mse_supported);
         assert_eq!(status.widevine_cdm_path, None);
@@ -183,6 +303,50 @@ mod tests {
         assert_eq!(status.widevine_badge(), "Not configured");
         assert!(status.widevine_status.contains("NotSupportedError"));
         assert!(status.widevine_status.contains(WIDEVINE_CDM_PATH_ENV));
+    }
+
+    #[test]
+    fn classifies_hardware_and_software_gl_renderers() {
+        assert!(is_software_gl_renderer("llvmpipe (LLVM 19.1.1, 256 bits)"));
+        assert!(is_software_gl_renderer("softpipe"));
+        assert!(is_software_gl_renderer("Google SwiftShader"));
+        assert!(is_software_gl_renderer(
+            "ANGLE (Microsoft, Microsoft Basic Render Driver Direct3D11 vs_5_0 ps_5_0)"
+        ));
+        assert!(is_software_gl_renderer("D3D11 WARP"));
+
+        assert!(!is_software_gl_renderer("NVIDIA GeForce RTX 4090/PCIe/SSE2"));
+        assert!(!is_software_gl_renderer("AMD Radeon RX 7900 XTX (radeonsi, navi31)"));
+        assert!(!is_software_gl_renderer("Mesa Intel(R) Iris(R) Xe Graphics (ADL GT2)"));
+        assert!(!is_software_gl_renderer("Apple M3 Pro"));
+
+        let hw = GraphicsAccelStatus::from_gl_info(
+            "Apple M3 Pro".to_string(),
+            "Apple".to_string(),
+            "4.1 Metal - 89.3".to_string(),
+            true,
+        );
+        assert!(hw.hardware_rendering);
+        assert!(!hw.is_headless);
+        assert_eq!(hw.page_rendering_label(), "Hardware GPU (WebRender)");
+        if cfg!(feature = "media-gstreamer") {
+            assert_eq!(hw.video_accel_label(), "Hardware GL zero-copy (GStreamer)");
+        }
+
+        let sw = GraphicsAccelStatus::from_gl_info(
+            "llvmpipe (LLVM 19.1.1, 256 bits)".to_string(),
+            "Mesa".to_string(),
+            "4.5 (Core Profile) Mesa 24.2".to_string(),
+            false,
+        );
+        assert!(!sw.hardware_rendering);
+        assert_eq!(sw.page_rendering_label(), "Software rasterizer (fallback)");
+
+        let headless = GraphicsAccelStatus::headless();
+        assert!(headless.is_headless);
+        assert!(!headless.hardware_rendering);
+        assert!(!headless.gl_video_active);
+        assert_eq!(headless.page_rendering_label(), "Software (headless)");
     }
 
     #[test]
