@@ -95,6 +95,10 @@ fn all_web_spec_suites() {
             Box::new(suites::v0115_regressions::run),
         ),
         (
+            "v0116_regressions",
+            Box::new(suites::v0116_regressions::run),
+        ),
+        (
             "spec_astralis_features",
             Box::new(move |h| suites::spec_astralis_features::run(h, ext_registry)),
         ),
