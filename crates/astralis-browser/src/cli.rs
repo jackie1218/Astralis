@@ -293,6 +293,7 @@ impl CliArgs {
             webgl_mask_debug_renderer_info: false,
             layout_css_aspect_ratio_enabled: true,
             layout_css_backdrop_filter_enabled: true,
+            layout_css_background_clip_text_enabled: true,
             layout_css_columns_enabled: true,
             layout_css_container_queries_enabled: true,
             layout_css_ellipse_corners_enabled: true,
@@ -554,6 +555,8 @@ mod tests {
         assert!(!prefs.privacy_do_not_track_enabled);
         assert!(prefs.dom_popup_blocker_enabled);
         assert!(!prefs.webgl_mask_debug_renderer_info);
+        assert!(prefs.layout_css_font_variations_enabled);
+        assert!(prefs.layout_css_background_clip_text_enabled);
         assert!(prefs.layout_css_webkit_text_fill_color_enabled);
     }
 

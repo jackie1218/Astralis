@@ -1,9 +1,9 @@
 //! Unified headless Servo Web-Spec Conformance & Astralis Integration Test Binary.
 //!
-//! Consolidates all 15 conformance and regression suites into a single integration
+//! Consolidates all 16 conformance and regression suites into a single integration
 //! test executable sharing one [`SpecHarness`] instance. This satisfies Servo's
 //! process-global SpiderMonkey initialization invariant (`script::init()`) while
-//! reducing release ThinLTO link overhead from 15 full Servo links down to 1.
+//! reducing release ThinLTO link overhead from 16 full Servo links down to 1.
 
 mod suites;
 
@@ -85,6 +85,10 @@ fn all_web_spec_suites() {
         (
             "v0113_regressions",
             Box::new(suites::v0113_regressions::run),
+        ),
+        (
+            "v0114_regressions",
+            Box::new(suites::v0114_regressions::run),
         ),
         (
             "spec_astralis_features",

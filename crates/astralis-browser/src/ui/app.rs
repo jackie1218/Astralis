@@ -3,6 +3,7 @@
 //! Owns the native window, Servo `WindowRenderingContext` / `OffscreenRenderingContext`,
 //! `EguiGlow` chrome surface, [`BrowserEngine`], and optional [`WebDriverController`].
 
+use std::cell::{Cell, RefCell};
 use std::process::Command;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -18,8 +19,9 @@ use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use servo::{
     Cursor, DeviceIndependentIntRect, DeviceIndependentPixel, DeviceIntPoint, DeviceIntRect,
     DeviceIntSize, DevicePixel, DevicePoint, EmbedderControlId, EventLoopWaker, ImeEvent,
-    InputEvent, NamedCursor, OffscreenRenderingContext, RenderingContext, ScreenGeometry,
-    Theme as ServoTheme, WebViewId, WindowRenderingContext, convert_rect_to_css_pixel,
+    InputEvent, NamedCursor, OffscreenRenderingContext, RefreshDriver, RenderingContext,
+    ScreenGeometry, Theme as ServoTheme, WebViewId, WindowRenderingContext,
+    convert_rect_to_css_pixel,
 };
 use url::Url;
 use winit::application::ApplicationHandler;
@@ -40,6 +42,170 @@ use crate::ui::input::{
     touch_event_from_winit, wheel_event_from_winit,
 };
 use crate::webdriver::{WebDriverController, WebDriverWindowHost};
+
+/// Default monitor refresh rate when `winit` cannot query the display (60 Hz).
+const DEFAULT_REFRESH_RATE_MILLIHERTZ: u32 = 60_000;
+/// Lower clamp for detected display refresh rates (30 Hz).
+const MIN_REFRESH_RATE_MILLIHERTZ: u32 = 30_000;
+/// Upper clamp for detected display refresh rates (240 Hz).
+const MAX_REFRESH_RATE_MILLIHERTZ: u32 = 240_000;
+
+fn clamp_refresh_rate_millihertz(millihertz: u32) -> u32 {
+    millihertz.clamp(MIN_REFRESH_RATE_MILLIHERTZ, MAX_REFRESH_RATE_MILLIHERTZ)
+}
+
+fn frame_duration_from_millihertz(millihertz: u32) -> Duration {
+    let clamped = clamp_refresh_rate_millihertz(millihertz) as u64;
+    Duration::from_nanos((1_000_000_000_000u64 + clamped / 2) / clamped)
+}
+
+/// Display-refresh-rate-aware, VSync-synced [`RefreshDriver`] for headed desktop windows.
+///
+/// Paces Servo animations to the monitor's actual refresh rate (clamped to `30..=240 Hz`,
+/// defaulting to `60 Hz`) and synchronizes with `WindowRenderingContext::present()` completion:
+/// - When `present()` blocks on hardware VSync (`eglSwapBuffers` / GLX / WGL / Metal), frames lock
+///   directly to scanout completion without timer/swapchain beat jitter or double paints.
+/// - When `present()` is non-blocking (triple-buffered/async swap or software GL), frames advance
+///   on a phase-locked monitor-Hz grid scheduled via `winit`'s `ControlFlow::WaitUntil`.
+struct DisplayRefreshDriver {
+    refresh_rate_millihertz: Cell<u32>,
+    frame_duration: Cell<Duration>,
+    monitor_rate_detected: Cell<bool>,
+    pending_callbacks: RefCell<Vec<Box<dyn Fn() + Send + 'static>>>,
+    last_frame_start: Cell<Option<Instant>>,
+    next_frame_deadline: Cell<Option<Instant>>,
+}
+
+impl DisplayRefreshDriver {
+    fn new(initial_millihertz: Option<u32>) -> Self {
+        let clamped = clamp_refresh_rate_millihertz(
+            initial_millihertz.unwrap_or(DEFAULT_REFRESH_RATE_MILLIHERTZ),
+        );
+        Self {
+            refresh_rate_millihertz: Cell::new(clamped),
+            frame_duration: Cell::new(frame_duration_from_millihertz(clamped)),
+            monitor_rate_detected: Cell::new(initial_millihertz.is_some()),
+            pending_callbacks: RefCell::new(Vec::new()),
+            last_frame_start: Cell::new(None),
+            next_frame_deadline: Cell::new(None),
+        }
+    }
+
+    fn has_detected_monitor_rate(&self) -> bool {
+        self.monitor_rate_detected.get()
+    }
+
+    fn refresh_rate_millihertz(&self) -> u32 {
+        self.refresh_rate_millihertz.get()
+    }
+
+    fn frame_duration(&self) -> Duration {
+        self.frame_duration.get()
+    }
+
+    fn update_refresh_rate_millihertz(&self, millihertz: u32) -> bool {
+        let clamped = clamp_refresh_rate_millihertz(millihertz);
+        self.monitor_rate_detected.set(true);
+        if clamped == self.refresh_rate_millihertz.get() {
+            return false;
+        }
+        let period = frame_duration_from_millihertz(clamped);
+        self.refresh_rate_millihertz.set(clamped);
+        self.frame_duration.set(period);
+        self.last_frame_start.set(None);
+        if let Some(deadline) = self.next_frame_deadline.get() {
+            let capped = Instant::now() + period;
+            if deadline > capped {
+                self.next_frame_deadline.set(Some(capped));
+            }
+        }
+        true
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        self.next_frame_deadline.get()
+    }
+
+    fn compute_next_deadline(&self, now: Instant, period: Duration) -> Instant {
+        let jitter_tolerance = period / 4;
+        match self.last_frame_start.get() {
+            Some(prev) if now.saturating_duration_since(prev) <= jitter_tolerance => {
+                let candidate = prev + period;
+                if candidate > now {
+                    candidate
+                } else {
+                    now + period
+                }
+            }
+            _ => now + period,
+        }
+    }
+
+    fn fire_pending_callbacks(&self, anchor: Instant) -> bool {
+        let callbacks: Vec<_> = self.pending_callbacks.borrow_mut().drain(..).collect();
+        self.next_frame_deadline.set(None);
+        if callbacks.is_empty() {
+            return false;
+        }
+        self.last_frame_start.set(Some(anchor));
+        for callback in callbacks {
+            callback();
+        }
+        true
+    }
+
+    fn fire_if_due(&self, now: Instant) -> bool {
+        let Some(deadline) = self.next_frame_deadline.get() else {
+            return false;
+        };
+        if now < deadline {
+            return false;
+        }
+        let period = self.frame_duration.get();
+        let anchor = if now.saturating_duration_since(deadline) < period {
+            deadline
+        } else {
+            now
+        };
+        self.fire_pending_callbacks(anchor)
+    }
+
+    fn on_frame_presented(&self, present_start: Instant, present_end: Instant) -> bool {
+        let Some(deadline) = self.next_frame_deadline.get() else {
+            return false;
+        };
+        if present_end >= deadline {
+            return self.fire_pending_callbacks(present_end);
+        }
+        let period = self.frame_duration.get();
+        let present_elapsed = present_end.saturating_duration_since(present_start);
+        let min_vsync_block = Duration::from_millis(2).min(period / 4);
+        let vsync_window = Duration::from_millis(1).min(period / 10);
+        if present_elapsed >= min_vsync_block
+            && (self.last_frame_start.get().is_none()
+                || deadline.saturating_duration_since(present_end) <= vsync_window)
+        {
+            return self.fire_pending_callbacks(present_end);
+        }
+        false
+    }
+}
+
+impl RefreshDriver for DisplayRefreshDriver {
+    fn observe_next_frame(&self, start_frame_callback: Box<dyn Fn() + Send + 'static>) {
+        let mut callbacks = self.pending_callbacks.borrow_mut();
+        let was_empty = callbacks.is_empty();
+        callbacks.push(start_frame_callback);
+        drop(callbacks);
+
+        if was_empty {
+            let now = Instant::now();
+            let period = self.frame_duration.get();
+            let deadline = self.compute_next_deadline(now, period);
+            self.next_frame_deadline.set(Some(deadline));
+        }
+    }
+}
 
 /// Custom user events injected into the `winit` event loop.
 #[derive(Debug, Clone)]
@@ -82,6 +248,7 @@ struct DesktopState {
     egui_glow: EguiGlow,
     webdriver: WebDriverController,
     engine: Rc<BrowserEngine>,
+    refresh_driver: Rc<DisplayRefreshDriver>,
     offscreen_ctx: Rc<OffscreenRenderingContext>,
     window_rendering_context: Rc<WindowRenderingContext>,
     modifiers: ModifiersState,
@@ -97,6 +264,8 @@ struct DesktopState {
     next_egui_repaint: Option<Instant>,
     webview_needs_repaint: bool,
     egui_dirty: bool,
+    redraw_requested: bool,
+    devtools_capture_active: bool,
     egui_viewport_info: ViewportInfo,
     cached_chrome_primitives: Vec<ClippedPrimitive>,
     cached_egui_ppp: f32,
@@ -211,9 +380,23 @@ impl AstralisApp {
             .window_handle()
             .map_err(|err| anyhow!("failed to get window handle: {err}"))?;
 
+        let initial_refresh_mhz = detect_monitor_refresh_rate_millihertz(&window);
+        let refresh_driver = Rc::new(DisplayRefreshDriver::new(initial_refresh_mhz));
+        info!(
+            "Display refresh driver initialized at {:.2} Hz ({:?}/frame, monitor_detected={})",
+            refresh_driver.refresh_rate_millihertz() as f64 / 1000.0,
+            refresh_driver.frame_duration(),
+            refresh_driver.has_detected_monitor_rate(),
+        );
+
         let window_rendering_context = Rc::new(
-            WindowRenderingContext::new(display_handle, window_handle, inner_size)
-                .map_err(|err| anyhow!("failed to create WindowRenderingContext: {err:?}"))?,
+            WindowRenderingContext::new_with_refresh_driver(
+                display_handle,
+                window_handle,
+                inner_size,
+                refresh_driver.clone(),
+            )
+            .map_err(|err| anyhow!("failed to create WindowRenderingContext: {err:?}"))?,
         );
         window_rendering_context
             .make_current()
@@ -310,11 +493,13 @@ impl AstralisApp {
         window.request_redraw();
 
         let initial_active_wv = engine.active_webview().map(|wv| wv.id());
+        let devtools_capture_active = engine.is_devtools_capture_enabled();
         self.state = Some(DesktopState {
             chrome,
             egui_glow,
             webdriver,
             engine,
+            refresh_driver,
             offscreen_ctx,
             window_rendering_context,
             modifiers: ModifiersState::empty(),
@@ -330,6 +515,8 @@ impl AstralisApp {
             next_egui_repaint: None,
             webview_needs_repaint: true,
             egui_dirty: true,
+            redraw_requested: true,
+            devtools_capture_active,
             egui_viewport_info: ViewportInfo::default(),
             cached_chrome_primitives: Vec::new(),
             cached_egui_ppp: initial_ppp,
@@ -346,6 +533,9 @@ impl AstralisApp {
         let Some(state) = self.state.as_mut() else {
             return;
         };
+
+        sync_devtools_capture(state, self.cli.devtools.is_some());
+        state.refresh_driver.fire_if_due(Instant::now());
 
         let mut host = WinitWindowHost {
             window: &state.window,
@@ -422,7 +612,7 @@ impl AstralisApp {
             state.chrome_cache_valid = false;
         }
         if webview_dirty || ui_dirty || chrome_async_dirty {
-            state.window.request_redraw();
+            request_redraw_once(state);
         }
 
         let no_tabs_left = state.engine.all_webview_ids().is_empty();
@@ -454,7 +644,7 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
             state.chrome.handle_file_dialog_result(res, &state.engine);
             state.egui_dirty = true;
             state.chrome_cache_valid = false;
-            state.window.request_redraw();
+            request_redraw_once(state);
         }
         self.pump_and_check_exit(event_loop);
         update_control_flow(self.state.as_ref(), event_loop);
@@ -464,19 +654,22 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
         let mut woke_timer = false;
         if let Some(state) = self.state.as_mut() {
             let now = Instant::now();
+            if state.refresh_driver.fire_if_due(now) {
+                woke_timer = true;
+            }
             if let Some(deadline) = state.next_egui_repaint
                 && now >= deadline
             {
                 state.next_egui_repaint = None;
                 state.egui_dirty = true;
-                state.window.request_redraw();
+                request_redraw_once(state);
                 woke_timer = true;
             }
             if let Some(autofill_deadline) = state.chrome.next_autofill_timer_deadline()
                 && now >= autofill_deadline
             {
                 state.egui_dirty = true;
-                state.window.request_redraw();
+                request_redraw_once(state);
                 woke_timer = true;
             }
         }
@@ -506,6 +699,7 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
                 return;
             }
             WindowEvent::Resized(new_size) => {
+                sync_monitor_refresh_rate(&state.window, &state.refresh_driver);
                 if state.engine.has_active_context_menu() {
                     state.engine.dismiss_active_context_menu();
                     state.chrome.last_context_menu_rect = None;
@@ -519,7 +713,11 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
                     should_redraw = true;
                 }
             }
+            WindowEvent::Moved(_) => {
+                sync_monitor_refresh_rate(&state.window, &state.refresh_driver);
+            }
             WindowEvent::ScaleFactorChanged { .. } => {
+                sync_monitor_refresh_rate(&state.window, &state.refresh_driver);
                 if state.engine.has_active_context_menu() {
                     state.engine.dismiss_active_context_menu();
                     state.chrome.last_context_menu_rect = None;
@@ -561,7 +759,9 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
             }
             WindowEvent::Focused(focused) => {
                 state.window_focused = *focused;
-                if !*focused {
+                if *focused {
+                    sync_monitor_refresh_rate(&state.window, &state.refresh_driver);
+                } else {
                     if state.webview_pointer_captured {
                         state.webview_pointer_captured = false;
                         if let Some(webview) = state.engine.active_webview() {
@@ -584,6 +784,9 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
                 state.egui_dirty = true;
             }
             WindowEvent::RedrawRequested => {
+                if !state.refresh_driver.has_detected_monitor_rate() {
+                    sync_monitor_refresh_rate(&state.window, &state.refresh_driver);
+                }
                 should_redraw = true;
             }
             _ => {}
@@ -602,7 +805,7 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
                 state.chrome.last_context_menu_rect = None;
                 state.egui_dirty = true;
                 state.chrome_cache_valid = false;
-                state.window.request_redraw();
+                request_redraw_once(state);
                 self.pump_and_check_exit(event_loop);
                 update_control_flow(self.state.as_ref(), event_loop);
                 return;
@@ -612,9 +815,10 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
             let servo_kb = keyboard_event_from_winit(key_ev, state.modifiers);
             if let Some(shortcut) = match_browser_shortcut(&servo_kb) {
                 execute_shortcut(state, shortcut);
+                sync_devtools_capture(state, self.cli.devtools.is_some());
                 state.egui_dirty = true;
                 state.chrome_cache_valid = false;
-                state.window.request_redraw();
+                request_redraw_once(state);
                 self.pump_and_check_exit(event_loop);
                 update_control_flow(self.state.as_ref(), event_loop);
                 return;
@@ -623,6 +827,7 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
 
         // Render frame if resized or RedrawRequested.
         if should_redraw {
+            state.redraw_requested = false;
             if let Err(err) = state.offscreen_ctx.make_current() {
                 warn!("make_current failed during paint: {err:?}");
             } else {
@@ -666,7 +871,11 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
                         state.cached_egui_ppp,
                         &state.cached_chrome_primitives,
                     );
+                    let present_start = Instant::now();
                     state.window_rendering_context.present();
+                    state
+                        .refresh_driver
+                        .on_frame_presented(present_start, Instant::now());
                 } else {
                     let engine = Rc::clone(&state.engine);
                     let offscreen = Rc::clone(&state.offscreen_ctx);
@@ -692,6 +901,8 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
                         );
                     });
 
+                    sync_devtools_capture(state, self.cli.devtools.is_some());
+
                     let mut keep_egui_dirty = false;
                     let mut min_repaint_delay: Option<Duration> = None;
                     for (_, ViewportOutput { commands, repaint_delay, .. }) in viewport_output {
@@ -714,7 +925,7 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
                     if let Some(delay) = min_repaint_delay {
                         if delay.is_zero() {
                             state.next_egui_repaint = None;
-                            state.window.request_redraw();
+                            request_redraw_once(state);
                         } else {
                             state.next_egui_repaint = Some(Instant::now() + delay);
                         }
@@ -745,7 +956,11 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
                         &clipped_primitives,
                         &mut textures_delta,
                     );
+                    let present_start = Instant::now();
                     state.window_rendering_context.present();
+                    state
+                        .refresh_driver
+                        .on_frame_presented(present_start, Instant::now());
 
                     // Cache only mesh primitives for pure-WebView frames (never cache stale FBO callbacks).
                     state.cached_chrome_primitives = clipped_primitives
@@ -759,7 +974,7 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
                         !context_menu_changed && !state.engine.has_active_context_menu();
                     state.egui_dirty = keep_egui_dirty || context_menu_changed;
                     if context_menu_changed {
-                        state.window.request_redraw();
+                        request_redraw_once(state);
                     }
 
                     if actions.focus_webview {
@@ -777,7 +992,7 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
                         state.egui_dirty = true;
                         state.chrome_cache_valid = false;
                         state.webview_needs_repaint = true;
-                        state.window.request_redraw();
+                        request_redraw_once(state);
                     }
                     if actions.open_new_window {
                         let open_incognito = state.engine.is_active_tab_private();
@@ -830,7 +1045,7 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
                     state.chrome.last_context_menu_rect = None;
                     state.egui_dirty = true;
                     state.chrome_cache_valid = false;
-                    state.window.request_redraw();
+                    request_redraw_once(state);
                 }
                 WindowEvent::MouseInput {
                     state: ElementState::Pressed,
@@ -841,7 +1056,7 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
                     state.chrome.last_context_menu_rect = None;
                     state.egui_dirty = true;
                     state.chrome_cache_valid = false;
-                    state.window.request_redraw();
+                    request_redraw_once(state);
                 }
                 WindowEvent::MouseInput {
                     state: ElementState::Pressed,
@@ -852,7 +1067,7 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
                     state.chrome.last_context_menu_rect = None;
                     state.egui_dirty = true;
                     state.chrome_cache_valid = false;
-                    state.window.request_redraw();
+                    request_redraw_once(state);
                     if pointer_in_webview {
                         suppress_webview_for_context_menu = false;
                         reposition_right_click = true;
@@ -916,7 +1131,7 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
                 && matches!(event, WindowEvent::ModifiersChanged(_));
             if resp.repaint && !suppress_redraw {
                 state.egui_dirty = true;
-                state.window.request_redraw();
+                request_redraw_once(state);
             }
             if matches!(event, WindowEvent::CursorMoved { .. })
                 && pointer_in_webview
@@ -1012,7 +1227,7 @@ impl ApplicationHandler<AstralisEvent> for AstralisApp {
                             });
                             if surrendered {
                                 state.egui_dirty = true;
-                                state.window.request_redraw();
+                                request_redraw_once(state);
                             }
                         }
                         if button == MouseButton::Back && btn_state == ElementState::Pressed {
@@ -1140,16 +1355,63 @@ fn sync_os_ime(state: &mut DesktopState) {
     }
 }
 
+fn request_redraw_once(state: &mut DesktopState) {
+    if !state.redraw_requested {
+        state.redraw_requested = true;
+        state.window.request_redraw();
+    }
+}
+
+fn sync_devtools_capture(state: &mut DesktopState, cli_devtools_enabled: bool) {
+    let want_enabled = state.chrome.devtools.open || cli_devtools_enabled;
+    if want_enabled != state.devtools_capture_active {
+        state.engine.set_devtools_capture_enabled(want_enabled);
+        state.devtools_capture_active = want_enabled;
+    }
+}
+
+fn detect_monitor_refresh_rate_millihertz(window: &Window) -> Option<u32> {
+    window
+        .current_monitor()
+        .and_then(|m| m.refresh_rate_millihertz())
+        .or_else(|| {
+            window
+                .primary_monitor()
+                .and_then(|m| m.refresh_rate_millihertz())
+        })
+        .or_else(|| {
+            window
+                .available_monitors()
+                .find_map(|m| m.refresh_rate_millihertz())
+        })
+}
+
+fn sync_monitor_refresh_rate(window: &Window, refresh_driver: &DisplayRefreshDriver) {
+    if let Some(mhz) = detect_monitor_refresh_rate_millihertz(window)
+        && refresh_driver.update_refresh_rate_millihertz(mhz)
+    {
+        info!(
+            "Display refresh rate updated to {:.2} Hz ({:?}/frame)",
+            refresh_driver.refresh_rate_millihertz() as f64 / 1000.0,
+            refresh_driver.frame_duration(),
+        );
+    }
+}
+
 fn update_control_flow(state: Option<&DesktopState>, event_loop: &ActiveEventLoop) {
     let mut earliest: Option<Instant> = None;
     if let Some(state) = state {
-        if let Some(deadline) = state.next_egui_repaint {
-            earliest = Some(deadline);
-        }
-        if let Some(autofill_deadline) = state.chrome.next_autofill_timer_deadline() {
+        for deadline in [
+            state.refresh_driver.next_deadline(),
+            state.next_egui_repaint,
+            state.chrome.next_autofill_timer_deadline(),
+        ]
+        .into_iter()
+        .flatten()
+        {
             earliest = Some(match earliest {
-                Some(cur) => cur.min(autofill_deadline),
-                None => autofill_deadline,
+                Some(cur) => cur.min(deadline),
+                None => deadline,
             });
         }
     }
@@ -1481,3 +1743,118 @@ pub fn run_desktop_app(cli: CliArgs) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    #[test]
+    fn refresh_rate_clamping_and_durations() {
+        assert_eq!(
+            frame_duration_from_millihertz(DEFAULT_REFRESH_RATE_MILLIHERTZ),
+            Duration::from_nanos(16_666_667)
+        );
+        assert_eq!(
+            frame_duration_from_millihertz(120_000),
+            Duration::from_nanos(8_333_333)
+        );
+        assert_eq!(
+            frame_duration_from_millihertz(144_000),
+            Duration::from_nanos(6_944_444)
+        );
+        assert_eq!(
+            clamp_refresh_rate_millihertz(10_000),
+            MIN_REFRESH_RATE_MILLIHERTZ
+        );
+        assert_eq!(
+            clamp_refresh_rate_millihertz(360_000),
+            MAX_REFRESH_RATE_MILLIHERTZ
+        );
+
+        let driver = DisplayRefreshDriver::new(None);
+        assert!(!driver.has_detected_monitor_rate());
+        assert_eq!(driver.refresh_rate_millihertz(), 60_000);
+        assert!(driver.update_refresh_rate_millihertz(120_000));
+        assert!(driver.has_detected_monitor_rate());
+        assert_eq!(driver.refresh_rate_millihertz(), 120_000);
+        assert!(!driver.update_refresh_rate_millihertz(120_000));
+    }
+
+    #[test]
+    fn non_blocking_present_waits_for_refresh_deadline() {
+        let driver = DisplayRefreshDriver::new(Some(60_000));
+        let fired = Arc::new(AtomicUsize::new(0));
+        let fired_clone = Arc::clone(&fired);
+        driver.observe_next_frame(Box::new(move || {
+            fired_clone.fetch_add(1, Ordering::Relaxed);
+        }));
+
+        let deadline = driver.next_deadline().expect("deadline scheduled");
+        let start = Instant::now();
+        // Fast non-blocking swap (<1ms) must not fire early.
+        assert!(!driver.on_frame_presented(start, start + Duration::from_micros(250)));
+        assert_eq!(fired.load(Ordering::Relaxed), 0);
+        assert!(!driver.fire_if_due(deadline - Duration::from_millis(1)));
+        assert_eq!(fired.load(Ordering::Relaxed), 0);
+
+        // Once the frame deadline arrives, callbacks fire and deadline clears.
+        assert!(driver.fire_if_due(deadline));
+        assert_eq!(fired.load(Ordering::Relaxed), 1);
+        assert!(driver.next_deadline().is_none());
+    }
+
+    #[test]
+    fn vsync_blocked_present_locks_to_scanout_edge() {
+        let driver = DisplayRefreshDriver::new(Some(60_000));
+        let fired = Arc::new(AtomicUsize::new(0));
+
+        // Cold-start frame whose present() blocks 6ms until hardware VSync locks phase immediately.
+        let f1 = Arc::clone(&fired);
+        driver.observe_next_frame(Box::new(move || {
+            f1.fetch_add(1, Ordering::Relaxed);
+        }));
+        let p0_start = Instant::now();
+        let p0_end = p0_start + Duration::from_millis(6);
+        assert!(driver.on_frame_presented(p0_start, p0_end));
+        assert_eq!(fired.load(Ordering::Relaxed), 1);
+
+        // Subsequent frame whose present() blocks 14ms and returns 0.3ms before nominal 60Hz deadline
+        // (e.g., 60.02Hz panel) fires right at the VSync edge.
+        let f2 = Arc::clone(&fired);
+        driver.observe_next_frame(Box::new(move || {
+            f2.fetch_add(1, Ordering::Relaxed);
+        }));
+        let deadline = driver.next_deadline().expect("next deadline scheduled");
+        let p1_end = deadline - Duration::from_micros(300);
+        let p1_start = p1_end - Duration::from_millis(14);
+        assert!(driver.on_frame_presented(p1_start, p1_end));
+        assert_eq!(fired.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn slow_non_blocking_present_does_not_exceed_monitor_hz() {
+        let driver = DisplayRefreshDriver::new(Some(60_000));
+        let fired = Arc::new(AtomicUsize::new(0));
+
+        // Seed steady-state phase anchor via first timer fire.
+        let f0 = Arc::clone(&fired);
+        driver.observe_next_frame(Box::new(move || {
+            f0.fetch_add(1, Ordering::Relaxed);
+        }));
+        let d0 = driver.next_deadline().expect("d0");
+        assert!(driver.fire_if_due(d0));
+
+        // Next frame has a 4ms software swap finishing well before the next 16.67ms deadline.
+        let f1 = Arc::clone(&fired);
+        driver.observe_next_frame(Box::new(move || {
+            f1.fetch_add(1, Ordering::Relaxed);
+        }));
+        let p_start = d0 + Duration::from_millis(1);
+        let p_end = p_start + Duration::from_millis(4);
+        assert!(!driver.on_frame_presented(p_start, p_end));
+        assert_eq!(fired.load(Ordering::Relaxed), 1);
+    }
+}
+

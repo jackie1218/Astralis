@@ -743,10 +743,10 @@ impl WebViewDelegate for AstralisWebViewDelegate {
         self.shared.needs_cursor_update.set(true);
     }
 
-    fn notify_new_frame_ready(&self, webview: WebView) {
-        if self.shared.is_headless {
-            webview.paint();
-        }
+    fn notify_new_frame_ready(&self, _webview: WebView) {
+        // Defer painting to the active embedder loop (`HeadlessSession::spin_once` in headless
+        // mode, or `DesktopApp::redraw` in headed mode) so each WebRender frame is painted and
+        // presented exactly once without double-rasterizing or triggering spurious FrameStart ticks.
         self.shared.needs_repaint.set(true);
     }
 
@@ -1222,6 +1222,7 @@ pub struct BrowserEngine {
     injected_styles_normal: RefCell<Vec<Rc<UserStyleSheet>>>,
     injected_scripts_private: RefCell<Vec<Rc<UserScript>>>,
     injected_styles_private: RefCell<Vec<Rc<UserStyleSheet>>>,
+    devtools_capture_script: RefCell<Option<Rc<UserScript>>>,
     custom_stylesheets: Vec<Rc<UserStyleSheet>>,
     delegate: Rc<AstralisWebViewDelegate>,
     clipboard_delegate: Rc<AstralisClipboardDelegate>,
@@ -1316,11 +1317,18 @@ impl BrowserEngine {
         user_content_normal.add_script(autofill_observer.clone());
         user_content_private.add_script(autofill_observer);
 
-        if !is_headless {
+        // Gate the DevTools console/fetch/XHR capture shim so normal browsing and benchmarks
+        // incur zero JS monkey-patching or startup rAF overhead when DevTools is closed.
+        // Opening built-in DevTools injects the shim on demand for the current page and calls
+        // `set_devtools_capture_enabled(true)` for subsequent navigations/reloads.
+        let devtools_capture_script = if !is_headless && cli.devtools.is_some() {
             let devtools_shim = Rc::new(devtools_capture_user_script());
             user_content_normal.add_script(devtools_shim.clone());
-            user_content_private.add_script(devtools_shim);
-        }
+            user_content_private.add_script(devtools_shim.clone());
+            Some(devtools_shim)
+        } else {
+            None
+        };
 
         let mut custom_stylesheets = Vec::new();
         for css_path in &cli.user_stylesheet {
@@ -1399,6 +1407,7 @@ impl BrowserEngine {
             injected_styles_normal: RefCell::new(Vec::new()),
             injected_scripts_private: RefCell::new(Vec::new()),
             injected_styles_private: RefCell::new(Vec::new()),
+            devtools_capture_script: RefCell::new(devtools_capture_script),
             custom_stylesheets,
             delegate,
             clipboard_delegate,
@@ -1411,6 +1420,34 @@ impl BrowserEngine {
         engine.restore_cookies_from_encrypted_store();
 
         Ok(engine)
+    }
+
+    /// Enables or disables automatic injection of the DevTools console/network capture
+    /// user script on new document loads.
+    ///
+    /// Disabled while DevTools is closed so pages and benchmarks incur zero
+    /// `console.*` / `fetch` / `XMLHttpRequest` wrapper or startup `rAF` overhead.
+    pub fn set_devtools_capture_enabled(&self, enabled: bool) {
+        if self.shared.is_headless {
+            return;
+        }
+        let mut slot = self.devtools_capture_script.borrow_mut();
+        if enabled {
+            if slot.is_none() {
+                let script = Rc::new(devtools_capture_user_script());
+                self.user_content_normal.add_script(script.clone());
+                self.user_content_private.add_script(script.clone());
+                *slot = Some(script);
+            }
+        } else if let Some(script) = slot.take() {
+            self.user_content_normal.remove_script(script.clone());
+            self.user_content_private.remove_script(script);
+        }
+    }
+
+    /// Returns whether the DevTools capture user script is currently registered for new loads.
+    pub fn is_devtools_capture_enabled(&self) -> bool {
+        self.devtools_capture_script.borrow().is_some()
     }
 
     /// Records runtime GPU renderer and hardware video acceleration diagnostics so both
